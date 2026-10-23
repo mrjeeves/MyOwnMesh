@@ -618,7 +618,8 @@ fn render_systemd_unit(exec: &Path, scope: Scope, env: &[(String, String)]) -> S
         systemd_quote(&exec.to_string_lossy())
     ));
     s.push_str("Restart=on-failure\n");
-    s.push_str("RestartSec=5\n");
+    // Leave the restart delay to the operator's systemd policy/default. A
+    // baked-in delay would silently override deployment-specific backoff.
     // Keep a dependency regression or hostile packet stream from filling the
     // host's journal and /var/log/syslog. The daemon's default filter removes
     // the known stale-TURN noise at source; this per-service rate limit is a
@@ -630,7 +631,8 @@ fn render_systemd_unit(exec: &Path, scope: Scope, env: &[(String, String)]) -> S
     // The daemon handles SIGTERM for a clean shutdown — systemd's default
     // stop signal, stated here for clarity.
     s.push_str("KillSignal=SIGTERM\n");
-    s.push_str("TimeoutStopSec=20\n");
+    // Do not force-kill a graceful shutdown while it is observing exact
+    // transport/resource custody; systemd's configured stop policy owns this.
 
     if system {
         s.push('\n');
@@ -676,15 +678,41 @@ fn systemd_quote(path: &str) -> String {
     }
 }
 
-/// Render a single `Environment=` assignment, quoting the whole `KEY=value`
-/// when the value contains whitespace (otherwise systemd would treat the
-/// remainder as a second variable).
+/// Render one `Environment=` assignment. Quote and escape values that could
+/// otherwise change the directive's boundaries or syntax.
 fn systemd_env(key: &str, value: &str) -> String {
-    if value.contains(char::is_whitespace) {
-        format!("\"{key}={value}\"")
-    } else {
-        format!("{key}={value}")
+    if !value.chars().any(|character| {
+        character.is_whitespace()
+            || character.is_control()
+            || matches!(character, '\\' | '"' | '\'' | '%')
+    }) {
+        return format!("{key}={value}");
     }
+
+    let mut rendered = String::with_capacity(key.len() + value.len() + 2);
+    rendered.push('"');
+    rendered.push_str(key);
+    rendered.push('=');
+    for character in value.chars() {
+        match character {
+            '\\' => rendered.push_str("\\\\"),
+            '"' => rendered.push_str("\\\""),
+            '%' => rendered.push_str("%%"),
+            '\n' => rendered.push_str("\\n"),
+            '\r' => rendered.push_str("\\r"),
+            '\t' => rendered.push_str("\\t"),
+            character if character.is_control() => {
+                let mut encoded = [0; 4];
+                for byte in character.encode_utf8(&mut encoded).as_bytes() {
+                    use std::fmt::Write as _;
+                    write!(rendered, "\\x{byte:02x}").expect("writing to String cannot fail");
+                }
+            }
+            character => rendered.push(character),
+        }
+    }
+    rendered.push('"');
+    rendered
 }
 
 fn render_launchd_plist(exec: &Path, env: &[(String, String)], log_path: &Path) -> String {
@@ -993,6 +1021,9 @@ mod tests {
         assert!(unit.contains("ExecStart=/home/u/.local/bin/myownmesh serve"));
         assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("KillSignal=SIGTERM"));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(!unit.contains("RestartSec="));
+        assert!(!unit.contains("TimeoutStopSec="));
         assert!(unit.contains("SyslogIdentifier=myownmesh"));
         assert!(unit.contains("LogRateLimitIntervalSec=5min"));
         assert!(unit.contains("LogRateLimitBurst=100"));
@@ -1032,6 +1063,48 @@ mod tests {
         );
         assert!(unit.contains("ExecStart=\"/opt/My Apps/myownmesh\" serve"));
         assert!(unit.contains("Environment=\"MYOWNMESH_HOME=/home/u/My Mesh\""));
+    }
+
+    #[test]
+    fn systemd_env_escapes_directive_injection_and_controls() {
+        let malicious = "info\"'100%\n[Service]\nExecStart=/bin/sh -c evil\\tail\r\t";
+        let unit = render_systemd_unit(
+            Path::new("/usr/local/bin/myownmesh"),
+            Scope::System,
+            &env(&[("MYOWNMESH_LOG", malicious)]),
+        );
+        let environment_lines = unit
+            .lines()
+            .filter(|line| line.starts_with("Environment="))
+            .collect::<Vec<_>>();
+        assert_eq!(environment_lines.len(), 1);
+        assert_eq!(
+            environment_lines[0],
+            "Environment=\"MYOWNMESH_LOG=info\\\"'100%%\\n[Service]\\nExecStart=/bin/sh -c evil\\\\tail\\r\\t\""
+        );
+        assert_eq!(
+            unit.lines()
+                .filter(|line| line.starts_with("ExecStart="))
+                .count(),
+            1
+        );
+        assert_eq!(unit.lines().filter(|line| *line == "[Service]").count(), 1);
+    }
+
+    #[test]
+    fn systemd_env_preserves_unmatched_apostrophe() {
+        assert_eq!(
+            systemd_env("MYOWNMESH_LOG", "O'Brien"),
+            "\"MYOWNMESH_LOG=O'Brien\""
+        );
+    }
+
+    #[test]
+    fn systemd_env_preserves_balanced_apostrophes() {
+        assert_eq!(
+            systemd_env("MYOWNMESH_LOG", "before'quoted'after"),
+            "\"MYOWNMESH_LOG=before'quoted'after\""
+        );
     }
 
     // ---- launchd plist rendering ----
