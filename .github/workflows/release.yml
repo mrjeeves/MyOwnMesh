@@ -280,21 +280,27 @@ jobs:
   # myownmesh-linux-aarch64.tar.gz name is already taken by the dynamic-glibc
   # DESKTOP build (the `bundles` matrix), so the appliance asset must not collide
   # with it. See .cargo/config.toml and docs/NANOKVM.md.
-  daemon-aarch64-musl:
-    name: Build (linux-aarch64-musl)
+  daemon-arm-musl:
+    name: Build (${{ matrix.platform.name }})
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { name: linux-aarch64-musl, target: aarch64-unknown-linux-musl }
+          - { name: linux-armv7-musl, target: armv7-unknown-linux-musleabihf, zigbuild: "0.19.8" }
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ matrix.platform.target }}
 
       - name: Cache (daemon workspace)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
-          key: daemon-aarch64-musl
+          key: daemon-${{ matrix.platform.name }}
 
       # Build the static aarch64 musl binary with Zig as the C compiler + linker
       # (cargo-zigbuild). Unlike riscv64 there is no vendor-ISA attribute-merge
@@ -302,27 +308,31 @@ jobs:
       # the riscv64 job. The `-u getrandom` guard in .cargo/config.toml still
       # applies — it is a static-musl hazard, not a riscv64 one.
       - name: Install Zig + cargo-zigbuild
+        env:
+          ZIGBUILD_VERSION: ${{ matrix.platform.zigbuild }}
         run: |
           set -e
           python3 -m pip install --upgrade "ziglang==0.13.0"
           printf '#!/usr/bin/env bash\nexec python3 -m ziglang "$@"\n' | sudo tee /usr/local/bin/zig >/dev/null
           sudo chmod +x /usr/local/bin/zig
           zig version
-          cargo install cargo-zigbuild --locked
+          args=(--locked)
+          if [[ -n "$ZIGBUILD_VERSION" ]]; then args+=(--version "$ZIGBUILD_VERSION"); fi
+          cargo install cargo-zigbuild "${args[@]}"
 
-      - name: Build daemon (aarch64 musl)
+      - name: Build static ARM daemon
         run: |
           zig version
-          cargo zigbuild --release --bin myownmesh --target aarch64-unknown-linux-musl
+          cargo zigbuild --locked --release --bin myownmesh --target ${{ matrix.platform.target }}
 
       - name: Package portable daemon binary
         shell: bash
         run: |
           set -e
-          BIN=target/aarch64-unknown-linux-musl/release/myownmesh
+          BIN=target/${{ matrix.platform.target }}/release/myownmesh
           [[ -f "$BIN" ]] || { echo "daemon binary not found at $BIN"; exit 1; }
           mkdir -p dist-bin
-          NAME="myownmesh-linux-aarch64-musl"
+          NAME="myownmesh-${{ matrix.platform.name }}"
           cp "$BIN" "dist-bin/myownmesh"
           tar -czf "dist-bin/${NAME}.tar.gz" -C dist-bin myownmesh
           (cd dist-bin && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
@@ -344,7 +354,7 @@ jobs:
   # still releases exactly as before.
   sign:
     name: Sign release artifacts (minisign)
-    needs: [bundles, daemon-riscv64, daemon-aarch64-musl]
+    needs: [bundles, daemon-riscv64, daemon-arm-musl]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

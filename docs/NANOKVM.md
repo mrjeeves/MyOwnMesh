@@ -58,6 +58,13 @@ philosophy the riscv64 build follows. Note the two differences from riscv64:
   `.cargo/config.toml`) is a *static-musl* hazard, not a riscv64 one, so the
   aarch64-musl target carries the same `-Wl,-u,getrandom` rustflag.
 
+### NanoKVM Go (ARMv7)
+
+Run `just build-nanokvm-go` to build the static ARMv7 hard-float daemon.
+The release workflow packages it as `myownmesh-linux-armv7-musl.tar.gz`
+with a SHA-256 checksum. NanoKVM Go consumes that asset in its system
+image and application packaging.
+
 ### Why Zig, not the Sophgo C906 toolchain
 
 NanoKVM's Go server is built with the device's Sophgo host-tools
