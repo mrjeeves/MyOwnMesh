@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.21"
+version = "0.3.22"
 edition = "2021"
 rust-version = "1.88.0"
 license = "MIT"
@@ -26,10 +26,10 @@ webrtc-util = { path = "vendor/webrtc-util" }
 
 [workspace.dependencies]
 # Internal crates
-myownmesh-core = { path = "crates/myownmesh-core", version = "0.3.21" }
-myownmesh-signaling = { path = "crates/myownmesh-signaling", version = "0.3.21" }
-myownmesh-services = { path = "crates/myownmesh-services", version = "0.3.21" }
-myownmesh-updater = { path = "crates/myownmesh-updater", version = "0.3.21" }
+myownmesh-core = { path = "crates/myownmesh-core", version = "0.3.22" }
+myownmesh-signaling = { path = "crates/myownmesh-signaling", version = "0.3.22" }
+myownmesh-services = { path = "crates/myownmesh-services", version = "0.3.22" }
+myownmesh-updater = { path = "crates/myownmesh-updater", version = "0.3.22" }
 
 # Async runtime
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs", "signal", "process"] }
@@ -54,8 +54,8 @@ webrtc-util = "0.11"
 # WebSocket (Nostr signaling)
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.10"
 
 # DNS-SD / mDNS (LAN signaling). Pure Rust — no avahi/bonjour binding, so it
 # cross-compiles for the riscv64-musl NanoKVM target and coexists with an

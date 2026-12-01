@@ -1,22 +1,42 @@
 name: Release
 
-# Triggered by the immutable `v*` tag that `just release X.Y.Z` pushes.
-# workflow_dispatch is only an escape hatch for rebuilding an existing tag.
+# Tag pushes are the normal release path. A manual retry must run on the tag.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build (e.g. v0.2.0)"
+        description: "Existing release tag (e.g. v0.3.22)"
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  MYOWNMESH_RELEASE_PUBKEY: ${{ vars.MYOWNMESH_RELEASE_PUBKEY }}
 
 jobs:
+  preflight:
+    name: Verify release tag and public key
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13.17"
+      - run: python3 scripts/release-assets.py verify-tag
+
   bundles:
     name: Build (${{ matrix.platform.name }})
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -35,34 +55,9 @@ jobs:
           - { name: windows-x86_64, os: windows-latest,   target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.platform.os }}
     steps:
-      - uses: actions/checkout@v4
-
-      # Guard against the "tag says v0.2.0, binary reports 0.1.5"
-      # trap. The daemon binary embeds CARGO_PKG_VERSION (via
-      # [workspace.package].version) at compile time, and the GUI's
-      # window title pulls from gui/src-tauri/Cargo.toml. If any
-      # manifest disagrees with the tag, every install will misreport
-      # itself and the self-update poll will loop forever. The
-      # workspace Cargo.toml is the source of truth; scripts/bump-version.sh
-      # keeps the GUI sub-workspace files in sync.
-      - name: Verify tag matches manifest versions
-        shell: bash
-        run: |
-          set -e
-          TAG="${{ inputs.tag || github.ref_name }}"
-          EXPECTED="${TAG#v}"
-          fail() { echo "::error::$*"; exit 1; }
-          got_workspace=$(awk '
-            /^\[workspace\.package\]/ {in_pkg=1; next}
-            /^\[/ {in_pkg=0}
-            in_pkg && /^version =/ {gsub(/[ "]/, "", $0); split($0, a, "="); print a[2]; exit}
-          ' Cargo.toml)
-          got_gui_cargo=$(awk -F\" '/^version = / {print $2; exit}' gui/src-tauri/Cargo.toml)
-          got_gui_pkg=$(node -e "console.log(require('./gui/package.json').version)")
-          [[ "$got_workspace" == "$EXPECTED" ]] || fail "Cargo.toml [workspace.package].version is $got_workspace, expected $EXPECTED (tag $TAG). Run 'just release $EXPECTED' to bump."
-          [[ "$got_gui_cargo" == "$EXPECTED" ]] || fail "gui/src-tauri/Cargo.toml version is $got_gui_cargo, expected $EXPECTED (tag $TAG). Run 'just release $EXPECTED' to bump."
-          [[ "$got_gui_pkg"   == "$EXPECTED" ]] || fail "gui/package.json version is $got_gui_pkg, expected $EXPECTED (tag $TAG). Run 'just release $EXPECTED' to bump."
-          echo "Manifest versions match tag $TAG ($EXPECTED)."
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # Tauri build needs the GTK / webkit stack on Linux; the
       # headless daemon doesn't, but installing here covers both
@@ -75,22 +70,32 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev libssl-dev xdg-utils
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Require rustup
+        shell: bash
+        run: command -v rustup
+
+      - uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88.0
         with:
           targets: ${{ matrix.platform.target }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13.17"
 
       # Two separate Cargo workspaces in this repo — the headless
       # daemon at the root, and the Tauri GUI under `gui/src-tauri`.
       # Each gets its own cache scope so they don't stomp each other.
       - name: Cache (daemon workspace)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          cache-bin: false
           workspaces: . -> target
           key: daemon-${{ matrix.platform.os }}
 
       - name: Cache (GUI workspace)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          cache-bin: false
           workspaces: gui/src-tauri -> target
           key: gui-${{ matrix.platform.os }}
 
@@ -101,13 +106,13 @@ jobs:
       # in this repo, so point the action at the GUI manifest
       # explicitly — otherwise it fails with "No pnpm version is
       # specified".
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: gui/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: "24.23.0"
           cache: pnpm
           cache-dependency-path: gui/pnpm-lock.yaml
 
@@ -119,24 +124,24 @@ jobs:
       # ship it alongside the GUI installer so users get one
       # download per platform that contains both halves.
       - name: Build daemon
-        run: cargo build --release --bin myownmesh --target ${{ matrix.platform.target }}
+        run: cargo build --locked --release --bin myownmesh --target ${{ matrix.platform.target }}
 
-      # Build the Tauri GUI bundle. tauri-action runs `pnpm tauri
-      # build` under the hood and uploads the resulting installers
-      # (.deb / .AppImage / .dmg / .msi / .exe) to the named
-      # release. `projectPath: gui` points it at the GUI's own
-      # workspace so it doesn't try to build the daemon as a Tauri
-      # crate.
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Build the existing Tauri bundles in local mode. Only the signing job
+      # can write to GitHub Releases.
+      - name: Build desktop installers
+        id: tauri
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         with:
           projectPath: gui
-          tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: ${{ inputs.tag || github.ref_name }}
-          releaseDraft: false
-          prerelease: false
-          args: --target ${{ matrix.platform.target }}
+          args: --target ${{ matrix.platform.target }} -- --locked
+
+      - name: Collect desktop installers
+        env:
+          TAURI_ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+          PLATFORM: ${{ matrix.platform.name }}
+          TARGET: ${{ matrix.platform.target }}
+        shell: bash
+        run: python scripts/release-assets.py collect-bundles "$PLATFORM" "gui/src-tauri/target/$TARGET/release/bundle" dist-bin
 
       # Package the portable daemon binary as a tarball / zip so
       # users who don't want the GUI installer can `curl | tar` it.
@@ -145,12 +150,13 @@ jobs:
       - name: Package portable daemon binary
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
           BIN=target/${{ matrix.platform.target }}/release/myownmesh
           if [[ "${{ runner.os }}" == "Windows" ]]; then BIN="${BIN}.exe"; fi
           if [[ ! -f "$BIN" ]]; then
             echo "daemon binary not found at $BIN"; exit 1
           fi
+          python scripts/release-assets.py verify-key "$BIN"
           mkdir -p dist-bin
           NAME="myownmesh-${{ matrix.platform.name }}"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
@@ -162,6 +168,7 @@ jobs:
             tar -czf "dist-bin/${NAME}.tar.gz" -C dist-bin myownmesh
             (cd dist-bin && (sha256sum "${NAME}.tar.gz" || shasum -a 256 "${NAME}.tar.gz") > "${NAME}.tar.gz.sha256")
           fi
+          rm -f dist-bin/myownmesh dist-bin/myownmesh.exe
 
       # Package the portable GUI binary the same way, so the curl|sh
       # installer can drop `myownmesh-gui` next to `myownmesh` on PATH
@@ -173,7 +180,7 @@ jobs:
       - name: Package portable GUI binary
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
           BIN=gui/src-tauri/target/${{ matrix.platform.target }}/release/myownmesh-gui
           if [[ "${{ runner.os }}" == "Windows" ]]; then BIN="${BIN}.exe"; fi
           if [[ ! -f "$BIN" ]]; then
@@ -193,219 +200,129 @@ jobs:
             rm -f dist-bin/myownmesh-gui
           fi
 
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          files: |
-            dist-bin/myownmesh-*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: release-${{ matrix.platform.name }}
+          path: dist-bin/
+          if-no-files-found: error
+          overwrite: true
 
-  # The NanoKVM device target (Sophgo SG2002, T-Head C906 — riscv64 + musl).
-  # Daemon ONLY: the Tauri GUI doesn't cross-compile here and isn't wanted on an
-  # appliance. Built with the same Sophgo host-tools toolchain the NanoKVM
-  # firmware uses, so `riscv64-unknown-linux-musl-gcc` matches .cargo/config.toml
-  # exactly (no env overrides). Ships a static-musl myownmesh-linux-riscv64.tar.gz
-  # — the asset a NanoKVM installs at its pinned `.myownmesh-rev`. See
-  # docs/NANOKVM.md. A separate job (not a `bundles` matrix row) because that
-  # matrix also builds the GUI, which has no riscv64 target.
-  daemon-riscv64:
-    name: Build (linux-riscv64)
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@1.88.0
-        with:
-          targets: riscv64gc-unknown-linux-musl
-
-      - name: Cache (daemon workspace)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: . -> target
-          key: daemon-riscv64
-
-      # Build the static rv64gc musl binary with Zig as the C compiler + linker
-      # (cargo-zigbuild). We deliberately do NOT use the device's Sophgo C906
-      # host-tools: that gcc defaults to the T-Head vendor ISA
-      # (rv64imafdcv0p7xthead), but rustc emits standard rv64gc objects, and GNU
-      # ld cannot merge the vendor arch attributes with them — it dies with
-      # "failed to merge target specific data of file ... libc.a(...)" when
-      # linking Rust's self-contained musl libc. Zig links them cleanly, and a
-      # static-musl rv64gc binary still runs on the C906 (full rv64gc base ISA).
-      # Sourced from PyPI + crates.io (no fragile musl-gcc download). See
-      # .cargo/config.toml and docs/NANOKVM.md.
-      - name: Install Zig + cargo-zigbuild
-        run: |
-          set -e
-          python3 -m pip install --upgrade "ziglang==0.13.0"
-          printf '#!/usr/bin/env bash\nexec python3 -m ziglang "$@"\n' | sudo tee /usr/local/bin/zig >/dev/null
-          sudo chmod +x /usr/local/bin/zig
-          zig version
-          cargo install cargo-zigbuild --locked
-
-      - name: Build daemon (riscv64 musl)
-        run: |
-          zig version
-          cargo zigbuild --release --bin myownmesh --target riscv64gc-unknown-linux-musl
-
-      - name: Package portable daemon binary
-        shell: bash
-        run: |
-          set -e
-          BIN=target/riscv64gc-unknown-linux-musl/release/myownmesh
-          [[ -f "$BIN" ]] || { echo "daemon binary not found at $BIN"; exit 1; }
-          mkdir -p dist-bin
-          NAME="myownmesh-linux-riscv64"
-          cp "$BIN" "dist-bin/myownmesh"
-          tar -czf "dist-bin/${NAME}.tar.gz" -C dist-bin myownmesh
-          (cd dist-bin && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
-          rm -f dist-bin/myownmesh
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          files: |
-            dist-bin/myownmesh-*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  # The NanoKVM-Pro device target (Axera AX630C, 2×Cortex-A53 — aarch64 + musl).
-  # Daemon ONLY, same appliance rationale as daemon-riscv64: static-musl so it
-  # runs on the Pro's glibc Ubuntu rootfs without a glibc-version dependency, and
-  # immune to CI-runner/rootfs glibc drift. Built with cargo-zigbuild (Zig cross-
-  # compiles from the x86_64 runner — no arm runner needed). Ships
-  # myownmesh-linux-aarch64-musl.tar.gz — the asset a NanoKVM-Pro installs at its
-  # pinned `.myownmesh-rev`. NOTE the `-musl` suffix: the plain
-  # myownmesh-linux-aarch64.tar.gz name is already taken by the dynamic-glibc
-  # DESKTOP build (the `bundles` matrix), so the appliance asset must not collide
-  # with it. See .cargo/config.toml and docs/NANOKVM.md.
-  daemon-arm-musl:
+  appliance:
     name: Build (${{ matrix.platform.name }})
+    needs: preflight
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         platform:
+          - { name: linux-riscv64, target: riscv64gc-unknown-linux-musl }
           - { name: linux-aarch64-musl, target: aarch64-unknown-linux-musl }
-          - { name: linux-armv7-musl, target: armv7-unknown-linux-musleabihf, zigbuild: "0.19.8" }
+          - { name: linux-armv7-musl, target: armv7-unknown-linux-musleabihf }
+    env:
+      PLATFORM: ${{ matrix.platform.name }}
+      TARGET: ${{ matrix.platform.target }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require rustup
+        run: command -v rustup
+      - uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88.0
         with:
           targets: ${{ matrix.platform.target }}
-
-      - name: Cache (daemon workspace)
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: . -> target
+          cache-bin: false
           key: daemon-${{ matrix.platform.name }}
-
-      # Build the static aarch64 musl binary with Zig as the C compiler + linker
-      # (cargo-zigbuild). Unlike riscv64 there is no vendor-ISA attribute-merge
-      # conflict on aarch64; Zig is used purely for toolchain-free CI parity with
-      # the riscv64 job. The `-u getrandom` guard in .cargo/config.toml still
-      # applies — it is a static-musl hazard, not a riscv64 one.
-      - name: Install Zig + cargo-zigbuild
-        env:
-          ZIGBUILD_VERSION: ${{ matrix.platform.zigbuild }}
-        run: |
-          set -e
-          python3 -m pip install --upgrade "ziglang==0.13.0"
-          printf '#!/usr/bin/env bash\nexec python3 -m ziglang "$@"\n' | sudo tee /usr/local/bin/zig >/dev/null
-          sudo chmod +x /usr/local/bin/zig
-          zig version
-          args=(--locked)
-          if [[ -n "$ZIGBUILD_VERSION" ]]; then args+=(--version "$ZIGBUILD_VERSION"); fi
-          cargo install cargo-zigbuild "${args[@]}"
-
-      - name: Build static ARM daemon
-        run: |
-          zig version
-          cargo zigbuild --locked --release --bin myownmesh --target ${{ matrix.platform.target }}
-
-      - name: Package portable daemon binary
+      - name: Install Zig and cargo-zigbuild
+        run: bash scripts/setup-cross-tools.sh "$TARGET"
+      - name: Build static daemon
+        run: cargo zigbuild --locked --release --bin myownmesh --target "$TARGET"
+      - name: Package portable daemon
         shell: bash
         run: |
-          set -e
-          BIN=target/${{ matrix.platform.target }}/release/myownmesh
-          [[ -f "$BIN" ]] || { echo "daemon binary not found at $BIN"; exit 1; }
-          mkdir -p dist-bin
-          NAME="myownmesh-${{ matrix.platform.name }}"
-          cp "$BIN" "dist-bin/myownmesh"
-          tar -czf "dist-bin/${NAME}.tar.gz" -C dist-bin myownmesh
-          (cd dist-bin && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
-          rm -f dist-bin/myownmesh
-
-      - uses: softprops/action-gh-release@v2
+          set -euo pipefail
+          bin="target/$TARGET/release/myownmesh"
+          python3 scripts/release-assets.py verify-key "$bin"
+          mkdir dist-bin
+          archive="myownmesh-$PLATFORM.tar.gz"
+          tar -czf "dist-bin/$archive" -C "$(dirname "$bin")" myownmesh
+          (cd dist-bin && sha256sum "$archive" > "$archive.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          files: |
-            dist-bin/myownmesh-*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: release-${{ matrix.platform.name }}
+          path: dist-bin/
+          if-no-files-found: error
+          overwrite: true
 
-  # Detached Ed25519 (minisign) signatures over the portable archives, so the
-  # self-updater can prove provenance, not just integrity. Runs once after all
-  # platform bundles upload, and is a NO-OP until the maintainer configures the
-  # MINISIGN_SECRET_KEY secret (and bakes MYOWNMESH_RELEASE_PUBKEY into the
-  # shipped build) — see RELEASE-SIGNING.md. Gating means an unconfigured repo
-  # still releases exactly as before.
-  sign:
-    name: Sign release artifacts (minisign)
-    needs: [bundles, daemon-riscv64, daemon-arm-musl]
+  publish:
+    name: Verify, sign and publish the draft
+    needs: [bundles, appliance]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - name: Gate on signing key
-        id: gate
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-        run: |
-          if [ -n "$MINISIGN_SECRET_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::MINISIGN_SECRET_KEY not configured — skipping signing; artifacts ship SHA-256-only. See RELEASE-SIGNING.md."
-          fi
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13.17"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: build-artifacts
+          pattern: release-*
+      - name: Validate complete build output
+        run: python3 scripts/release-assets.py assemble build-artifacts staged
       - name: Install minisign
-        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
         run: |
-          set -e
-          curl -fsSL -o minisign.tar.gz \
-            https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz
-          tar -xzf minisign.tar.gz
-          sudo install -m 0755 minisign-linux/x86_64/minisign /usr/local/bin/minisign
-
-      - name: Download release artifacts
-        if: steps.gate.outputs.enabled == 'true'
+          set -euo pipefail
+          temp_dir=$(mktemp -d "$RUNNER_TEMP/myownmesh-minisign.XXXXXX")
+          archive="$temp_dir/minisign-0.11-linux.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz
+          printf '%s  %s\n' f0a0954413df8531befed169e447a66da6868d79052ed7e892e50a4291af7ae0 "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$temp_dir"
+          printf '%s\n' "$temp_dir/minisign-linux/x86_64" >> "$GITHUB_PATH"
+      - name: Sign and verify locally
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          set -e
-          mkdir -p signing
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir signing \
-            --pattern 'myownmesh-*.tar.gz' --pattern 'myownmesh-*.zip'
-
-      - name: Sign and upload signatures
-        if: steps.gate.outputs.enabled == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
         run: |
-          set -e
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > signing/minisign.key
-          cd signing
-          shopt -s nullglob
-          # Password-less CI key (see RELEASE-SIGNING.md): no prompt, </dev/null
-          # guards against ever hanging on one.
-          for f in myownmesh-*.tar.gz myownmesh-*.zip; do
-            minisign -S -s minisign.key -m "$f" -x "$f.minisig" </dev/null
+          set -euo pipefail
+          if [[ -z "$MINISIGN_SECRET_KEY" ]]; then
+            echo "::error::Set the MINISIGN_SECRET_KEY repository secret before releasing."
+            exit 1
+          fi
+          umask 077
+          key_file=$(mktemp "$RUNNER_TEMP/myownmesh-signing-key.XXXXXX")
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key_file"
+          unset MINISIGN_SECRET_KEY
+          for asset in staged/*; do
+            if [[ "$asset" == *.sha256 ]]; then continue; fi
+            minisign -S -s "$key_file" -m "$asset" -x "$asset.minisig" </dev/null
           done
-          rm -f minisign.key
-          gh release upload "$TAG" myownmesh-*.minisig --repo "$GITHUB_REPOSITORY" --clobber
+          python3 scripts/release-assets.py verify-signed staged
+      - name: Upload and verify GitHub draft before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release-assets.py verify-tag
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then
+              echo "::error::Release $TAG is already public."
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --verify-tag --draft --title "$TAG"
+          fi
+          gh release upload "$TAG" staged/* --clobber
+          gh release download "$TAG" --dir remote
+          python3 scripts/release-assets.py verify-signed staged --remote remote
+          python3 scripts/release-assets.py verify-tag
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release edit "$TAG" --draft=false

@@ -8,9 +8,11 @@ The self-updater (`myownmesh-updater`) verifies every downloaded artifact:
    (`MYOWNMESH_RELEASE_PUBKEY`), a valid detached **minisign** signature
    (`<asset>.minisig`) over the artifact is **required** before it is staged.
 
-Until you complete the one-time setup below, releases keep working exactly as
-before (SHA-256-only); the signing CI job is a no-op and the client logs that
-signing isn't configured.
+The release workflow requires a configured key pair. Each standalone daemon
+carries the release public key. The final job signs every installer and portable
+archive, verifies the signatures, compares the downloaded draft assets against
+the verified local files, and publishes the draft. A missing setting, key
+mismatch, or failed verification stops publication.
 
 ## One-time setup
 
@@ -24,26 +26,12 @@ signing isn't configured.
    - `minisign.key` is the **secret key** — treat it like any signing secret.
 
 2. **Add the secret key to GitHub Actions** as repository secret
-   `MINISIGN_SECRET_KEY` (the full contents of `minisign.key`). The `sign` job in
-   `.github/workflows/release.yml` keys off this secret.
+   `MINISIGN_SECRET_KEY` (the full contents of `minisign.key`).
 
-3. **Bake the public key into the shipped binaries.** Set
-   `MYOWNMESH_RELEASE_PUBKEY` to the base64 public-key string (line 2 of
-   `minisign.pub`) in the build environment of the **Build daemon** and
-   **tauri-action** steps, e.g.:
-
-   ```yaml
-   env:
-     MYOWNMESH_RELEASE_PUBKEY: ${{ vars.MYOWNMESH_RELEASE_PUBKEY }}
-   ```
-
-   A repo *variable* is fine — the public key isn't secret. Once set,
-   `RELEASE_PUBKEY` in `crates/myownmesh-updater/src/lib.rs` is `Some(...)` and
-   the client refuses any artifact without a valid signature.
-
-4. **Cut a test release** and confirm `.minisig` sidecars sit next to each
-   `myownmesh-*.tar.gz` / `.zip`, and that `myownmesh update` on a build compiled
-   with the pubkey accepts it.
+3. **Set the GitHub Actions repository variable `MYOWNMESH_RELEASE_PUBKEY`** to
+   the base64 public-key string from line 2 of `minisign.pub`. The release
+   workflow embeds this value in every daemon it packages and uses it to
+   verify the signatures.
 
 ## Note on the bundled daemon
 
