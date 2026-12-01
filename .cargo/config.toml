@@ -68,3 +68,10 @@ rustflags = [
     "-C", "target-feature=+crt-static",
     "-C", "link-arg=-Wl,-u,getrandom",
 ]
+
+# NanoKVM Go ships a 32-bit ARMv7 hard-float userspace.
+[target.armv7-unknown-linux-musleabihf]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=-Wl,-u,getrandom",
+]

@@ -46,8 +46,7 @@ jobs:
         run: cargo test --workspace --no-fail-fast
 
   # Validate the static-musl appliance daemons actually cross-compile on every
-  # PR — not just at release time. Both riscv64 (NanoKVM) and aarch64-musl
-  # (NanoKVM-Pro) are the exact `cargo zigbuild` invocations release.yml ships,
+  # PR — not just at release time. Use the same targets as release.yml,
   # so a broken .cargo/config.toml, a dependency that won't cross-compile, or the
   # static-musl getrandom link regression is caught here instead of at release.
   # NOTE: this job deliberately has no RUSTFLAGS env, so .cargo/config.toml's
@@ -61,6 +60,7 @@ jobs:
         target:
           - riscv64gc-unknown-linux-musl
           - aarch64-unknown-linux-musl
+          - armv7-unknown-linux-musleabihf
     steps:
       - uses: actions/checkout@v4
 
@@ -78,13 +78,30 @@ jobs:
           key: daemon-cross-${{ matrix.target }}
 
       - name: Install Zig + cargo-zigbuild
+        env:
+          ZIGBUILD_VERSION: ${{ matrix.target == 'armv7-unknown-linux-musleabihf' && '0.19.8' || '' }}
         run: |
           set -e
           python3 -m pip install --upgrade "ziglang==0.13.0"
           printf '#!/usr/bin/env bash\nexec python3 -m ziglang "$@"\n' | sudo tee /usr/local/bin/zig >/dev/null
           sudo chmod +x /usr/local/bin/zig
           zig version
-          cargo install cargo-zigbuild --locked
+          args=(--locked)
+          if [[ -n "$ZIGBUILD_VERSION" ]]; then args+=(--version "$ZIGBUILD_VERSION"); fi
+          cargo install cargo-zigbuild "${args[@]}"
 
       - name: Cross-build daemon
-        run: cargo zigbuild --release --bin myownmesh --target ${{ matrix.target }}
+        run: cargo zigbuild --locked --release --bin myownmesh --target ${{ matrix.target }}
+
+      - name: Verify and run the ARMv7 daemon
+        if: matrix.target == 'armv7-unknown-linux-musleabihf'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+          bin=target/armv7-unknown-linux-musleabihf/release/myownmesh
+          LC_ALL=C readelf -h "$bin" | grep 'hard-float ABI'
+          if LC_ALL=C readelf -l "$bin" | grep -q INTERP; then
+            echo "Expected a static daemon" >&2
+            exit 1
+          fi
+          qemu-arm "$bin" --version

@@ -101,6 +101,17 @@ build-aarch64-musl: setup-aarch64-musl
 # Product alias, mirroring build-nanokvm := build-risc.
 alias build-nanokvm-pro := build-aarch64-musl
 
+# NanoKVM Go uses an ARMv7 hard-float userspace.
+setup-armv7-musl:
+    @rustup target add armv7-unknown-linux-musleabihf
+    @command -v cargo-zigbuild >/dev/null 2>&1 || cargo install cargo-zigbuild --version 0.19.8 --locked
+    @zig version
+
+build-armv7-musl: setup-armv7-musl
+    @cargo zigbuild --locked --release --bin myownmesh --target armv7-unknown-linux-musleabihf
+
+alias build-nanokvm-go := build-armv7-musl
+
 # Run the GUI (Tauri + Svelte) with hot reload. The GUI auto-spawns
 # the daemon as a child process, so this is the only command you
 # need for a normal dev session. We pre-build the daemon binary so
