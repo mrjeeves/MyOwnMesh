@@ -16,6 +16,7 @@
 //! 5. Drop the [`PeerSession`] to tear down, or call
 //!    [`PeerSession::close`] for explicit shutdown.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,7 @@ use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::signaling_state::RTCSignalingState;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -570,6 +572,7 @@ impl Transport {
                 data_channel,
                 video_tracks: std::sync::Mutex::new(video_tracks),
                 audio_tracks: std::sync::Mutex::new(audio_tracks),
+                rtcp_receivers: parking_lot::Mutex::new(HashMap::new()),
                 max_lanes: self.media_lanes,
                 events_tx,
                 role,
@@ -1551,6 +1554,7 @@ pub struct PeerSession {
     /// await).
     video_tracks: std::sync::Mutex<Vec<Option<LaneSlot>>>,
     audio_tracks: std::sync::Mutex<Vec<Option<LaneSlot>>>,
+    rtcp_receivers: parking_lot::Mutex<HashMap<usize, tokio::task::AbortHandle>>,
     /// Device lane ceiling (see [`resolve_media_lanes`]).
     max_lanes: usize,
     events_tx: mpsc::UnboundedSender<TransportEvent>,
@@ -1611,6 +1615,7 @@ impl PeerSession {
     /// REMOTE side's media sections regardless of our own lane count), so it
     /// is equally capable of freezing the engine invisibly.
     pub async fn set_remote_description(&self, desc: RTCSessionDescription) -> Result<()> {
+        let is_answer = desc.sdp_type == RTCSdpType::Answer;
         debug!(
             sdp_type = %desc.sdp_type,
             sdp_bytes = desc.sdp.len(),
@@ -1619,7 +1624,98 @@ impl PeerSession {
         self.pc
             .set_remote_description(desc)
             .await
-            .map_err(|e| Error::Transport(format!("set_remote_description: {e}")))
+            .map_err(|e| Error::Transport(format!("set_remote_description: {e}")))?;
+        if is_answer {
+            self.drain_receiver_rtcp().await;
+        }
+        Ok(())
+    }
+
+    /// Receiver-side sender reports use a separate SRTCP stream from the
+    /// feedback drained by `attach_track`. Start as soon as SDP negotiates an
+    /// inbound track: a quiet track can receive reports before its first RTP
+    /// packet, so waiting for `on_track` can leave the queue unread.
+    async fn drain_receiver_rtcp(&self) {
+        for transceiver in self.pc.get_transceivers().await {
+            if !transceiver.current_direction().has_recv() {
+                continue;
+            }
+            let receiver = transceiver.receiver().await;
+            let id = Arc::as_ptr(&receiver) as usize;
+            let mut drains = self.rtcp_receivers.lock();
+            drains.retain(|_, task| !task.is_finished());
+            drains.entry(id).or_insert_with(|| {
+                tokio::spawn(async move {
+                    // Match the SRTCP session's receive buffer so a compound
+                    // report can be read in one operation by the interceptors.
+                    let mut buf = vec![0; 8192];
+                    // webrtc-rs marks the receiver Started before it binds
+                    // the track's RTCP reader. Allow that setup to complete.
+                    let mut startup_retries = 40;
+                    loop {
+                        match receiver.read(&mut buf).await {
+                            Ok(_) => startup_retries = 0,
+                            Err(
+                                webrtc::Error::ErrExistingTrack
+                                | webrtc::Error::ErrInterceptorNotBind,
+                            ) if startup_retries > 0 => {
+                                startup_retries -= 1;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .abort_handle()
+            });
+        }
+    }
+
+    /// Current local SDP populated with the candidates already gathered by
+    /// the ICE agent. Replaying this does not change the ICE generation.
+    pub(crate) async fn local_sdp(&self, kind: RTCSdpType) -> Option<String> {
+        self.pc
+            .local_description()
+            .await
+            .filter(|desc| desc.sdp_type == kind)
+            .map(|desc| desc.sdp)
+    }
+
+    /// Resend the answer to an already applied offer and accept any ICE
+    /// candidates that were gathered after the first transmission.
+    pub(crate) async fn answer_replayed_offer(
+        &self,
+        sdp: &str,
+        max_candidates: usize,
+    ) -> Option<String> {
+        let answer = self.local_sdp(RTCSdpType::Answer).await?;
+        let remote = self.pc.remote_description().await?;
+        let active_ufrags = sdp_ice_ufrags(&remote.sdp);
+        if remote.sdp_type != RTCSdpType::Offer
+            || sdp_fingerprint(sdp) != sdp_fingerprint(&remote.sdp)
+            || sdp_ice_ufrags(sdp) != active_ufrags
+        {
+            return None;
+        }
+        for candidate in sdp
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_prefix("a=candidate:"))
+            .take(max_candidates)
+        {
+            let candidate = LocalIceCandidate {
+                candidate: candidate.to_string(),
+                sdp_mid: None,
+                sdp_mline_index: None,
+                username_fragment: None,
+            };
+            if candidate_matches_ufrags(&candidate, &active_ufrags) {
+                if let Err(error) = self.add_ice_candidate(candidate).await {
+                    debug!(%error, "candidate on replayed offer could not be applied");
+                }
+            }
+        }
+        Some(answer)
     }
 
     /// DTLS fingerprint of the currently-applied remote description, if any.
@@ -1685,6 +1781,7 @@ impl PeerSession {
             .set_local_description(answer.clone())
             .await
             .map_err(|e| Error::Transport(format!("set_local_description (answer): {e}")))?;
+        self.drain_receiver_rtcp().await;
         debug!("create_answer: local description applied");
         Ok(answer)
     }
@@ -2141,6 +2238,9 @@ impl PeerSession {
     /// `RTCPeerConnection::drop`.
     pub async fn close(&self) -> Result<()> {
         debug!("closing peer connection");
+        for (_, drain) in self.rtcp_receivers.lock().drain() {
+            drain.abort();
+        }
         self.pc
             .close()
             .await
@@ -3388,6 +3488,32 @@ mod tests {
 
         assert!(off_open, "offerer never saw DataChannelOpen");
         assert!(ans_open, "answerer never saw DataChannelOpen");
+
+        // A negotiated media track may be idle. No RTP has been sent and
+        // on_track has not fired, but its RTCP sender reports must still be
+        // read and handed to the receiver's interceptors.
+        let sender = offerer.pc.get_senders().await.remove(0);
+        let ssrc = sender.get_parameters().await.encodings[0].ssrc;
+        let report: Box<dyn webrtc::rtcp::packet::Packet + Send + Sync> =
+            Box::new(webrtc::rtcp::sender_report::SenderReport {
+                ssrc,
+                packet_count: 337,
+                octet_count: 791,
+                ..Default::default()
+            });
+        offerer.pc.write_rtcp(&[report]).await.expect("send RTCP");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let stats = answerer.pc.get_stats().await;
+                if stats.reports.values().any(|entry| {
+                    matches!(entry, webrtc::stats::StatsReportType::RemoteOutboundRTP(report)
+                        if report.ssrc == ssrc && report.reports_sent > 0 && report.packets_sent == 337)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("idle track's RTCP sender report never reached the receiver");
 
         offerer
             .send(Bytes::from_static(b"hello"))
