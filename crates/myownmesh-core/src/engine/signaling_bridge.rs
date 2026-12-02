@@ -25,6 +25,7 @@
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use myownmesh_signaling::local::{LocalBroker, LocalInbound, LocalOutbound};
 use myownmesh_signaling::mdns::{
@@ -166,6 +167,7 @@ fn resolve_app_id() -> String {
 /// the Nostr driver's per-event ring — comfortably covers the
 /// busiest realistic mesh without unbounded growth.
 const GATE_SEEN_CAPACITY: usize = 2048;
+const OFFER_DUPLICATE_WINDOW: Duration = Duration::from_secs(3);
 
 /// Engine-facing delivery gate shared by every driver pump attached
 /// to one network. Announces and departures pass through untouched
@@ -179,7 +181,7 @@ const GATE_SEEN_CAPACITY: usize = 2048;
 /// wedges WebRTC permanently.
 struct InboundGate {
     tx: mpsc::UnboundedSender<SignalingInbound>,
-    seen: Mutex<VecDeque<u64>>,
+    seen: Mutex<VecDeque<(u64, Instant)>>,
 }
 
 impl InboundGate {
@@ -193,16 +195,29 @@ impl InboundGate {
     /// Deliver to the engine unless it's a cross-driver duplicate.
     /// Returns `false` once the engine side is gone (pump exits).
     fn deliver(&self, msg: SignalingInbound) -> bool {
+        self.deliver_at(msg, Instant::now())
+    }
+
+    fn deliver_at(&self, msg: SignalingInbound, now: Instant) -> bool {
         if let Some(key) = dedup_key(&msg) {
             let mut seen = self.seen.lock();
-            if seen.contains(&key) {
-                trace!(kind = msg.kind_name(), "cross-driver duplicate dropped");
-                return true;
+            if let Some(index) = seen.iter().position(|(old, _)| *old == key) {
+                // An identified offer can be retried if its answer was lost.
+                // The engine handles that idempotently. Keep collapsing the
+                // mDNS/Nostr copies from each transmission.
+                let retryable = matches!(&msg, SignalingInbound::Offer { offer_id, .. } if !offer_id.is_empty());
+                if !retryable
+                    || now.saturating_duration_since(seen[index].1) < OFFER_DUPLICATE_WINDOW
+                {
+                    trace!(kind = msg.kind_name(), "cross-driver duplicate dropped");
+                    return true;
+                }
+                seen.remove(index);
             }
             if seen.len() >= GATE_SEEN_CAPACITY {
                 seen.pop_front();
             }
-            seen.push_back(key);
+            seen.push_back((key, now));
         }
         self.tx.send(msg).is_ok()
     }
@@ -839,6 +854,21 @@ mod tests {
         assert!(gate.deliver(offer("peer-a", "sdp-1"))); // via the other driver
         assert!(rx.try_recv().is_ok(), "first delivery lands");
         assert!(rx.try_recv().is_err(), "duplicate swallowed");
+    }
+
+    #[test]
+    fn offer_replay_passes_after_the_cross_driver_duplicate_window() {
+        let (gate, mut rx) = gate_with_rx();
+        let now = Instant::now();
+        assert!(gate.deliver_at(offer("peer-a", "sdp-1"), now));
+        assert!(gate.deliver_at(offer("peer-a", "sdp-1"), now));
+        assert!(gate.deliver_at(offer("peer-a", "sdp-1"), now + OFFER_DUPLICATE_WINDOW));
+        assert!(rx.try_recv().is_ok(), "original offer delivered");
+        assert!(rx.try_recv().is_ok(), "retransmission delivered");
+        assert!(
+            rx.try_recv().is_err(),
+            "cross-driver copy still deduplicated"
+        );
     }
 
     /// Distinct negotiations (different SDP — every ICE restart or

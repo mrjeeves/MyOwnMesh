@@ -492,98 +492,8 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             // Rate-limited globally so N peers all reacting to a
             // join don't produce N^2 publishes.
             maybe_reactive_announce(state);
-            // If we already have a session for this peer that's
-            // stuck at Sighted (PC created but data channel never
-            // opened) and we're the Offerer, re-poke the other
-            // side with a fresh offer. webrtc-rs `create_offer`
-            // calls `set_local_description` internally, which
-            // kicks off a new ICE gathering cycle on the same PC
-            // — no teardown needed, the remote handles the
-            // renegotiation transparently. Rate-limited per-peer
-            // via `last_offer_sent_at` so the announce burst from
-            // a REQ replay (we've observed ~14 in one ms) doesn't
-            // translate into a fan of fourteen offers. Only fires
-            // for `Sighted` so once the channel opens and status
-            // advances to `Handshaking` / `Active` / etc. we stop
-            // re-offering automatically — no extra teardown
-            // logic, no extra timer.
-            let reoffer_session = if role == Role::Offerer
-                && !state.local_socket_recovery_active()
-                && !state.peer_is_closing(&device_id)
-            {
-                state.peers.get(&device_id).and_then(|p| {
-                    let mut data = p.state.write();
-                    if !matches!(data.status, PeerStatus::Sighted) {
-                        return None;
-                    }
-                    let due = data
-                        .last_offer_sent_at
-                        .map(|prev| {
-                            Instant::now().duration_since(prev)
-                                >= Duration::from_millis(REOFFER_MIN_INTERVAL_MS)
-                        })
-                        .unwrap_or(true);
-                    if !due {
-                        return None;
-                    }
-                    data.last_offer_sent_at = Some(Instant::now());
-                    p.session.lock().clone().map(|session| (session, p.epoch))
-                })
-            } else {
-                None
-            };
-            if let Some((session, epoch)) = reoffer_session {
-                if state.local_socket_recovery_active() {
-                    // The circuit may have armed after the selection above.
-                    // Undo the throttle stamp so the recovery announce can
-                    // drive this re-offer instead of losing it for the window.
-                    if let Some(peer) = state
-                        .peers
-                        .get(&device_id)
-                        .filter(|peer| peer.epoch == epoch)
-                    {
-                        peer.state.write().last_offer_sent_at = None;
-                    }
-                    return;
-                }
-                match session.create_offer().await {
-                    Ok(desc) => {
-                        if !peer_epoch_matches(state, &device_id, epoch) {
-                            return;
-                        }
-                        if state.local_socket_recovery_active() {
-                            if let Some(peer) = state
-                                .peers
-                                .get(&device_id)
-                                .filter(|peer| peer.epoch == epoch)
-                            {
-                                peer.state.write().last_offer_sent_at = None;
-                            }
-                            return;
-                        }
-                        state.log_diag_with(
-                            crate::events::DiagLevel::Debug,
-                            "signaling",
-                            format!("re-offer to {} (stuck at Sighted)", short_peer(&device_id)),
-                            serde_json::json!({
-                                "peer": device_id,
-                                "sdp_bytes": desc.sdp.len(),
-                                "reason": "stuck-at-sighted",
-                            }),
-                        );
-                        let Some(offer_id) = issue_offer_id(state, &device_id, epoch) else {
-                            return;
-                        };
-                        let _ = state.signaling_tx.send(SignalingOutbound::Offer {
-                            device_id: device_id.clone(),
-                            offer_id,
-                            sdp: desc.sdp,
-                        });
-                    }
-                    Err(e) => {
-                        warn!(peer = %device_id, "re-offer create_offer failed: {e}");
-                    }
-                }
+            if role == Role::Offerer {
+                replay_initial_offer(state, &device_id).await;
             }
             // A live peer that re-announced while its ICE is down most
             // likely had its network move — the answerer side of a handoff
@@ -706,6 +616,32 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                 trace!(peer = %device_id, "deferring inbound offer during local socket recovery");
                 return;
             }
+            let already_answered = state.peers.get(&device_id).and_then(|peer| {
+                if offer_id.is_empty()
+                    || peer.state.read().last_answered_offer_id.as_deref() != Some(&offer_id)
+                {
+                    return None;
+                }
+                let session = peer.session.lock().clone()?;
+                Some((session, peer.epoch))
+            });
+            if let Some((session, epoch)) = already_answered {
+                if let Ok(Some(sdp)) = tokio::time::timeout(
+                    Duration::from_millis(scheduler::ICE_INTROSPECT_TIMEOUT_MS),
+                    session.answer_replayed_offer(&sdp, MAX_PENDING_REMOTE_CANDIDATES),
+                )
+                .await
+                {
+                    if peer_epoch_matches(state, &device_id, epoch) {
+                        let _ = state.signaling_tx.send(SignalingOutbound::Answer {
+                            device_id,
+                            offer_id,
+                            sdp,
+                        });
+                    }
+                }
+                return;
+            }
             // If we didn't already start an answerer, do so now.
             let role = Role::Answerer;
             state.log_diag_with(
@@ -811,6 +747,11 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                             format!("answer sent to {}", short_peer(&device_id)),
                             serde_json::json!({ "peer": device_id, "sdp_bytes": desc.sdp.len() }),
                         );
+                        if let Some(peer) = state.peers.get(&device_id).filter(|p| p.epoch == epoch)
+                        {
+                            peer.state.write().last_answered_offer_id =
+                                (!offer_id.is_empty()).then(|| offer_id.clone());
+                        }
                         let _ = state.signaling_tx.send(SignalingOutbound::Answer {
                             device_id: device_id.clone(),
                             offer_id: offer_id.clone(),
@@ -1056,6 +997,54 @@ pub(crate) async fn try_reoffer(state: &Arc<NetworkState>, device_id: &str) {
     // back, the intent must preserve that explicit user action.
     maybe_reactive_announce(state);
     ensure_peer_session(state, device_id.to_string(), Role::Offerer).await;
+}
+
+/// A relay or LAN exchange can lose the first offer, answer, or trickle frames.
+/// Replay the same outstanding initial offer with the candidates gathered so
+/// far. A fresh offer would supersede an answer still on its way and might
+/// never emit the already-gathered candidates again.
+async fn replay_initial_offer(state: &Arc<NetworkState>, device_id: &str) {
+    if state.is_offline()
+        || state.local_socket_recovery_active()
+        || state.peer_is_closing(device_id)
+    {
+        return;
+    }
+    let pending = state.peers.get(device_id).and_then(|peer| {
+        let session = peer.session.lock().clone()?;
+        let mut data = peer.state.write();
+        let offer_id = data.pending_offer_id.clone()?;
+        let last_sent = data.last_offer_sent_at?;
+        if data.data_channel_open
+            || data.remote_description_set
+            || last_sent.elapsed() < Duration::from_millis(scheduler::INITIAL_OFFER_REPLAY_MS)
+        {
+            return None;
+        }
+        data.last_offer_sent_at = Some(Instant::now());
+        Some((session, peer.epoch, offer_id))
+    });
+    let Some((session, epoch, offer_id)) = pending else {
+        return;
+    };
+    let Ok(Some(sdp)) = tokio::time::timeout(
+        Duration::from_millis(scheduler::ICE_INTROSPECT_TIMEOUT_MS),
+        session.local_sdp(RTCSdpType::Offer),
+    )
+    .await
+    else {
+        return;
+    };
+    let still_pending = state.peers.get(device_id).is_some_and(|peer| {
+        peer.epoch == epoch && peer.state.read().pending_offer_id.as_deref() == Some(&offer_id)
+    });
+    if still_pending && !state.local_socket_recovery_active() {
+        let _ = state.signaling_tx.send(SignalingOutbound::Offer {
+            device_id: device_id.to_string(),
+            offer_id,
+            sdp,
+        });
+    }
 }
 
 /// Drive the media-lane renegotiations the transport flagged — OFF the
@@ -1625,6 +1614,7 @@ async fn connect_peer(
         state.record_reconnect_intent(device_id, sticky);
         return;
     }
+    state.allow_explicit_connect(device_id);
     ensure_peer_session(state, device_id.to_string(), Role::Offerer).await;
     // Nudge presence so the relays are warm and the remote sees us promptly;
     // globally rate-limited, so this can't add signaling load.
@@ -1636,6 +1626,9 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
         || state.local_socket_recovery_active()
         || state.peer_is_closing(&device_id)
     {
+        return;
+    }
+    if role == Role::Offerer && state.unanswered_connect_delayed(&device_id, Instant::now()) {
         return;
     }
     // Return only if we already hold a live *session* for this peer. A
@@ -4108,6 +4101,141 @@ mod tests {
             state.has_reconnect_intent("peer-x"),
             "backing off keeps the intent — it's retried later, not dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn unanswered_rebuilds_back_off_even_when_discovery_repeats() {
+        let state = build_test_state("unanswered-rebuilds");
+        let peer = "unanswered-peer";
+        let mut now = Instant::now();
+        for delay in [2, 8, 30, 60, 120, 120] {
+            state.record_reconnect_intent(peer, false);
+            state.back_off_unanswered_connect(peer, now);
+            assert!(state.unanswered_connect_delayed(peer, now + Duration::from_secs(delay - 1)));
+            assert!(!state.unanswered_connect_delayed(peer, now + Duration::from_secs(delay)));
+            now += Duration::from_secs(delay + 30);
+        }
+        assert!(
+            state.flush_reconnect_intents().is_empty(),
+            "relay reconnect must not bypass backoff"
+        );
+        ensure_peer_session(&state, peer.into(), Role::Offerer).await;
+        assert!(
+            !state.peers.contains_key(peer),
+            "discovery must not bypass backoff"
+        );
+        state.allow_explicit_connect(peer);
+        assert!(!state.unanswered_connect_delayed(peer, Instant::now()));
+        state.clear_reconnect_intent(peer);
+        assert!(!state.has_reconnect_intent(peer));
+    }
+
+    #[tokio::test]
+    async fn replayed_offer_recovers_a_lost_answer_and_trickle_candidates() {
+        if cfg!(windows) && std::env::var("MYOWNMESH_RUN_LAN_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let offerer = build_test_state("offer-replay-offerer");
+        let answerer = build_test_state("offer-replay-answerer");
+        let from = offerer.identity.public_id().to_string();
+        let to = answerer.identity.public_id().to_string();
+        let mut offers = offerer.take_signaling_outbound_rx().unwrap();
+        let mut answers = answerer.take_signaling_outbound_rx().unwrap();
+
+        ensure_peer_session(&offerer, to.clone(), Role::Offerer).await;
+        let SignalingOutbound::Offer {
+            offer_id: id, sdp, ..
+        } = offers.try_recv().unwrap()
+        else {
+            panic!("expected initial offer");
+        };
+        handle_signaling_inbound(
+            &answerer,
+            SignalingInbound::Offer {
+                device_id: from.clone(),
+                offer_id: id.clone(),
+                sdp,
+            },
+        )
+        .await;
+        assert!(matches!(
+            answers.try_recv().unwrap(),
+            SignalingOutbound::Answer { .. }
+        ));
+        // Drop that answer. These test states have no transport-event pump on
+        // the engine side, so both sides' trickle candidates are also lost.
+        let (receiver, epoch) = {
+            let peer = answerer.peers.get(&from).unwrap();
+            let session = peer.session.lock().clone().unwrap();
+            (session, peer.epoch)
+        };
+        let sender = offerer
+            .peers
+            .get(&to)
+            .unwrap()
+            .session
+            .lock()
+            .clone()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let offer = sender.local_sdp(RTCSdpType::Offer).await.unwrap();
+                let answer = receiver.local_sdp(RTCSdpType::Answer).await.unwrap();
+                if offer.contains("a=candidate:") && answer.contains("a=candidate:") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both peers gathered candidates");
+        offerer
+            .peers
+            .get(&to)
+            .unwrap()
+            .state
+            .write()
+            .last_offer_sent_at =
+            Some(Instant::now() - Duration::from_millis(scheduler::INITIAL_OFFER_REPLAY_MS));
+        replay_initial_offer(&offerer, &to).await;
+        let SignalingOutbound::Offer { offer_id, sdp, .. } = offers.try_recv().unwrap() else {
+            panic!("expected replayed offer");
+        };
+        assert_eq!(offer_id, id);
+        assert!(sdp.contains("a=candidate:"));
+        handle_signaling_inbound(
+            &answerer,
+            SignalingInbound::Offer {
+                device_id: from.clone(),
+                offer_id,
+                sdp,
+            },
+        )
+        .await;
+        assert_eq!(answerer.peers.get(&from).unwrap().epoch, epoch);
+        let SignalingOutbound::Answer { offer_id, sdp, .. } = answers.try_recv().unwrap() else {
+            panic!("expected replayed answer");
+        };
+        assert_eq!(offer_id, id);
+        assert!(sdp.contains("a=candidate:"));
+        handle_signaling_inbound(
+            &offerer,
+            SignalingInbound::Answer {
+                device_id: to,
+                offer_id,
+                sdp,
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !receiver.has_data_channel().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("data channel recovered using the replayed SDP");
+        sender.close().await.unwrap();
+        receiver.close().await.unwrap();
     }
 
     #[tokio::test]
