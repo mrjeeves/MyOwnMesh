@@ -136,6 +136,7 @@ HEARTBEAT_TIMEOUT_MS                = 30_000              // silence past TIMEOU
 WAKE_DETECTION_THRESHOLD_MS         = HEARTBEAT_INTERVAL_MS * 2  // 60s tick gap = "we slept"
 WAKE_COALESCE_MS                    = 2_000               // dedupe wake events fired close together
 WAKE_PROBE_DELAY_MS                 = 1_500               // tier-2 probe wait (also the announce-driven probe's confirm window)
+ANNOUNCE_LIVENESS_IDLE_MS           = HEARTBEAT_INTERVAL_MS + WAKE_PROBE_DELAY_MS
 LIVENESS_PROBE_MIN_INTERVAL_MS      = 5_000               // single-flight floor for the announce-driven liveness probe
 
 ICE_DISCONNECTED_RESTART_MS         = 1_000               // tier-2.5 watchdog: how long Disconnected before restart
