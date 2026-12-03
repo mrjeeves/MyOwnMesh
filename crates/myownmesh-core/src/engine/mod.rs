@@ -672,6 +672,13 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                     ensure_peer_session(state, device_id, Role::Offerer).await;
                     return;
                 }
+                // Presence alone cannot start an answerer negotiation. Keep
+                // the device visible and wait for its directed offer before
+                // allocating a transport or starting the connect watchdog.
+                if role == Role::Answerer {
+                    note_sighted_without_dialing(state, &device_id, "awaiting offer");
+                    return;
+                }
                 let dial = {
                     let topo = state.topology_impl.read();
                     if topo.prunes() {
@@ -688,7 +695,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                     }
                 };
                 if dial {
-                    ensure_peer_session(state, device_id, role).await;
+                    ensure_peer_session(state, device_id, Role::Offerer).await;
                 } else {
                     note_sighted_without_dialing(state, &device_id, "no topology edge");
                 }
@@ -1552,7 +1559,7 @@ pub(crate) async fn renegotiate_ice(
 }
 
 /// Record a signaling-discovered peer as `Sighted` **without** opening a
-/// WebRTC session — the Silent-network discovery path. Inserts a session-less
+/// WebRTC session. Inserts a session-less
 /// [`PeerConnection`] placeholder (default status `Sighted`) so the peer shows
 /// up in [`NetworkState::peer_snapshot`] / `JoinedNetwork::peers()` and emits a
 /// one-time [`PeerEvent::Sighted`], but no ICE/DTLS/handshake happens. The
@@ -1638,13 +1645,8 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
     {
         return;
     }
-    // Return only if we already hold a live *session* for this peer. A
-    // session-less discovery placeholder — what a Silent network records for a
-    // co-present peer it hasn't dialed (see `note_sighted_without_dialing`) —
-    // must be upgraded to a real session here (by a deliberate `connect_peer`
-    // or by answering that peer's inbound offer), not short-circuited. On every
-    // non-Silent network no session-less entry ever exists, so this is exactly
-    // the previous `contains_key` guard.
+    // An existing transport is already handling this peer. A discovery
+    // entry can be upgraded when we dial it or receive its offer.
     if state
         .peers
         .get(&device_id)
@@ -1695,13 +1697,25 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
     // data channel hasn't opened within DATA_CHANNEL_OPEN_TIMEOUT_MS of
     // now, the attempt is reclaimed and rebuilt (see
     // `ice_watchdog::poll_all`).
-    peer.state.write().session_started_at = Some(Instant::now());
-    state.peers.insert(device_id.clone(), peer.clone());
-
-    state.emit(MeshEvent::Peer(PeerEvent::Sighted {
-        network_id: state.network_id.clone(),
-        device_id: device_id.clone(),
-    }));
+    let previous = state.peers.insert(device_id.clone(), peer.clone());
+    {
+        let mut data = peer.state.write();
+        data.session_started_at = Some(Instant::now());
+        if let Some(previous) = &previous {
+            // ICE can arrive between discovery and SDP. Its username
+            // fragment will be checked when the offer is applied.
+            let mut discovered = previous.state.write();
+            data.pending_remote_candidates =
+                std::mem::take(&mut discovered.pending_remote_candidates);
+            data.diag.remote_candidates = std::mem::take(&mut discovered.diag.remote_candidates);
+        }
+    }
+    if previous.is_none() {
+        state.emit(MeshEvent::Peer(PeerEvent::Sighted {
+            network_id: state.network_id.clone(),
+            device_id: device_id.clone(),
+        }));
+    }
     state.log_diag_with(
         crate::events::DiagLevel::Info,
         "peer",
@@ -3640,6 +3654,56 @@ mod tests {
                 scheduler::DATA_CHANNEL_OPEN_TIMEOUT_MS + 5_000,
             ))
             .expect("test host monotonic clock has enough headroom")
+    }
+
+    #[tokio::test]
+    async fn automatic_answerer_waits_for_an_offer_and_preserves_early_ice() {
+        let state = build_test_state("answerer-waits-for-offer");
+        let peer = "2".repeat(52);
+        assert!(peer.as_str() < state.identity.public_id());
+
+        for _ in 0..2 {
+            handle_signaling_inbound(
+                &state,
+                SignalingInbound::PeerAnnounced {
+                    device_id: peer.clone(),
+                },
+            )
+            .await;
+            ice_watchdog::poll_all(&state).await;
+            let entry = state.peers.get(&peer).expect("peer remains visible");
+            assert_eq!(entry.state.read().status, PeerStatus::Sighted);
+            assert!(entry.state.read().session_started_at.is_none());
+            assert!(entry.session.lock().is_none());
+        }
+
+        handle_signaling_inbound(
+            &state,
+            SignalingInbound::Candidate {
+                device_id: peer.clone(),
+                candidate: crate::transport::LocalIceCandidate {
+                    candidate: "candidate:1 1 udp 2122260223 192.0.2.1 42000 typ host".into(),
+                    sdp_mid: None,
+                    sdp_mline_index: None,
+                    username_fragment: Some("early".into()),
+                },
+            },
+        )
+        .await;
+
+        // The inbound offer handler opens an answerer before applying SDP.
+        ensure_peer_session(&state, peer.clone(), Role::Answerer).await;
+        let entry = state.peers.get(&peer).expect("answerer exists");
+        let data = entry.state.read();
+        assert!(entry.session.lock().is_some());
+        assert!(data.session_started_at.is_some());
+        assert_eq!(data.pending_remote_candidates.len(), 1);
+        assert_eq!(
+            data.pending_remote_candidates[0]
+                .username_fragment
+                .as_deref(),
+            Some("early")
+        );
     }
 
     #[tokio::test]

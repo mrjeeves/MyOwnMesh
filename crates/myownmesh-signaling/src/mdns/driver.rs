@@ -455,6 +455,13 @@ async fn send_directed(shared: &Arc<Shared>, to: String, msg: SignalingMessage) 
             peer = %&to[..to.len().min(16)],
             "mdns peer unreachable on every due advertised address: {e}"
         );
+        #[cfg(not(any(target_os = "ios", feature = "system-dnssd")))]
+        {
+            let keys = shared.key_to_peer.lock();
+            for (key, _) in keys.iter().filter(|(_, peer)| **peer == to) {
+                shared.discovery.verify_endpoint(key, entry.port);
+            }
+        }
     }
 }
 
@@ -483,9 +490,8 @@ fn merge_peer_entry(
     }
 }
 
-/// Pick endpoints whose backoff has elapsed. If every address is cooling,
-/// probe only the one due soonest so the control plane can self-heal without
-/// turning a burst of ICE candidates into a burst of socket timeouts.
+/// Pick endpoints whose backoff has elapsed. A burst of directed frames
+/// must not bypass the cooldown when every address is unreachable.
 fn dial_candidates(
     shared: &Shared,
     peer: &str,
@@ -514,21 +520,14 @@ fn select_dial_candidates(
             .map(|h| (h.retry_after, h.failures))
             .unwrap_or((now, 0))
     });
-    let mut due: Vec<_> = endpoints
-        .iter()
-        .copied()
+    endpoints
+        .into_iter()
         .filter(|endpoint| {
             health
                 .get(&(peer.to_string(), *endpoint))
                 .is_none_or(|h| h.retry_after <= now)
         })
-        .collect();
-    if due.is_empty() {
-        if let Some(first) = endpoints.first().copied() {
-            due.push(first);
-        }
-    }
-    due
+        .collect()
 }
 
 fn note_endpoint_failures(shared: &Shared, peer: &str, endpoints: &[SocketAddr], now: Instant) {
@@ -870,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn all_cooling_endpoints_allow_one_earliest_probe() {
+    fn unreachable_endpoints_wait_for_backoff() {
         let now = Instant::now();
         let entry = PeerEntry {
             addrs: vec![
@@ -898,9 +897,10 @@ mod tests {
             ),
         ]);
 
+        assert!(select_dial_candidates(&health, "peer", &entry, now).is_empty());
         assert_eq!(
-            select_dial_candidates(&health, "peer", &entry, now),
-            vec![second]
+            select_dial_candidates(&health, "peer", &entry, now + Duration::from_secs(2)),
+            vec![second],
         );
     }
 }

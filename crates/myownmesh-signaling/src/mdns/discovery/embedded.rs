@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
+use std::time::Instant;
 
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo, VERIFY_TIMEOUT_DEFAULT};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tracing::{debug, trace};
@@ -30,6 +31,7 @@ static NEXT_SUBSCRIPTION: AtomicU64 = AtomicU64::new(1);
 struct Browser {
     subscribers: HashMap<u64, mpsc::UnboundedSender<DiscoveryEvent>>,
     cache: HashMap<String, DiscoveryEvent>,
+    verify_after: HashMap<String, Instant>,
 }
 
 impl Browser {
@@ -48,10 +50,22 @@ impl Browser {
             }
             DiscoveryEvent::Removed { key } => {
                 self.cache.remove(key);
+                self.verify_after.remove(key);
             }
         }
         self.subscribers
             .retain(|_, tx| tx.send(event.clone()).is_ok());
+    }
+
+    fn needs_verification(&mut self, key: &str, failed_port: u16, now: Instant) -> bool {
+        if !matches!(self.cache.get(key), Some(DiscoveryEvent::Resolved { port, .. }) if *port == failed_port)
+            || self.verify_after.get(key).is_some_and(|due| *due > now)
+        {
+            return false;
+        }
+        self.verify_after
+            .insert(key.to_string(), now + VERIFY_TIMEOUT_DEFAULT);
+        true
     }
 }
 
@@ -161,6 +175,28 @@ impl Discovery {
         }
     }
 
+    /// Reconfirm a cached service after its TCP endpoint fails. The daemon
+    /// queries the instance's SRV and address records and expires stale data.
+    pub fn verify_endpoint(&self, key: &str, failed_port: u16) {
+        let owner = self.shared.lock();
+        let Some(shared) = owner.as_ref() else {
+            return;
+        };
+        let mut browsers = shared.browsers.lock();
+        let Some(browser) = browsers.get_mut(&self.service_type) else {
+            return;
+        };
+        if browser.needs_verification(key, failed_port, Instant::now()) {
+            if let Err(error) = shared
+                .daemon
+                .verify(key.to_string(), VERIFY_TIMEOUT_DEFAULT)
+            {
+                browser.verify_after.remove(key);
+                debug!(%error, "mdns endpoint verification could not start");
+            }
+        }
+    }
+
     /// Detach this network. Only the last owner shuts down the daemon.
     pub fn shutdown(&self) {
         if let Some(shared) = self.shared.lock().take() {
@@ -236,6 +272,24 @@ mod tests {
             port: 42,
             txt: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn failed_listener_is_rechecked_once_and_a_new_resolution_supersedes_it() {
+        let mut browser = Browser::default();
+        let now = Instant::now();
+        assert!(!browser.needs_verification("peer", 42, now));
+        browser.publish(resolved("peer"));
+        assert!(browser.needs_verification("peer", 42, now));
+        assert!(!browser.needs_verification("peer", 42, now));
+        assert!(browser.needs_verification("peer", 42, now + VERIFY_TIMEOUT_DEFAULT));
+        browser.publish(DiscoveryEvent::Resolved {
+            key: "peer".into(),
+            addrs: vec![],
+            port: 43,
+            txt: HashMap::new(),
+        });
+        assert!(!browser.needs_verification("peer", 42, now + VERIFY_TIMEOUT_DEFAULT * 2));
     }
 
     #[tokio::test]

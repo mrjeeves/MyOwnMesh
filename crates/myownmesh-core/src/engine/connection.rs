@@ -111,8 +111,8 @@ pub struct PeerStateData {
     /// this, the attempt is treated as failed and rebuilt. Replaces the
     /// old ICE-`Checking` timeout — we time the reliable milestone (a data
     /// channel that actually opened) instead of webrtc-rs's unreliable ICE
-    /// connection state. `None` only for the session-less peers some unit
-    /// tests insert; set in `ensure_peer_session` when the session opens.
+    /// connection state. Discovery entries have no timestamp until
+    /// `ensure_peer_session` opens a session.
     pub session_started_at: Option<Instant>,
     /// A media lane opened or closed on this session and the SDP no
     /// longer matches — the media-renegotiation pass owes this peer one
