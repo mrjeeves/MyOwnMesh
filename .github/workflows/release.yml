@@ -19,11 +19,10 @@ concurrency:
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
-  MYOWNMESH_RELEASE_PUBKEY: ${{ vars.MYOWNMESH_RELEASE_PUBKEY }}
 
 jobs:
   preflight:
-    name: Verify release tag and public key
+    name: Verify release tag
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -156,7 +155,6 @@ jobs:
           if [[ ! -f "$BIN" ]]; then
             echo "daemon binary not found at $BIN"; exit 1
           fi
-          python scripts/release-assets.py verify-key "$BIN"
           mkdir -p dist-bin
           NAME="myownmesh-${{ matrix.platform.name }}"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
@@ -243,7 +241,6 @@ jobs:
         run: |
           set -euo pipefail
           bin="target/$TARGET/release/myownmesh"
-          python3 scripts/release-assets.py verify-key "$bin"
           mkdir dist-bin
           archive="myownmesh-$PLATFORM.tar.gz"
           tar -czf "dist-bin/$archive" -C "$(dirname "$bin")" myownmesh
@@ -256,7 +253,7 @@ jobs:
           overwrite: true
 
   publish:
-    name: Verify, sign and publish the draft
+    name: Verify and publish the draft
     needs: [bundles, appliance]
     runs-on: ubuntu-22.04
     permissions:
@@ -274,36 +271,6 @@ jobs:
           pattern: release-*
       - name: Validate complete build output
         run: python3 scripts/release-assets.py assemble build-artifacts staged
-      - name: Install minisign
-        shell: bash
-        run: |
-          set -euo pipefail
-          temp_dir=$(mktemp -d "$RUNNER_TEMP/myownmesh-minisign.XXXXXX")
-          archive="$temp_dir/minisign-0.11-linux.tar.gz"
-          curl -fsSL -o "$archive" https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz
-          printf '%s  %s\n' f0a0954413df8531befed169e447a66da6868d79052ed7e892e50a4291af7ae0 "$archive" | sha256sum --check
-          tar -xzf "$archive" -C "$temp_dir"
-          printf '%s\n' "$temp_dir/minisign-linux/x86_64" >> "$GITHUB_PATH"
-      - name: Sign and verify locally
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -z "$MINISIGN_SECRET_KEY" ]]; then
-            echo "::error::Set the MINISIGN_SECRET_KEY repository secret before releasing."
-            exit 1
-          fi
-          umask 077
-          key_file=$(mktemp "$RUNNER_TEMP/myownmesh-signing-key.XXXXXX")
-          trap 'rm -f "$key_file"' EXIT
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key_file"
-          unset MINISIGN_SECRET_KEY
-          for asset in staged/*; do
-            if [[ "$asset" == *.sha256 ]]; then continue; fi
-            minisign -S -s "$key_file" -m "$asset" -x "$asset.minisig" </dev/null
-          done
-          python3 scripts/release-assets.py verify-signed staged
       - name: Upload and verify GitHub draft before publication
         env:
           GH_TOKEN: ${{ github.token }}
@@ -322,7 +289,7 @@ jobs:
           fi
           gh release upload "$TAG" staged/* --clobber
           gh release download "$TAG" --dir remote
-          python3 scripts/release-assets.py verify-signed staged --remote remote
+          python3 scripts/release-assets.py verify-draft staged remote
           python3 scripts/release-assets.py verify-tag
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
           gh release edit "$TAG" --draft=false

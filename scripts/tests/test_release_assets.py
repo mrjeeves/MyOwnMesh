@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import importlib.util
 import json
@@ -14,7 +13,6 @@ SPEC = importlib.util.spec_from_file_location("release_assets", SCRIPT)
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
 TAG = "v0.3.22"
-PUBLIC_KEY = base64.b64encode(b"Ed" + bytes(40)).decode("ascii")
 
 
 class ReleaseAssetsTests(unittest.TestCase):
@@ -76,17 +74,16 @@ class ReleaseAssetsTests(unittest.TestCase):
 
     def test_remote_draft_must_match_every_verified_file(self):
         release.assemble(TAG, self.artifacts, self.staged)
-        payloads = set().union(*(payloads for payloads, _ in self.builds.values()))
-        for name in payloads:
-            (self.staged / f"{name}.minisig").write_bytes(b"fixture signature")
         remote = self.root / "remote"
         shutil.copytree(self.staged, remote)
-        with patch.dict("os.environ", {"MYOWNMESH_RELEASE_PUBKEY": PUBLIC_KEY}), patch.object(release.subprocess, "run") as minisign:
-            release.verify_signed(TAG, self.staged, remote)
-            self.assertEqual(minisign.call_count, len(payloads))
-            (remote / "MyOwnMesh_0.3.22_x64_en-US.msi").write_bytes(b"changed draft")
-            with self.assertRaisesRegex(ValueError, "GitHub draft differs"):
-                release.verify_signed(TAG, self.staged, remote)
+        release.verify_draft(TAG, self.staged, remote)
+        installer = remote / "MyOwnMesh_0.3.22_x64_en-US.msi"
+        installer.write_bytes(b"changed draft")
+        with self.assertRaisesRegex(ValueError, "GitHub draft differs"):
+            release.verify_draft(TAG, self.staged, remote)
+        installer.unlink()
+        with self.assertRaisesRegex(ValueError, "GitHub draft: missing.*msi"):
+            release.verify_draft(TAG, self.staged, remote)
 
     def test_release_tag_must_be_canonical_and_stable(self):
         self.assertEqual(release.release_version(TAG), "0.3.22")

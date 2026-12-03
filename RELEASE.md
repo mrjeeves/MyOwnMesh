@@ -10,8 +10,8 @@ just release 0.3.22
 
 The recipe synchronizes the daemon and GUI manifests and lockfiles, commits
 any version changes, and pushes the branch and version tag. The workflow
-verifies that the existing tag resolves to the checked-out commit, that the
-manifests match the tag, and that the release public key is configured.
+verifies that the existing tag resolves to the checked-out commit and that the
+manifests match the tag.
 
 To retry an existing draft manually, dispatch the workflow on the tag itself.
 
@@ -27,10 +27,11 @@ and Windows x86_64. The appliance matrix builds static musl daemons.
 - NanoKVM-Pro uses `myownmesh-linux-aarch64-musl.tar.gz`.
 - NanoKVM Go uses `myownmesh-linux-armv7-musl.tar.gz`.
 
-The final job checks the entire platform matrix and the portable checksums,
-signs the archives and installers, and uploads them to a draft. It downloads
-the draft assets and verifies them before making the release public. See
-[Release signing](RELEASE-SIGNING.md) for the required GitHub settings.
+The final job checks the entire platform matrix and the portable SHA-256
+checksums, then uploads the assets to a draft. It downloads the draft assets
+and compares them with the verified builds before making the release public.
+See [Release verification](RELEASE-SIGNING.md) for how downstream projects
+verify these downloads.
 
 ## What's published, what isn't
 

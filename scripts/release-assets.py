@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Collect and verify the platform artifacts for a signed GitHub release."""
+"""Collect and verify the platform artifacts for a GitHub release."""
 
 import argparse
-import base64
 import hashlib
 import json
 import os
@@ -23,13 +22,6 @@ def release_version(tag):
     return tag[1:]
 
 
-def public_key():
-    key = os.environ["MYOWNMESH_RELEASE_PUBKEY"]
-    decoded = base64.b64decode(key, validate=True)
-    require(len(decoded) == 42 and decoded.startswith(b"Ed"), "invalid minisign public key")
-    return key
-
-
 def verify_tag(tag):
     import tomllib
 
@@ -48,7 +40,6 @@ def verify_tag(tag):
     refs = subprocess.check_output(["git", "ls-remote", "--exit-code", "origin", ref, peeled], text=True)
     commits = {name: sha for sha, name in (line.split() for line in refs.splitlines())}
     require(commits.get(peeled, commits.get(ref)) == commit, f"remote tag {tag} must resolve to {commit}")
-    public_key()
 
 
 def bundles(version):
@@ -142,31 +133,22 @@ def assemble(tag, artifacts, destination):
             shutil.copyfile(source / name, destination / name)
 
 
-def verify_signed(tag, local, remote=None):
+def verify_draft(tag, local, remote):
     builds = expected_builds(tag)
     payloads = set().union(*(build[0] for build in builds.values()))
     portable = set().union(*(build[1] for build in builds.values()))
-    names = payloads | {f"{name}.sha256" for name in portable} | {f"{name}.minisig" for name in payloads}
-    verify_names((item.name for item in local.iterdir()), names, "signed artifacts")
+    names = payloads | {f"{name}.sha256" for name in portable}
+    verify_names((item.name for item in local.iterdir()), names, "staged artifacts")
     verify_checksums(local, portable)
-    key = public_key()
-    for name in sorted(payloads):
-        payload, signature = local / name, local / f"{name}.minisig"
-        require_file(payload)
-        require_file(signature)
-        subprocess.run(["minisign", "-Vm", str(payload), "-x", str(signature), "-P", key], check=True)
-    if remote is not None:
-        verify_names((item.name for item in remote.iterdir()), names, "GitHub draft")
-        for name in sorted(names):
-            require(digest(remote / name) == digest(local / name), f"GitHub draft differs for {name}")
+    verify_names((item.name for item in remote.iterdir()), names, "GitHub draft")
+    for name in sorted(names):
+        require(digest(remote / name) == digest(local / name), f"GitHub draft differs for {name}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verify-tag")
-    binary = commands.add_parser("verify-key")
-    binary.add_argument("binary", type=Path)
     collect = commands.add_parser("collect-bundles")
     collect.add_argument("platform")
     collect.add_argument("root", type=Path)
@@ -174,14 +156,11 @@ def main():
     assembly = commands.add_parser("assemble")
     assembly.add_argument("artifacts", type=Path)
     assembly.add_argument("destination", type=Path)
-    verify = commands.add_parser("verify-signed")
+    verify = commands.add_parser("verify-draft")
     verify.add_argument("local", type=Path)
-    verify.add_argument("--remote", type=Path)
+    verify.add_argument("remote", type=Path)
     args = parser.parse_args()
     try:
-        if args.command == "verify-key":
-            require(public_key().encode("ascii") in args.binary.read_bytes(), f"missing release key in {args.binary}")
-            return
         tag = os.environ["TAG"]
         if args.command == "verify-tag":
             verify_tag(tag)
@@ -190,7 +169,7 @@ def main():
         elif args.command == "assemble":
             assemble(tag, args.artifacts, args.destination)
         else:
-            verify_signed(tag, args.local, args.remote)
+            verify_draft(tag, args.local, args.remote)
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"release validation failed: {error}\n")
 
