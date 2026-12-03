@@ -34,9 +34,13 @@ pub const WAKE_COALESCE_MS: u64 = 2_000;
 /// Tier 2 wake-probe wait after pinging every peer.
 pub const WAKE_PROBE_DELAY_MS: u64 = 1_500;
 
+/// Allow an established link a full heartbeat interval and response grace
+/// before a presence announcement can trigger a liveness probe.
+pub const ANNOUNCE_LIVENESS_IDLE_MS: u64 = HEARTBEAT_INTERVAL_MS + WAKE_PROBE_DELAY_MS;
+
 /// Minimum gap between announce-driven liveness probes for the same peer.
 /// When a peer we hold as Active/Shelved re-announces but its inbound has
-/// gone silent past `STALE_INBOUND_MS`, we ping it and rebuild if no traffic
+/// gone silent past `ANNOUNCE_LIVENESS_IDLE_MS`, we ping it and rebuild if no traffic
 /// confirms within `WAKE_PROBE_DELAY_MS` (see
 /// `confirm_active_session_on_announce`). This floor single-flights that
 /// probe so a REQ-replay burst of announces can't stack probe tasks on one

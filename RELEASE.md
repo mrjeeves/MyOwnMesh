@@ -1,52 +1,37 @@
 # Releases
 
-Cutting a release:
+After the maintenance PR passes CI and merges, tag the reviewed commit on `main`.
+When the versions are already prepared in the PR, the release recipe has no
+version changes to commit:
 
 ```
-just release 0.2.8
+just release 0.3.22
 ```
 
-That recipe:
+The recipe synchronizes the daemon and GUI manifests and lockfiles, commits
+any version changes, and pushes the branch and version tag. The workflow
+verifies that the existing tag resolves to the checked-out commit and that the
+manifests match the tag.
 
-1. Bumps the version in every manifest that pins it via
-   `scripts/bump-version.sh` — root `Cargo.toml`
-   (`[workspace.package].version` + the matching pins under
-   `[workspace.dependencies]`), `gui/src-tauri/Cargo.toml`,
-   `gui/src-tauri/Cargo.lock`, and `gui/package.json`.
-2. Refreshes the root `Cargo.lock`.
-3. Commits the version bumps, pushes the branch, then triggers
-   `release.yml` via `gh workflow run` with `tag=v0.2.8`.
+To retry an existing draft manually, dispatch the workflow on the tag itself.
 
-The release workflow runs on `push: tags: v*` and on
-`workflow_dispatch` (which is what step 3 uses), then for each of
-`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`,
-`windows-x86_64`:
+```
+gh workflow run release.yml --ref v0.3.22 -f tag=v0.3.22
+```
 
-- Verifies the tag matches every manifest version (catches the
-  case where a maintainer pushed a tag without running
-  `just release`).
-- Builds the headless `myownmesh` daemon and packages it as
-  `myownmesh-<platform>.{tar.gz,zip}` + `.sha256` sidecar.
-- Builds the Tauri GUI bundle (.deb / .AppImage / .dmg / .msi /
-  .exe) via `tauri-action`.
-- Packages the portable `myownmesh-gui` binary as
-  `myownmesh-gui-<platform>.{tar.gz,zip}` + `.sha256` so the
-  `curl | sh` installer can drop it next to the daemon (a bare
-  `myownmesh` then opens the GUI).
-- Uploads everything to the GitHub release.
+The desktop matrix builds the daemon, the Tauri installers, and portable daemon
+and GUI archives for Linux x86_64 and ARM64, macOS Intel and Apple silicon,
+and Windows x86_64. The appliance matrix builds static musl daemons.
 
-Two extra **daemon-only** jobs run outside that matrix, building
-fully static musl binaries for the KVM appliances (no GUI, no glibc
-dependency): `daemon-riscv64` → `myownmesh-linux-riscv64.tar.gz`
-(NanoKVM) and `daemon-aarch64-musl` →
-`myownmesh-linux-aarch64-musl.tar.gz` (NanoKVM-Pro). Both are
-cross-compiled with `cargo-zigbuild`. Note the `-musl` suffix on the
-aarch64 appliance asset: the plain `myownmesh-linux-aarch64.tar.gz`
-is the dynamic-glibc **desktop** build, so the appliance name must
-not collide with it. See [`docs/NANOKVM.md`](docs/NANOKVM.md).
+- NanoKVM uses `myownmesh-linux-riscv64.tar.gz`.
+- NanoKVM-Pro uses `myownmesh-linux-aarch64-musl.tar.gz`.
+- NanoKVM Go uses `myownmesh-linux-armv7-musl.tar.gz`.
 
-The matrix mirrors MyOwnLLM's `release.yml` so behaviour is
-consistent across both apps.
+The final job checks the entire platform matrix and the portable SHA-256
+checksums, then uploads the assets to a draft. It downloads the draft assets
+and compares them with the verified builds before making the release public.
+See [Release verification](RELEASE-SIGNING.md) for how downstream projects
+verify these downloads.
 
 ## What's published, what isn't
 

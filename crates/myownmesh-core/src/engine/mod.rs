@@ -582,6 +582,13 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                     ensure_peer_session(state, device_id, Role::Offerer).await;
                     return;
                 }
+                // Presence alone cannot start an answerer negotiation. Keep
+                // the device visible and wait for its directed offer before
+                // allocating a transport or starting the connect watchdog.
+                if role == Role::Answerer {
+                    note_sighted_without_dialing(state, &device_id, "awaiting offer");
+                    return;
+                }
                 let dial = {
                     let topo = state.topology_impl.read();
                     if topo.prunes() {
@@ -598,7 +605,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                     }
                 };
                 if dial {
-                    ensure_peer_session(state, device_id, role).await;
+                    ensure_peer_session(state, device_id, Role::Offerer).await;
                 } else {
                     note_sighted_without_dialing(state, &device_id, "no topology edge");
                 }
@@ -1541,7 +1548,7 @@ pub(crate) async fn renegotiate_ice(
 }
 
 /// Record a signaling-discovered peer as `Sighted` **without** opening a
-/// WebRTC session — the Silent-network discovery path. Inserts a session-less
+/// WebRTC session. Inserts a session-less
 /// [`PeerConnection`] placeholder (default status `Sighted`) so the peer shows
 /// up in [`NetworkState::peer_snapshot`] / `JoinedNetwork::peers()` and emits a
 /// one-time [`PeerEvent::Sighted`], but no ICE/DTLS/handshake happens. The
@@ -1631,13 +1638,8 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
     if role == Role::Offerer && state.unanswered_connect_delayed(&device_id, Instant::now()) {
         return;
     }
-    // Return only if we already hold a live *session* for this peer. A
-    // session-less discovery placeholder — what a Silent network records for a
-    // co-present peer it hasn't dialed (see `note_sighted_without_dialing`) —
-    // must be upgraded to a real session here (by a deliberate `connect_peer`
-    // or by answering that peer's inbound offer), not short-circuited. On every
-    // non-Silent network no session-less entry ever exists, so this is exactly
-    // the previous `contains_key` guard.
+    // An existing transport is already handling this peer. A discovery
+    // entry can be upgraded when we dial it or receive its offer.
     if state
         .peers
         .get(&device_id)
@@ -1688,13 +1690,25 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
     // data channel hasn't opened within DATA_CHANNEL_OPEN_TIMEOUT_MS of
     // now, the attempt is reclaimed and rebuilt (see
     // `ice_watchdog::poll_all`).
-    peer.state.write().session_started_at = Some(Instant::now());
-    state.peers.insert(device_id.clone(), peer.clone());
-
-    state.emit(MeshEvent::Peer(PeerEvent::Sighted {
-        network_id: state.network_id.clone(),
-        device_id: device_id.clone(),
-    }));
+    let previous = state.peers.insert(device_id.clone(), peer.clone());
+    {
+        let mut data = peer.state.write();
+        data.session_started_at = Some(Instant::now());
+        if let Some(previous) = &previous {
+            // ICE can arrive between discovery and SDP. Its username
+            // fragment will be checked when the offer is applied.
+            let mut discovered = previous.state.write();
+            data.pending_remote_candidates =
+                std::mem::take(&mut discovered.pending_remote_candidates);
+            data.diag.remote_candidates = std::mem::take(&mut discovered.diag.remote_candidates);
+        }
+    }
+    if previous.is_none() {
+        state.emit(MeshEvent::Peer(PeerEvent::Sighted {
+            network_id: state.network_id.clone(),
+            device_id: device_id.clone(),
+        }));
+    }
     state.log_diag_with(
         crate::events::DiagLevel::Info,
         "peer",
@@ -3301,7 +3315,7 @@ async fn clear_stale_session_if_zombie(state: &Arc<NetworkState>, device_id: &st
 /// 90 s heartbeat doesn't fix it" report.
 ///
 /// Drive recovery from the announce itself: if we hold the peer Active or
-/// Shelved but haven't received a frame in `STALE_INBOUND_MS`, ping it and,
+/// Shelved but haven't received a frame in `ANNOUNCE_LIVENESS_IDLE_MS`, ping it and,
 /// after `WAKE_PROBE_DELAY_MS`, rebuild it if it's still silent — the same
 /// traffic-confirmed probe [`wake::on_wake`] runs, here triggered by the
 /// peer's presence rather than an OS resume. The rebuild drops as
@@ -3319,15 +3333,14 @@ async fn clear_stale_session_if_zombie(state: &Arc<NetworkState>, device_id: &st
 /// ICE — the probe only decides *whether to ask*.
 async fn confirm_active_session_on_announce(state: &Arc<NetworkState>, device_id: &str) {
     // Decide under the peer lock, stamping the single-flight marker so a
-    // burst of announces produces at most one probe. Yields the session
-    // epoch to probe, or `None` to skip.
-    let probe_epoch = match state.peers.get(device_id) {
+    // burst of announces produces at most one probe.
+    let probe = match state.peers.get(device_id) {
         Some(peer) => {
             let mut data = peer.state.write();
             let established = matches!(data.status, PeerStatus::Active | PeerStatus::Shelved);
             let silent = data
                 .last_recv_at
-                .map(|t| t.elapsed().as_millis() as u64 > scheduler::STALE_INBOUND_MS)
+                .map(|t| t.elapsed() > Duration::from_millis(scheduler::ANNOUNCE_LIVENESS_IDLE_MS))
                 .unwrap_or(false);
             // An in-flight in-place restart is mid-recovery; let it own its
             // window rather than racing a rebuild against it (the same guard
@@ -3349,15 +3362,16 @@ async fn confirm_active_session_on_announce(state: &Arc<NetworkState>, device_id
                 })
                 .unwrap_or(false);
             if established && silent && !restart_in_flight && !probed_recently {
-                data.last_liveness_probe_at = Some(Instant::now());
-                Some(peer.epoch)
+                let started_at = Instant::now();
+                data.last_liveness_probe_at = Some(started_at);
+                Some((peer.epoch, started_at))
             } else {
                 None
             }
         }
         None => None,
     };
-    let Some(probe_epoch) = probe_epoch else {
+    let Some((probe_epoch, probe_started_at)) = probe else {
         return;
     };
 
@@ -3370,17 +3384,17 @@ async fn confirm_active_session_on_announce(state: &Arc<NetworkState>, device_id
         format!(
             "{} re-announced but its session has been silent > {} ms — probing before trusting ICE",
             short_peer(device_id),
-            scheduler::STALE_INBOUND_MS,
+            scheduler::ANNOUNCE_LIVENESS_IDLE_MS,
         ),
         serde_json::json!({
             "peer": device_id,
-            "stale_inbound_ms": scheduler::STALE_INBOUND_MS,
+            "stale_inbound_ms": scheduler::ANNOUNCE_LIVENESS_IDLE_MS,
         }),
     );
     heartbeat::send_ping(state, device_id).await;
 
-    // Confirm by inbound traffic — not by ICE: wait the probe delay, then
-    // rebuild the peer if it still hasn't sent us a frame. The epoch guard
+    // Give the peer time to respond and count any frame received since the
+    // probe began, even if the timer wakes late. The epoch guard
     // makes sure we only reclaim the *same* session we probed — a rebuild
     // that happened during the grace (a fresh offer landed, say) carries a
     // new epoch and is left alone.
@@ -3393,8 +3407,7 @@ async fn confirm_active_session_on_announce(state: &Arc<NetworkState>, device_id
                 .state
                 .read()
                 .last_recv_at
-                .map(|t| t.elapsed().as_millis() as u64 > scheduler::WAKE_PROBE_DELAY_MS)
-                .unwrap_or(true),
+                .is_none_or(|received_at| received_at < probe_started_at),
             // Gone, or already rebuilt to a newer session — nothing to do.
             _ => false,
         };
@@ -3627,12 +3640,70 @@ mod tests {
             .expect("test host monotonic clock has enough headroom")
     }
 
+    fn past_announce_liveness_window() -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_millis(
+                scheduler::ANNOUNCE_LIVENESS_IDLE_MS + 5_000,
+            ))
+            .expect("test host monotonic clock has enough headroom")
+    }
+
     fn pre_connect_timeout_instant() -> Instant {
         Instant::now()
             .checked_sub(Duration::from_millis(
                 scheduler::DATA_CHANNEL_OPEN_TIMEOUT_MS + 5_000,
             ))
             .expect("test host monotonic clock has enough headroom")
+    }
+
+    #[tokio::test]
+    async fn automatic_answerer_waits_for_an_offer_and_preserves_early_ice() {
+        let state = build_test_state("answerer-waits-for-offer");
+        let peer = "2".repeat(52);
+        assert!(peer.as_str() < state.identity.public_id());
+
+        for _ in 0..2 {
+            handle_signaling_inbound(
+                &state,
+                SignalingInbound::PeerAnnounced {
+                    device_id: peer.clone(),
+                },
+            )
+            .await;
+            ice_watchdog::poll_all(&state).await;
+            let entry = state.peers.get(&peer).expect("peer remains visible");
+            assert_eq!(entry.state.read().status, PeerStatus::Sighted);
+            assert!(entry.state.read().session_started_at.is_none());
+            assert!(entry.session.lock().is_none());
+        }
+
+        handle_signaling_inbound(
+            &state,
+            SignalingInbound::Candidate {
+                device_id: peer.clone(),
+                candidate: crate::transport::LocalIceCandidate {
+                    candidate: "candidate:1 1 udp 2122260223 192.0.2.1 42000 typ host".into(),
+                    sdp_mid: None,
+                    sdp_mline_index: None,
+                    username_fragment: Some("early".into()),
+                },
+            },
+        )
+        .await;
+
+        // The inbound offer handler opens an answerer before applying SDP.
+        ensure_peer_session(&state, peer.clone(), Role::Answerer).await;
+        let entry = state.peers.get(&peer).expect("answerer exists");
+        let data = entry.state.read();
+        assert!(entry.session.lock().is_some());
+        assert!(data.session_started_at.is_some());
+        assert_eq!(data.pending_remote_candidates.len(), 1);
+        assert_eq!(
+            data.pending_remote_candidates[0]
+                .username_fragment
+                .as_deref(),
+            Some("early")
+        );
     }
 
     #[tokio::test]
@@ -4627,7 +4698,7 @@ mod tests {
     #[tokio::test]
     async fn silent_active_session_rebuilt_on_reannounce() {
         let state = build_test_state("announce-probe-drop");
-        insert_session_less_peer(&state, "peer-silent", Some(stale_instant()));
+        insert_session_less_peer(&state, "peer-silent", Some(past_announce_liveness_window()));
         state
             .peers
             .get("peer-silent")
@@ -4657,7 +4728,11 @@ mod tests {
         // answering the probe — the session is genuinely alive and must
         // survive, even though `last_recv_at` looked stale when we pinged.
         let state = build_test_state("announce-probe-answered");
-        insert_session_less_peer(&state, "peer-answers", Some(stale_instant()));
+        insert_session_less_peer(
+            &state,
+            "peer-answers",
+            Some(past_announce_liveness_window()),
+        );
         state
             .peers
             .get("peer-answers")
@@ -4713,6 +4788,23 @@ mod tests {
             peer.state.read().last_liveness_probe_at.is_none(),
             "a peer we've heard from recently must not be probed"
         );
+    }
+
+    #[tokio::test]
+    async fn routine_heartbeat_gap_does_not_arm_announce_probe() {
+        let state = build_test_state("announce-probe-within-heartbeat");
+        let last_rx =
+            Instant::now() - Duration::from_millis(scheduler::HEARTBEAT_INTERVAL_MS - 1_000);
+        insert_session_less_peer(&state, "idle-peer", Some(last_rx));
+        set_admission(&state, "idle-peer", true, PeerStatus::Active);
+
+        confirm_active_session_on_announce(&state, "idle-peer").await;
+
+        let peer = state
+            .peers
+            .get("idle-peer")
+            .expect("idle peer remains visible");
+        assert!(peer.state.read().last_liveness_probe_at.is_none());
     }
 
     fn media_liveness_events() -> Vec<TransportEvent> {
@@ -4796,7 +4888,7 @@ mod tests {
     async fn media_liveness_prevents_reannounce_rebuilding_a_streaming_peer() {
         for event in media_liveness_events() {
             let state = build_test_state("media-liveness-fresh");
-            let old = stale_instant();
+            let old = past_announce_liveness_window();
             insert_session_less_peer(&state, "streamer", Some(old));
             set_admission(&state, "streamer", true, PeerStatus::Active);
             let epoch = state.peers.get("streamer").unwrap().epoch;
@@ -4827,10 +4919,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn media_liveness_answers_an_already_armed_announce_probe() {
         let state = build_test_state("media-liveness-probe");
-        insert_session_less_peer(&state, "streamer", Some(stale_instant()));
+        insert_session_less_peer(&state, "streamer", Some(past_announce_liveness_window()));
         set_admission(&state, "streamer", true, PeerStatus::Active);
         let epoch = state.peers.get("streamer").unwrap().epoch;
         confirm_active_session_on_announce(&state, "streamer").await;
+        assert!(state
+            .peers
+            .get("streamer")
+            .unwrap()
+            .state
+            .read()
+            .last_liveness_probe_at
+            .is_some());
         tokio::task::yield_now().await;
         handle_transport_event(
             &state,
@@ -4881,7 +4981,11 @@ mod tests {
         // (Sighted) peer is handled by the re-offer / connect-timeout paths,
         // not by an inbound-silence rebuild.
         let state = build_test_state("announce-probe-sighted");
-        insert_session_less_peer(&state, "peer-sighted", Some(stale_instant()));
+        insert_session_less_peer(
+            &state,
+            "peer-sighted",
+            Some(past_announce_liveness_window()),
+        );
         // Default status is Sighted.
 
         confirm_active_session_on_announce(&state, "peer-sighted").await;
@@ -4902,7 +5006,11 @@ mod tests {
         // probe must leave it alone so it owns its window (the same guard the
         // zombie clear honours).
         let state = build_test_state("announce-probe-restart");
-        insert_session_less_peer(&state, "peer-restarting", Some(stale_instant()));
+        insert_session_less_peer(
+            &state,
+            "peer-restarting",
+            Some(past_announce_liveness_window()),
+        );
         {
             let peer = state.peers.get("peer-restarting").expect("peer present");
             let mut d = peer.state.write();
