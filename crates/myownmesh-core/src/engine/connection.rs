@@ -82,6 +82,9 @@ pub struct PeerStateData {
     /// alone only says "awaiting some answer", so this id prevents applying the
     /// old response to the new negotiation.
     pub pending_offer_id: Option<String>,
+    /// Last offer this session answered. A retransmission with the same id
+    /// should get the current answer without applying remote SDP again.
+    pub last_answered_offer_id: Option<String>,
     /// Wall-clock of the most recent announce-driven liveness probe we
     /// fired for this peer. When a peer we believe is connected re-announces
     /// but its inbound has gone silent, we ping it and rebuild if no traffic
@@ -246,6 +249,7 @@ impl Default for PeerStateData {
             last_ping_sent_at: None,
             last_offer_sent_at: None,
             pending_offer_id: None,
+            last_answered_offer_id: None,
             last_liveness_probe_at: None,
             last_ping_t: None,
             rtt_ms: None,

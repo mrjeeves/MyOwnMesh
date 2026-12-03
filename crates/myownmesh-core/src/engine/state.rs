@@ -91,6 +91,10 @@ pub struct ReconnectIntent {
     pub next_retry_at: std::time::Instant,
     /// Number of re-offers issued so far — indexes `RECONNECT_RETRY_BACKOFF_MS`.
     pub attempt: usize,
+    /// Consecutive attempts for which signaling returned neither an answer
+    /// nor candidates. A discovery refresh alone doesn't clear this backoff.
+    unanswered_attempts: usize,
+    unanswered_until: Option<Instant>,
     /// A pinned peer's intent: never expires, and once the active backoff
     /// schedule is spent it parks (no more tick-driven re-offers) and waits
     /// for the peer's next announce to dial — the recovery loop a support
@@ -845,11 +849,43 @@ impl NetworkState {
             give_up_at: now + std::time::Duration::from_millis(RECONNECTING_GRACE_MS),
             next_retry_at: now,
             attempt: 0,
+            unanswered_attempts: 0,
+            unanswered_until: None,
             sticky,
         });
         // A pin arriving while a plain intent is mid-backoff upgrades it —
         // stickiness must not be lost to entry order.
         intent.sticky = intent.sticky || sticky;
+    }
+
+    pub fn back_off_unanswered_connect(&self, device_id: &str, now: Instant) {
+        let mut map = self.reconnect_intents.lock();
+        let Some(intent) = map.get_mut(device_id) else {
+            return;
+        };
+        const BACKOFF_SECS: [u64; 5] = [2, 8, 30, 60, 120];
+        let delay = BACKOFF_SECS[intent.unanswered_attempts.min(BACKOFF_SECS.len() - 1)];
+        intent.unanswered_attempts = intent.unanswered_attempts.saturating_add(1);
+        let until = now + std::time::Duration::from_secs(delay);
+        intent.unanswered_until = Some(until);
+        intent.next_retry_at = until;
+        // Keep the backoff across a failed generation, even when gathering
+        // and the watchdog outlast the old reconnect grace window.
+        intent.give_up_at = until + std::time::Duration::from_millis(RECONNECTING_GRACE_MS);
+    }
+
+    pub fn unanswered_connect_delayed(&self, device_id: &str, now: Instant) -> bool {
+        self.reconnect_intents
+            .lock()
+            .get(device_id)
+            .and_then(|intent| intent.unanswered_until)
+            .is_some_and(|until| now < until)
+    }
+
+    pub fn allow_explicit_connect(&self, device_id: &str) {
+        if let Some(intent) = self.reconnect_intents.lock().get_mut(device_id) {
+            intent.unanswered_until = None;
+        }
     }
 
     /// Forget a reconnect intent — the link is back (or the peer was
@@ -873,7 +909,7 @@ impl NetworkState {
         map.retain(|_, i| i.sticky || now < i.give_up_at);
         let mut due = Vec::new();
         for (id, intent) in map.iter_mut() {
-            if closing.contains(id) {
+            if closing.contains(id) || intent.unanswered_until.is_some_and(|until| now < until) {
                 continue;
             }
             if now < intent.next_retry_at {
@@ -902,7 +938,7 @@ impl NetworkState {
         map.retain(|_, i| i.sticky || now < i.give_up_at);
         let mut ready = Vec::new();
         for (id, intent) in map.iter_mut() {
-            if closing.contains(id) {
+            if closing.contains(id) || intent.unanswered_until.is_some_and(|until| now < until) {
                 continue;
             }
             advance_backoff(intent, now);

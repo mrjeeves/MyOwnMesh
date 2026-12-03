@@ -162,6 +162,19 @@ pub async fn poll_all(state: &Arc<NetworkState>) {
         on_connect_timeout(state, &peer_id, epoch).await;
     }
 
+    let unanswered_offers: Vec<String> = state
+        .peers
+        .iter()
+        .filter_map(|peer| {
+            let data = peer.state.read();
+            (!data.remote_description_set && data.pending_offer_id.is_some())
+                .then(|| peer.key().clone())
+        })
+        .collect();
+    for device_id in unanswered_offers {
+        super::replay_initial_offer(state, &device_id).await;
+    }
+
     // Restart-verify watchdog. A peer recovering from an ICE restart stays
     // in the IceRestart tier until *inbound traffic* confirms the path —
     // ICE-Connected alone doesn't (it's been seen Connected on a dead TURN
@@ -383,7 +396,7 @@ async fn on_connect_timeout(state: &Arc<NetworkState>, device_id: &str, epoch: u
         DiagLevel::Warn,
         "ice",
         format!(
-            "data channel never opened within {}s for {} — rebuilding",
+            "data channel never opened within {}s for {}",
             DATA_CHANNEL_OPEN_TIMEOUT_MS / 1000,
             super::short_peer(device_id),
         ),
@@ -438,6 +451,11 @@ async fn on_connect_timeout(state: &Arc<NetworkState>, device_id: &str, epoch: u
         .get(device_id)
         .map(|p| p.state.read().diag.remote_candidates.total() == 0)
         .unwrap_or(false);
+    let unanswered_offer = no_remote
+        && state.peers.get(device_id).is_some_and(|peer| {
+            let data = peer.state.read();
+            data.pending_offer_id.is_some() && !data.remote_description_set
+        });
     let other_live_peers = state
         .peers
         .iter()
@@ -497,10 +515,11 @@ async fn on_connect_timeout(state: &Arc<NetworkState>, device_id: &str, epoch: u
         crate::events::DropReason::IceFailed,
     )
     .await;
-    // Nudge discovery so we don't wait for the peer's next scheduled
-    // announce; rate-limited, so several simultaneous timeouts collapse
-    // into a single publish.
-    if dropped {
+    // Pace unanswered attempts across generations. For a peer we already
+    // heard from, keep the existing fast discovery nudge on failure.
+    if dropped && unanswered_offer {
+        state.back_off_unanswered_connect(device_id, Instant::now());
+    } else if dropped {
         super::maybe_reactive_announce(state);
     }
 }
