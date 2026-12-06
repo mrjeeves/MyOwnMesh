@@ -74,6 +74,10 @@ pub struct AuthResponseMessage {
     /// Base32-lowercase signature of the handshake payload (see
     /// [`crate::signing::handshake_payload`]).
     pub signature: String,
+    /// Optional signature of the same channel-bound challenge plus the hybrid
+    /// feature ID. Legacy peers ignore this field and verify `signature`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_signature: Option<String>,
 }
 
 /// Sent by the local side once the peer is cleared for app traffic:

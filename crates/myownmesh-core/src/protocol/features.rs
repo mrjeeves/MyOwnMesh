@@ -11,6 +11,8 @@
 pub struct Feature;
 
 impl Feature {
+    /// A mutually pinned TLS 1.3 data channel with X25519MLKEM768.
+    pub const HYBRID_TLS_V1: &'static str = "hybrid_tls_v1";
     /// Peer participates in ring topology — receives `shelve` /
     /// `unshelve` frames and applies them to its outbound traffic.
     pub const RING_TOPOLOGY: &'static str = "ring_topology";
@@ -52,6 +54,7 @@ impl Feature {
 /// that subset MyOwnMesh's API (e.g. headless-only, no RPC) can
 /// override at the [`crate::handle::Mesh::open`] boundary.
 pub const ADVERTISED_FEATURES: &[&str] = &[
+    Feature::HYBRID_TLS_V1,
     Feature::RING_TOPOLOGY,
     Feature::GENERIC_RPC,
     Feature::TYPED_CHANNELS,

@@ -30,6 +30,7 @@ webrtc = { workspace = true }
 socket2 = "0.6"
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
+rustls-pq-addon = { workspace = true }
 webpki-roots = { workspace = true }
 
 dashmap = { workspace = true }

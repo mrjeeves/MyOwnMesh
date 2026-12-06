@@ -16,6 +16,7 @@
 
 pub mod diag;
 pub mod ice;
+pub(crate) mod hybrid;
 #[cfg(test)]
 mod nack_history_tests;
 mod rtp_replay;

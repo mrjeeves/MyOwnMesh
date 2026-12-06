@@ -77,6 +77,7 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use crate::config::NetworkConfig;
 use crate::error::{Error, Result};
 use crate::events::{DropReason, MeshEvent, PeerEvent};
+use crate::handle::DataProtection;
 use crate::identity::Identity;
 use crate::protocol::{
     rpc::{
@@ -2249,7 +2250,7 @@ async fn handle_transport_event(
             drop_peer_if_epoch(state, &device_id, epoch, reason).await;
         }
         TransportEvent::Message(bytes) => {
-            handle_inbound_frame(state, &device_id, bytes).await;
+            handle_transport_frame(state, &device_id, bytes).await;
         }
         TransportEvent::VideoSample(sample) => {
             // No per-sample admission check on this hot path: an unadmitted peer
@@ -2668,7 +2669,7 @@ async fn handle_pc_state_change(
 /// above any real handshake / roster / governance / RPC / user-channel frame —
 /// so it only ever bites a pathological one. (Per-peer byte-rate budgets are a
 /// deeper follow-up; this is the hard per-frame ceiling.)
-const MAX_INBOUND_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INBOUND_FRAME_BYTES: usize = crate::transport::hybrid::MAX_FRAME;
 
 /// Whether an inbound frame is small enough to decode. Split out so the
 /// [`MAX_INBOUND_FRAME_BYTES`] boundary is unit-tested.
@@ -2704,7 +2705,50 @@ fn inbound_admission(msg: &MeshMessage) -> Admission {
     }
 }
 
+fn is_bootstrap_frame(msg: &MeshMessage) -> bool {
+    matches!(msg, MeshMessage::Hello(_) | MeshMessage::AuthResponse(_))
+}
+
+async fn handle_transport_frame(state: &Arc<NetworkState>, device_id: &str, bytes: Bytes) {
+    let Some(records) = bytes.strip_prefix(crate::transport::hybrid::PREFIX) else {
+        handle_inbound_frame(state, device_id, bytes).await;
+        return;
+    };
+    let Some(session) = state
+        .peers
+        .get(device_id)
+        .and_then(|peer| peer.session.lock().clone())
+    else {
+        return;
+    };
+    let result = tokio::time::timeout(
+        Duration::from_millis(scheduler::PEER_SEND_TIMEOUT_MS),
+        session.receive_hybrid(records),
+    )
+    .await;
+    let Ok(Ok((completed, payload))) = result else {
+        warn!(peer = %device_id, "hybrid TLS record processing failed");
+        drop_peer(state, device_id, DropReason::AuthFailed).await;
+        return;
+    };
+    if completed {
+        handshake::complete_authentication(state, device_id, DataProtection::HybridTls).await;
+    }
+    if let Some(payload) = payload {
+        dispatch_inbound_frame(state, device_id, payload, true).await;
+    }
+}
+
 async fn handle_inbound_frame(state: &Arc<NetworkState>, device_id: &str, bytes: Bytes) {
+    dispatch_inbound_frame(state, device_id, bytes, false).await;
+}
+
+async fn dispatch_inbound_frame(
+    state: &Arc<NetworkState>,
+    device_id: &str,
+    bytes: Bytes,
+    hybrid: bool,
+) {
     // Reject an oversize frame before the deserializer allocates for it.
     if !frame_within_cap(bytes.len()) {
         warn!(
@@ -2738,6 +2782,15 @@ async fn handle_inbound_frame(state: &Arc<NetworkState>, device_id: &str, bytes:
     let application = matches!(inbound_admission(&msg), Admission::Application);
     if let Some(peer) = state.peers.get(device_id) {
         let mut data = peer.state.write();
+        if (hybrid && is_bootstrap_frame(&msg))
+            || (!hybrid
+                && matches!(
+                    data.data_protection,
+                    Some(DataProtection::NegotiatingHybrid | DataProtection::HybridTls)
+                ))
+        {
+            return;
+        }
         if application && !data.is_admitted() {
             data.admission_rejected = data.admission_rejected.saturating_add(1);
             let count = data.admission_rejected;
@@ -3081,7 +3134,14 @@ pub(crate) async fn send_to_peer(
     let class = traffic::class_of(msg);
     let n = tokio::time::timeout(
         Duration::from_millis(scheduler::PEER_SEND_TIMEOUT_MS),
-        session.send(Bytes::from(serialized)),
+        async {
+            let payload = Bytes::from(serialized);
+            if is_bootstrap_frame(msg) {
+                session.send_bootstrap(payload).await
+            } else {
+                session.send(payload).await
+            }
+        },
     )
     .await
     .map_err(|_| Error::Transport("peer send timed out".into()))??;

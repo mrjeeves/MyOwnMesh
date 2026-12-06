@@ -11,6 +11,7 @@ use std::time::Instant;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use crate::handle::DataProtection;
 use crate::protocol::CapabilityAdvert;
 use crate::transport::{
     IceCandidateKind, IceCandidateStats, LocalIceCandidate, PeerDiag, PeerSession,
@@ -49,6 +50,7 @@ pub struct PeerStateData {
     pub status: PeerStatus,
     pub tier: ConnectionTier,
     pub authenticated: bool,
+    pub data_protection: Option<DataProtection>,
     /// Features the peer advertised in its `hello` (see
     /// `protocol::features`). Empty until the hello lands — and empty
     /// forever for a pre-features build, which is exactly the "assume
@@ -234,6 +236,7 @@ impl Default for PeerStateData {
             status: PeerStatus::Sighted,
             tier: ConnectionTier::Steady,
             authenticated: false,
+            data_protection: None,
             features: Vec::new(),
             local_approve_sent: false,
             remote_approve_seen: false,

@@ -55,6 +55,7 @@ webrtc-util = "0.11"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pq-addon = "0.0.2"
 webpki-roots = "1.0.10"
 
 # DNS-SD / mDNS (LAN signaling). Pure Rust — no avahi/bonjour binding, so it
@@ -70,7 +71,7 @@ dashmap = "6"
 parking_lot = "0.12"
 
 # Crypto + encoding
-ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "serde", "pkcs8"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rand = "0.8"
 getrandom = "0.2"

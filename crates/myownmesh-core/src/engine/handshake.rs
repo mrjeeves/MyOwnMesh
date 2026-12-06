@@ -25,13 +25,14 @@
 //!     `PeerApproved`.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 
 use crate::events::{DropReason, MeshEvent, PeerEvent};
+use crate::handle::DataProtection;
 use crate::protocol::{
-    features::ADVERTISED_FEATURES,
+    features::{peer_supports, Feature, ADVERTISED_FEATURES},
     handshake::{ApproveMessage, AuthResponseMessage, DenyMessage, HelloMessage},
     MeshMessage,
 };
@@ -41,7 +42,9 @@ use crate::PROTOCOL_VERSION;
 
 use super::connection::PeerStatus;
 use super::ladder::ConnectionTier;
-use super::scheduler::{HANDSHAKE_HELLO_RETRY_SCHEDULE_MS, HANDSHAKE_TIMEOUT_MS};
+use super::scheduler::{
+    HANDSHAKE_HELLO_RETRY_SCHEDULE_MS, HANDSHAKE_TIMEOUT_MS, PEER_SEND_TIMEOUT_MS,
+};
 use super::state::NetworkState;
 use super::{phase, send_to_peer};
 
@@ -51,6 +54,10 @@ fn fresh_nonce() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill(&mut bytes[..]);
     data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase()
+}
+
+fn hybrid_offer_payload(classical: &[u8]) -> Vec<u8> {
+    [b"myownmesh-hybrid-tls-v1:".as_slice(), classical].concat()
 }
 
 /// Kick off the handshake — called once the data channel opens.
@@ -256,10 +263,17 @@ pub async fn on_hello(state: &Arc<NetworkState>, device_id: &str, hello: HelloMe
         &channel_binding,
     );
     let signature = signing::sign_with(state.identity.signing_key(), &payload);
+    let hybrid_signature = signing::sign_with(
+        state.identity.signing_key(),
+        &hybrid_offer_payload(&payload),
+    );
     if let Err(e) = send_to_peer(
         state,
         device_id,
-        &MeshMessage::AuthResponse(AuthResponseMessage { signature }),
+        &MeshMessage::AuthResponse(AuthResponseMessage {
+            signature,
+            hybrid_signature: Some(hybrid_signature),
+        }),
     )
     .await
     {
@@ -287,15 +301,17 @@ pub async fn on_auth_response(
     // signature covers `SIGN_DOMAIN_TAG || nonce_we_sent ||
     // peer_id || my_id` — peer is the signer, so the order is
     // their-id-first from their perspective. Match that exactly.
-    let (my_nonce, peer_label, verification_code) = {
+    let (my_nonce, hybrid_advertised) = {
         let Some(peer) = state.peers.get(device_id) else {
             return;
         };
         let data = peer.state.read();
+        if data.data_protection.is_some() {
+            return;
+        }
         (
             data.nonce_sent.clone(),
-            data.label.clone(),
-            data.verification_code_received.clone().unwrap_or_default(),
+            peer_supports(&data.features, Feature::HYBRID_TLS_V1),
         )
     };
     let Some(my_nonce) = my_nonce else {
@@ -341,6 +357,49 @@ pub async fn on_auth_response(
         return;
     }
 
+    match (hybrid_advertised, resp.hybrid_signature.as_deref()) {
+        (false, None) => {
+            complete_authentication(state, device_id, DataProtection::ClassicalDtls).await
+        }
+        (true, Some(signature))
+            if signing::verify(device_id, &hybrid_offer_payload(&payload), signature)
+                .unwrap_or(false) =>
+        {
+            if let Some(peer) = state.peers.get(device_id) {
+                let mut data = peer.state.write();
+                data.data_protection = Some(DataProtection::NegotiatingHybrid);
+                // A plaintext Approve received before negotiation cannot
+                // count as approval of the encrypted channel.
+                data.remote_approve_seen = false;
+            }
+            let result = tokio::time::timeout(
+                Duration::from_millis(PEER_SEND_TIMEOUT_MS),
+                session.begin_hybrid(
+                    state.identity.signing_key(),
+                    signing::pubkey_part(device_id),
+                ),
+            )
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                warn!(peer = %device_id, ?result, "failed to start hybrid TLS");
+                super::drop_peer(state, device_id, DropReason::AuthFailed).await;
+            }
+        }
+        _ => {
+            warn!(peer = %device_id, "hybrid capability and signed proof disagree");
+            super::drop_peer(state, device_id, DropReason::AuthFailed).await;
+        }
+    }
+}
+
+pub(super) async fn complete_authentication(
+    state: &Arc<NetworkState>,
+    device_id: &str,
+    protection: DataProtection,
+) {
+    if let Some(peer) = state.peers.get(device_id) {
+        peer.state.write().data_protection = Some(protection);
+    }
     // Authentication succeeded.
     //
     // Before ANY admission path runs, the signed-eviction gate: a device
@@ -354,7 +413,7 @@ pub async fn on_auth_response(
     if super::governance::deny_if_evicted(state, device_id).await {
         return;
     }
-    let (auto_approve, rostered, caps) = {
+    let (auto_approve, rostered, caps, peer_label, verification_code) = {
         let Some(peer) = state.peers.get(device_id) else {
             return;
         };
@@ -368,6 +427,8 @@ pub async fn on_auth_response(
             auto,
             rostered,
             data.capabilities.clone().unwrap_or_default(),
+            data.label.clone(),
+            data.verification_code_received.clone().unwrap_or_default(),
         )
     };
 
@@ -391,6 +452,7 @@ pub async fn on_auth_response(
             "peer": device_id,
             "rostered": rostered,
             "auto_approve": auto_approve,
+            "data_protection": protection,
         }),
     );
 
@@ -548,6 +610,9 @@ pub async fn send_local_approve(state: &Arc<NetworkState>, device_id: &str) {
             return;
         };
         let mut data = peer.state.write();
+        if !data.authenticated {
+            return;
+        }
         if data.local_approve_sent {
             true
         } else {

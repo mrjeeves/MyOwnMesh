@@ -1070,6 +1070,20 @@
         </dd>
         <dt>auth</dt>
         <dd>{selectedPeer.authenticated ? "verified" : "—"}</dd>
+        {#if selectedPeer.data_protection || selectedPeer.authenticated}
+          <dt>data protection</dt>
+          <dd>
+            {#if selectedPeer.data_protection === "hybrid_tls"}
+              Hybrid TLS · X25519 + ML-KEM-768
+            {:else if selectedPeer.data_protection === "negotiating_hybrid"}
+              Negotiating hybrid TLS
+            {:else}
+              Classical DTLS
+            {/if}
+          </dd>
+          <dt>RTP media</dt>
+          <dd>Classical DTLS-SRTP</dd>
+        {/if}
         <dt>rtt</dt>
         <dd>{selectedPeer.rtt_ms == null ? "—" : selectedPeer.rtt_ms + " ms"}</dd>
         <dt>shelved</dt>
