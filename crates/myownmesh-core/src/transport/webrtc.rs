@@ -1819,7 +1819,9 @@ impl PeerSession {
             .as_ref()
             .is_some_and(super::hybrid::HybridChannel::is_handshaking)
         {
-            return Err(Error::Transport("hybrid handshake still in progress".into()));
+            return Err(Error::Transport(
+                "hybrid handshake still in progress".into(),
+            ));
         }
         let mut channel = slot
             .take()

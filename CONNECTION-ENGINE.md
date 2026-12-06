@@ -54,8 +54,10 @@ Upgraded peers advertise `hybrid_tls_v1` in Hello and attach a second
 Ed25519 signature to AuthResponse. That proof binds the capability to
 the same fresh challenge, device IDs and DTLS certificate fingerprint.
 Legacy peers accept the original signature and ignore the added field.
-An inconsistent advertisement or a failed hybrid handshake closes the
-connection.
+A missing proof for an advertised upgrade, an invalid proof, or a
+failed hybrid handshake closes the connection. The signed proof can
+arrive before Hello. TLS starts after the proof is verified and the
+local AuthResponse is queued.
 
 Both ends pin the TLS raw public key to the verified Ed25519 device
 identity. The TLS provider offers only X25519MLKEM768, with session

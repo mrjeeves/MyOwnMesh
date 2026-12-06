@@ -51,6 +51,9 @@ pub struct PeerStateData {
     pub tier: ConnectionTier,
     pub authenticated: bool,
     pub data_protection: Option<DataProtection>,
+    pub auth_response_sent: bool,
+    /// Whether the verified response carried the extra hybrid proof.
+    pub verified_hybrid_offer: Option<bool>,
     /// Features the peer advertised in its `hello` (see
     /// `protocol::features`). Empty until the hello lands — and empty
     /// forever for a pre-features build, which is exactly the "assume
@@ -237,6 +240,8 @@ impl Default for PeerStateData {
             tier: ConnectionTier::Steady,
             authenticated: false,
             data_protection: None,
+            auth_response_sent: false,
+            verified_hybrid_offer: None,
             features: Vec::new(),
             local_approve_sent: false,
             remote_approve_seen: false,
