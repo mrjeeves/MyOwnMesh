@@ -2779,9 +2779,7 @@ async fn handle_inbound_frame(state: &Arc<NetworkState>, device_id: &str, bytes:
         // handle its absence themselves.
         return;
     }
-    state
-        .traffic
-        .record_rx(traffic::class_of(&msg), bytes.len());
+    state.traffic.record_message(&msg, bytes.len(), false);
     match msg {
         MeshMessage::Hello(hello) => handshake::on_hello(state, device_id, hello).await,
         MeshMessage::AuthResponse(resp) => {
@@ -3078,14 +3076,13 @@ pub(crate) async fn send_to_peer(
     // whole driver. Best-effort by contract, so a timed-out control frame is
     // just dropped and re-sent next cycle (see `scheduler::PEER_SEND_TIMEOUT_MS`;
     // the reliable channels take `send_channel_frame`, not this path).
-    let class = traffic::class_of(msg);
     let n = tokio::time::timeout(
         Duration::from_millis(scheduler::PEER_SEND_TIMEOUT_MS),
         session.send(Bytes::from(serialized)),
     )
     .await
     .map_err(|_| Error::Transport("peer send timed out".into()))??;
-    state.traffic.record_tx(class, n);
+    state.traffic.record_message(msg, n, true);
     if let Some(peer) = state.peers.get(device_id) {
         let mut data = peer.state.write();
         data.diag.bytes_out += n as u64;

@@ -80,6 +80,25 @@ impl Lane {
     }
 }
 
+#[derive(Default)]
+struct DuplexLane {
+    rx: Lane,
+    tx: Lane,
+}
+
+impl DuplexLane {
+    fn record(&self, bytes: usize, tx: bool) {
+        if tx { &self.tx } else { &self.rx }.record(bytes);
+    }
+
+    fn read(&self) -> DuplexSnapshot {
+        DuplexSnapshot {
+            rx: self.rx.read(),
+            tx: self.tx.read(),
+        }
+    }
+}
+
 /// Live counters for one network. Held on `NetworkState`; written from
 /// the frame chokepoints and the signaling handler.
 #[derive(Default)]
@@ -92,6 +111,9 @@ pub struct TrafficCounters {
     gossip_rx: Lane,
     app_tx: Lane,
     app_rx: Lane,
+    app_messages: DuplexLane,
+    app_acknowledgments: DuplexLane,
+    app_rpc: DuplexLane,
     other_tx: Lane,
     other_rx: Lane,
     /// Routed envelopes we re-forwarded for someone else (already
@@ -106,6 +128,24 @@ pub struct TrafficCounters {
 }
 
 impl TrafficCounters {
+    /// Keep the subtype at the frame boundary, where the full wire size is
+    /// known. The application total is summed from the same lane snapshots.
+    pub(crate) fn record_message(&self, message: &MeshMessage, bytes: usize, tx: bool) {
+        let lane = match message {
+            MeshMessage::Channel { .. } | MeshMessage::ChannelSeq { .. } => &self.app_messages,
+            MeshMessage::ChannelAck { .. } => &self.app_acknowledgments,
+            MeshMessage::RpcRequest(_)
+            | MeshMessage::RpcResponse(_)
+            | MeshMessage::RpcStreamChunk(_)
+            | MeshMessage::RpcStreamEnd(_) => &self.app_rpc,
+            other => {
+                self.lane(class_of(other), tx).record(bytes);
+                return;
+            }
+        };
+        lane.record(bytes, tx);
+    }
+
     fn lane(&self, class: FrameClass, tx: bool) -> &Lane {
         match (class, tx) {
             (FrameClass::Keepalive, true) => &self.keepalive_tx,
@@ -151,6 +191,11 @@ impl TrafficCounters {
 
     /// A serializable point-in-time read of every counter.
     pub fn snapshot(&self) -> TrafficSnapshot {
+        let app_breakdown = AppTrafficSnapshot {
+            messages: self.app_messages.read(),
+            acknowledgments: self.app_acknowledgments.read(),
+            rpc: self.app_rpc.read(),
+        };
         TrafficSnapshot {
             keepalive_tx: self.keepalive_tx.read(),
             keepalive_rx: self.keepalive_rx.read(),
@@ -158,8 +203,21 @@ impl TrafficCounters {
             control_rx: self.control_rx.read(),
             gossip_tx: self.gossip_tx.read(),
             gossip_rx: self.gossip_rx.read(),
-            app_tx: self.app_tx.read(),
-            app_rx: self.app_rx.read(),
+            app_tx: [
+                app_breakdown.messages.tx,
+                app_breakdown.acknowledgments.tx,
+                app_breakdown.rpc.tx,
+            ]
+            .into_iter()
+            .fold(self.app_tx.read(), LaneSnapshot::plus),
+            app_rx: [
+                app_breakdown.messages.rx,
+                app_breakdown.acknowledgments.rx,
+                app_breakdown.rpc.rx,
+            ]
+            .into_iter()
+            .fold(self.app_rx.read(), LaneSnapshot::plus),
+            app_breakdown,
             other_tx: self.other_tx.read(),
             other_rx: self.other_rx.read(),
             relayed_forwarded: self.relayed_forwarded.load(Ordering::Relaxed),
@@ -179,6 +237,28 @@ pub struct LaneSnapshot {
     pub bytes: u64,
 }
 
+impl LaneSnapshot {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            frames: self.frames.saturating_add(other.frames),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplexSnapshot {
+    pub rx: LaneSnapshot,
+    pub tx: LaneSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppTrafficSnapshot {
+    pub messages: DuplexSnapshot,
+    pub acknowledgments: DuplexSnapshot,
+    pub rpc: DuplexSnapshot,
+}
+
 /// The status-surface shape — everything an operator (or a topology
 /// experiment) needs to compare two configurations honestly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +271,8 @@ pub struct TrafficSnapshot {
     pub gossip_rx: LaneSnapshot,
     pub app_tx: LaneSnapshot,
     pub app_rx: LaneSnapshot,
+    #[serde(default)]
+    pub app_breakdown: AppTrafficSnapshot,
     pub other_tx: LaneSnapshot,
     pub other_rx: LaneSnapshot,
     /// Envelopes this node carried onward for other members.
@@ -210,6 +292,7 @@ pub struct TrafficSnapshot {
 mod tests {
     use super::*;
     use crate::protocol::keepalive::PingMessage;
+    use crate::protocol::rpc::RpcStreamEndMessage;
 
     #[test]
     fn classes_cover_the_wire() {
@@ -248,5 +331,78 @@ mod tests {
         assert_eq!(s.announces_rx, 1);
         assert_eq!(s.negotiation_tx, 1);
         assert_eq!(s.relayed_forwarded, 1);
+    }
+
+    #[test]
+    fn application_subtypes_sum_to_the_directional_wire_totals() {
+        let t = TrafficCounters::default();
+        let message = MeshMessage::Channel {
+            channel: "allmystuff/presence/v1".into(),
+            payload: serde_json::json!(1),
+        };
+        let ack = MeshMessage::ChannelAck {
+            stream: 1,
+            up_to: 1,
+        };
+        let rpc = MeshMessage::RpcStreamEnd(RpcStreamEndMessage {
+            request_id: "r".into(),
+            error: None,
+        });
+        t.record_message(&message, 90, true);
+        t.record_message(&message, 35, false);
+        t.record_message(&ack, 20, false);
+        t.record_message(&rpc, 80, true);
+        t.record_message(&MeshMessage::Ping(PingMessage { t: 0 }), 12, true);
+
+        let s = t.snapshot();
+        assert_eq!(
+            s.app_breakdown.messages.tx,
+            LaneSnapshot {
+                frames: 1,
+                bytes: 90
+            }
+        );
+        assert_eq!(
+            s.app_breakdown.messages.rx,
+            LaneSnapshot {
+                frames: 1,
+                bytes: 35
+            }
+        );
+        assert_eq!(
+            s.app_breakdown.acknowledgments.rx,
+            LaneSnapshot {
+                frames: 1,
+                bytes: 20
+            }
+        );
+        assert_eq!(
+            s.app_breakdown.rpc.tx,
+            LaneSnapshot {
+                frames: 1,
+                bytes: 80
+            }
+        );
+        assert_eq!(
+            s.app_rx,
+            LaneSnapshot {
+                frames: 2,
+                bytes: 55
+            }
+        );
+        assert_eq!(
+            s.app_tx,
+            LaneSnapshot {
+                frames: 2,
+                bytes: 170
+            }
+        );
+        assert_eq!(
+            s.keepalive_tx,
+            LaneSnapshot {
+                frames: 1,
+                bytes: 12
+            }
+        );
     }
 }
