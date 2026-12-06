@@ -9,7 +9,7 @@ use myownmesh_core::config::{NetworkConfig, SignalingConfig, TopologyMode};
 use myownmesh_core::engine::{attach_local, spawn_network};
 use myownmesh_core::identity::Identity;
 use myownmesh_core::transport::Transport;
-use myownmesh_core::{Channel, MeshEvent, PeerEvent};
+use myownmesh_core::{Channel, DataProtection, MeshEvent, PeerEvent};
 use myownmesh_signaling::local::LocalBroker;
 use tokio::time::Instant;
 
@@ -71,6 +71,20 @@ async fn two_peers_handshake_and_exchange_channel_message() {
     // Wait until both peers see PeerApproved for each other.
     wait_for_approval(&mut alice_events, bob_id.public_id()).await;
     wait_for_approval(&mut bob_events, alice_id.public_id()).await;
+    assert_eq!(
+        alice_state
+            .peer_info(bob_id.public_id())
+            .unwrap()
+            .data_protection,
+        Some(DataProtection::HybridTls),
+    );
+    assert_eq!(
+        bob_state
+            .peer_info(alice_id.public_id())
+            .unwrap()
+            .data_protection,
+        Some(DataProtection::HybridTls),
+    );
 
     // Type-safe channel send.
     let alice_chan: Channel<String> = Channel::new("greetings".into(), alice_state.clone());

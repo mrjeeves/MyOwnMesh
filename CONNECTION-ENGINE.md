@@ -35,17 +35,43 @@ The engine runs four independent state machines that compose:
    channel. Watches `iceConnectionState`; treats `disconnected` as
    transient (see [`upstream` item 2][upstream]).
 
-3. **Cryptographic handshake.** ed25519 mutual auth via the
+3. **Cryptographic handshake.** Ed25519 mutual auth via the
    `hello` → `auth_response` exchange, with the 6-char verification
    code as the user-facing anchor. Hello frames retry on a
-   schedule (see [Tunables](#tunables)); a watchdog tears down the
-   transport if no `auth_response` arrives within
-   `HANDSHAKE_TIMEOUT_MS`.
+   schedule (see [Tunables](#tunables)). When both devices support
+   hybrid TLS, the signed exchange is followed by mutual TLS 1.3 on
+   the ordered data channel. The watchdog covers both exchanges
+   until authentication completes.
 
 4. **App protocol.** Frames after the connection becomes ACTIVE:
    `ping`/`pong` heartbeats, `shelve`/`unshelve` topology
    negotiation, `capabilities_update`, generic RPC, and embedder-
    defined typed channels.
+
+### Hybrid data-channel protection
+
+Upgraded peers advertise `hybrid_tls_v1` in Hello and attach a second
+Ed25519 signature to AuthResponse. That proof binds the capability to
+the same fresh challenge, device IDs and DTLS certificate fingerprint.
+Legacy peers accept the original signature and ignore the added field.
+A missing proof for an advertised upgrade, an invalid proof, or a
+failed hybrid handshake closes the connection. The signed proof can
+arrive before Hello. TLS starts after the proof is verified and the
+local AuthResponse is queued.
+
+Both ends pin the TLS raw public key to the verified Ed25519 device
+identity. The TLS provider offers only X25519MLKEM768, with session
+resumption and early data disabled. Approval, control, and application
+data use the encrypted channel as soon as the handshake finishes.
+The negotiated state is visible in the peer details and
+`myownmesh ctl peers <network>`. Native audio and video on RTP still
+use classical DTLS-SRTP, and Ed25519 still authenticates device identity.
+
+To verify a relay path, start the test daemon with
+`MYOWNMESH_ICE_RELAY_ONLY=1` and a working TURN configuration. Check that
+the selected ICE pair has a relay candidate and that the peer reports
+`hybrid_tls`. For a direct LAN check, use a LAN-only network with empty
+STUN and TURN lists and check that both selected candidates are hosts.
 
 Each layer fires events upward; the next-higher layer decides
 whether the event is a normal transition or a fault to recover from.

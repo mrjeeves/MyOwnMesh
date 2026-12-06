@@ -122,7 +122,7 @@ pub use engine::conn_trace::ConnTrace;
 pub use engine::ladder::ConnectionTier;
 pub use error::{Error, Result};
 pub use events::{DiagEntry, DiagLevel, MeshEvent, MeshPhase, PeerEvent};
-pub use handle::{JoinedNetwork, Mesh, MeshHandle, PeerInfo};
+pub use handle::{DataProtection, JoinedNetwork, Mesh, MeshHandle, PeerInfo};
 pub use identity::{
     generate_network_id, normalize_device_id, normalize_network_id, DeviceId, Identity,
 };

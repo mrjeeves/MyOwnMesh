@@ -627,12 +627,23 @@ impl JoinedNetwork {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataProtection {
+    NegotiatingHybrid,
+    ClassicalDtls,
+    HybridTls,
+}
+
 /// User-facing snapshot of a peer's current view in the engine.
 /// All fields are immutable copies; re-fetch for fresh data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub device_id: String,
     pub status: PeerStatus,
+    /// Negotiated protection for the WebRTC data channel. RTP has separate keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_protection: Option<DataProtection>,
     pub tier: ConnectionTier,
     pub rtt_ms: Option<u32>,
     /// How far this peer's wall clock reads from ours (ms; positive = the

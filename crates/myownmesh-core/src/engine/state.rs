@@ -1493,6 +1493,7 @@ impl NetworkState {
                 crate::handle::PeerInfo {
                     device_id: device_id.clone(),
                     status: data.status,
+                    data_protection: data.data_protection,
                     tier: data.tier,
                     rtt_ms: data.rtt_ms,
                     clock_skew_ms: data.clock_skew_ms,
@@ -1527,6 +1528,7 @@ impl NetworkState {
         Some(crate::handle::PeerInfo {
             device_id: lookup.to_string(),
             status: data.status,
+            data_protection: data.data_protection,
             tier: data.tier,
             rtt_ms: data.rtt_ms,
             clock_skew_ms: data.clock_skew_ms,

@@ -384,6 +384,7 @@ impl LocalIceCandidate {
 pub struct Transport {
     api: Arc<webrtc::api::API>,
     turn_stream_bridges: Arc<TurnStreamBridges>,
+    relay_only: bool,
     /// Media lanes provisioned per peer connection (see [`resolve_media_lanes`]).
     media_lanes: usize,
 }
@@ -490,6 +491,7 @@ impl Transport {
         Ok(Self {
             api: Arc::new(api),
             turn_stream_bridges: Arc::new(TurnStreamBridges::default()),
+            relay_only: std::env::var("MYOWNMESH_ICE_RELAY_ONLY").as_deref() == Ok("1"),
             media_lanes,
         })
     }
@@ -505,7 +507,11 @@ impl Transport {
         turn: &[crate::config::TurnServer],
     ) -> Result<(PeerSession, mpsc::UnboundedReceiver<TransportEvent>)> {
         let turn = self.turn_stream_bridges.rewrite(turn).await;
-        let config = build_rtc_configuration(stun, &turn);
+        let mut config = build_rtc_configuration(stun, &turn);
+        if self.relay_only {
+            config.ice_transport_policy =
+                webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy::Relay;
+        }
         self.open_peer_with_config(role, config).await
     }
 
@@ -570,6 +576,7 @@ impl Transport {
             PeerSession {
                 pc,
                 data_channel,
+                hybrid: std::sync::OnceLock::new(),
                 video_tracks: std::sync::Mutex::new(video_tracks),
                 audio_tracks: std::sync::Mutex::new(audio_tracks),
                 rtcp_receivers: parking_lot::Mutex::new(HashMap::new()),
@@ -1546,6 +1553,9 @@ pub(crate) fn candidate_matches_ufrags(
 pub struct PeerSession {
     pc: Arc<RTCPeerConnection>,
     data_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    // Taking the TLS state through a send makes cancellation fail closed.
+    // Reusing it after losing a queued record would desynchronize TLS.
+    hybrid: std::sync::OnceLock<Mutex<Option<super::hybrid::HybridChannel>>>,
     /// Lifecycle-managed lane slots, index = lane id. `None` = lane
     /// never opened (or fully reaped); see [`LaneSlot`] for the
     /// open/draining split. Slot count is fixed at
@@ -1798,6 +1808,70 @@ impl PeerSession {
     /// Send bytes on the data channel. Returns the number of bytes
     /// queued for transmission (matches webrtc-rs's contract).
     pub async fn send(&self, payload: Bytes) -> Result<usize> {
+        let Some(hybrid) = self.hybrid.get() else {
+            return self.send_bootstrap(payload).await;
+        };
+        if payload.is_empty() || payload.len() > super::hybrid::MAX_FRAME {
+            return Err(Error::Transport("invalid hybrid data frame size".into()));
+        }
+        let mut slot = hybrid.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(super::hybrid::HybridChannel::is_handshaking)
+        {
+            return Err(Error::Transport(
+                "hybrid handshake still in progress".into(),
+            ));
+        }
+        let mut channel = slot
+            .take()
+            .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
+        let packet = channel.seal(&payload)?;
+        let n = self.send_bootstrap(packet).await?;
+        *slot = Some(channel);
+        Ok(n)
+    }
+
+    pub(crate) async fn begin_hybrid(
+        &self,
+        signing_key: &ed25519_dalek::SigningKey,
+        peer: &str,
+    ) -> Result<()> {
+        let channel = super::hybrid::HybridChannel::new(
+            signing_key,
+            peer,
+            matches!(self.role, Role::Offerer),
+        )?;
+        let slot = self.hybrid.get_or_init(|| Mutex::new(Some(channel)));
+        let mut slot = slot.lock().await;
+        let mut channel = slot
+            .take()
+            .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
+        if let Some(flight) = channel.flush()? {
+            self.send_bootstrap(flight).await?;
+        }
+        *slot = Some(channel);
+        Ok(())
+    }
+
+    pub(crate) async fn receive_hybrid(&self, records: &[u8]) -> Result<(bool, Option<Bytes>)> {
+        let hybrid = self
+            .hybrid
+            .get()
+            .ok_or_else(|| Error::Transport("unexpected hybrid records".into()))?;
+        let mut slot = hybrid.lock().await;
+        let mut channel = slot
+            .take()
+            .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
+        let received = channel.receive(records)?;
+        if let Some(reply) = received.reply {
+            self.send_bootstrap(reply).await?;
+        }
+        *slot = Some(channel);
+        Ok((received.completed, received.payload))
+    }
+
+    pub(crate) async fn send_bootstrap(&self, payload: Bytes) -> Result<usize> {
         let dc = self.data_channel.lock().await;
         let dc = dc
             .as_ref()

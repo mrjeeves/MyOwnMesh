@@ -25,13 +25,14 @@
 //!     `PeerApproved`.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 
 use crate::events::{DropReason, MeshEvent, PeerEvent};
+use crate::handle::DataProtection;
 use crate::protocol::{
-    features::ADVERTISED_FEATURES,
+    features::{peer_supports, Feature, ADVERTISED_FEATURES},
     handshake::{ApproveMessage, AuthResponseMessage, DenyMessage, HelloMessage},
     MeshMessage,
 };
@@ -39,9 +40,11 @@ use crate::signing;
 use crate::verification;
 use crate::PROTOCOL_VERSION;
 
-use super::connection::PeerStatus;
+use super::connection::{PeerStateData, PeerStatus};
 use super::ladder::ConnectionTier;
-use super::scheduler::{HANDSHAKE_HELLO_RETRY_SCHEDULE_MS, HANDSHAKE_TIMEOUT_MS};
+use super::scheduler::{
+    HANDSHAKE_HELLO_RETRY_SCHEDULE_MS, HANDSHAKE_TIMEOUT_MS, PEER_SEND_TIMEOUT_MS,
+};
 use super::state::NetworkState;
 use super::{phase, send_to_peer};
 
@@ -51,6 +54,10 @@ fn fresh_nonce() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill(&mut bytes[..]);
     data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase()
+}
+
+fn hybrid_offer_payload(classical: &[u8]) -> Vec<u8> {
+    [b"myownmesh-hybrid-tls-v1:".as_slice(), classical].concat()
 }
 
 /// Kick off the handshake — called once the data channel opens.
@@ -256,10 +263,17 @@ pub async fn on_hello(state: &Arc<NetworkState>, device_id: &str, hello: HelloMe
         &channel_binding,
     );
     let signature = signing::sign_with(state.identity.signing_key(), &payload);
+    let hybrid_signature = signing::sign_with(
+        state.identity.signing_key(),
+        &hybrid_offer_payload(&payload),
+    );
     if let Err(e) = send_to_peer(
         state,
         device_id,
-        &MeshMessage::AuthResponse(AuthResponseMessage { signature }),
+        &MeshMessage::AuthResponse(AuthResponseMessage {
+            signature,
+            hybrid_signature: Some(hybrid_signature),
+        }),
     )
     .await
     {
@@ -276,6 +290,10 @@ pub async fn on_hello(state: &Arc<NetworkState>, device_id: &str, hello: HelloMe
         return;
     }
     debug!(peer = %device_id, "responded to hello");
+    if let Some(peer) = state.peers.get(device_id) {
+        peer.state.write().auth_response_sent = true;
+    }
+    advance_authentication(state, device_id).await;
 }
 
 pub async fn on_auth_response(
@@ -287,16 +305,15 @@ pub async fn on_auth_response(
     // signature covers `SIGN_DOMAIN_TAG || nonce_we_sent ||
     // peer_id || my_id` — peer is the signer, so the order is
     // their-id-first from their perspective. Match that exactly.
-    let (my_nonce, peer_label, verification_code) = {
+    let my_nonce = {
         let Some(peer) = state.peers.get(device_id) else {
             return;
         };
         let data = peer.state.read();
-        (
-            data.nonce_sent.clone(),
-            data.label.clone(),
-            data.verification_code_received.clone().unwrap_or_default(),
-        )
+        if data.data_protection.is_some() || data.verified_hybrid_offer.is_some() {
+            return;
+        }
+        data.nonce_sent.clone()
     };
     let Some(my_nonce) = my_nonce else {
         warn!(peer = %device_id, "received auth_response without having sent hello");
@@ -341,6 +358,99 @@ pub async fn on_auth_response(
         return;
     }
 
+    let hybrid = match resp.hybrid_signature.as_deref() {
+        None => false,
+        Some(signature)
+            if signing::verify(device_id, &hybrid_offer_payload(&payload), signature)
+                .unwrap_or(false) =>
+        {
+            true
+        }
+        _ => {
+            warn!(peer = %device_id, "hybrid capability proof did not verify");
+            super::drop_peer(state, device_id, DropReason::AuthFailed).await;
+            return;
+        }
+    };
+    if let Some(peer) = state.peers.get(device_id) {
+        peer.state.write().verified_hybrid_offer = Some(hybrid);
+    }
+    advance_authentication(state, device_id).await;
+}
+
+/// Either direction can deliver AuthResponse before the other Hello lands.
+/// The signed proof is authoritative. Wait for our own AuthResponse to be
+/// queued so the peer can verify it before our TLS records reach them.
+fn negotiated_protection(data: &PeerStateData) -> Option<Result<DataProtection, ()>> {
+    if !data.auth_response_sent || data.data_protection.is_some() {
+        return None;
+    }
+    match data.verified_hybrid_offer? {
+        true => Some(Ok(DataProtection::NegotiatingHybrid)),
+        false if peer_supports(&data.features, Feature::HYBRID_TLS_V1) => Some(Err(())),
+        false => Some(Ok(DataProtection::ClassicalDtls)),
+    }
+}
+
+async fn advance_authentication(state: &Arc<NetworkState>, device_id: &str) {
+    let protection = {
+        let Some(peer) = state.peers.get(device_id) else {
+            return;
+        };
+        let data = peer.state.read();
+        negotiated_protection(&data)
+    };
+    match protection {
+        None => return,
+        Some(Err(())) => {
+            warn!(peer = %device_id, "hybrid capability advertised without a signed proof");
+            super::drop_peer(state, device_id, DropReason::AuthFailed).await;
+            return;
+        }
+        Some(Ok(DataProtection::ClassicalDtls)) => {
+            complete_authentication(state, device_id, DataProtection::ClassicalDtls).await;
+            return;
+        }
+        Some(Ok(_)) => {}
+    }
+    let session = {
+        let Some(peer) = state.peers.get(device_id) else {
+            return;
+        };
+        let mut data = peer.state.write();
+        data.data_protection = Some(DataProtection::NegotiatingHybrid);
+        // Approval of the hybrid link must arrive inside TLS.
+        data.remote_approve_seen = false;
+        drop(data);
+        let session = peer.session.lock().clone();
+        session
+    };
+    let Some(session) = session else {
+        super::drop_peer(state, device_id, DropReason::AuthFailed).await;
+        return;
+    };
+    let result = tokio::time::timeout(
+        Duration::from_millis(PEER_SEND_TIMEOUT_MS),
+        session.begin_hybrid(
+            state.identity.signing_key(),
+            signing::pubkey_part(device_id),
+        ),
+    )
+    .await;
+    if !matches!(result, Ok(Ok(()))) {
+        warn!(peer = %device_id, ?result, "failed to start hybrid TLS");
+        super::drop_peer(state, device_id, DropReason::AuthFailed).await;
+    }
+}
+
+pub(super) async fn complete_authentication(
+    state: &Arc<NetworkState>,
+    device_id: &str,
+    protection: DataProtection,
+) {
+    if let Some(peer) = state.peers.get(device_id) {
+        peer.state.write().data_protection = Some(protection);
+    }
     // Authentication succeeded.
     //
     // Before ANY admission path runs, the signed-eviction gate: a device
@@ -354,7 +464,7 @@ pub async fn on_auth_response(
     if super::governance::deny_if_evicted(state, device_id).await {
         return;
     }
-    let (auto_approve, rostered, caps) = {
+    let (auto_approve, rostered, caps, peer_label, verification_code) = {
         let Some(peer) = state.peers.get(device_id) else {
             return;
         };
@@ -368,6 +478,8 @@ pub async fn on_auth_response(
             auto,
             rostered,
             data.capabilities.clone().unwrap_or_default(),
+            data.label.clone(),
+            data.verification_code_received.clone().unwrap_or_default(),
         )
     };
 
@@ -391,6 +503,7 @@ pub async fn on_auth_response(
             "peer": device_id,
             "rostered": rostered,
             "auto_approve": auto_approve,
+            "data_protection": protection,
         }),
     );
 
@@ -548,6 +661,9 @@ pub async fn send_local_approve(state: &Arc<NetworkState>, device_id: &str) {
             return;
         };
         let mut data = peer.state.write();
+        if !data.authenticated {
+            return;
+        }
         if data.local_approve_sent {
             true
         } else {
@@ -565,10 +681,7 @@ pub async fn send_local_approve(state: &Arc<NetworkState>, device_id: &str) {
         // on "already sent", the peer never received our approve and sat in
         // PendingApproval refusing our app traffic, while *we* went Active
         // the moment their approve landed (the flag said we'd answered).
-        // Roster-driven approves fire the instant a session exists, which
-        // can be before its data channel opens ("DataChannel is not
-        // opened") — with the flag reset, the handshake that starts when
-        // the channel *does* open re-runs auto-approve and delivers it.
+        // Reset the latch so a later approval request can retry the send.
         if let Some(peer) = state.peers.get(device_id) {
             peer.state.write().local_approve_sent = false;
         }
@@ -580,4 +693,41 @@ pub async fn send_local_approve(state: &Arc<NetworkState>, device_id: &str) {
     // (see its doc comment) and take us ACTIVE against a peer still refusing
     // our traffic.
     settle_activation(state, device_id).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_proof_can_precede_hello_and_requires_our_response() {
+        let mut data = PeerStateData {
+            verified_hybrid_offer: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(negotiated_protection(&data), None);
+        data.auth_response_sent = true;
+        assert_eq!(
+            negotiated_protection(&data),
+            Some(Ok(DataProtection::NegotiatingHybrid))
+        );
+        data.data_protection = Some(DataProtection::NegotiatingHybrid);
+        assert_eq!(negotiated_protection(&data), None);
+    }
+
+    #[test]
+    fn classical_fallback_waits_for_hello_to_check_for_a_missing_proof() {
+        let mut data = PeerStateData {
+            verified_hybrid_offer: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(negotiated_protection(&data), None);
+        data.auth_response_sent = true;
+        assert_eq!(
+            negotiated_protection(&data),
+            Some(Ok(DataProtection::ClassicalDtls))
+        );
+        data.features.push(Feature::HYBRID_TLS_V1.to_string());
+        assert_eq!(negotiated_protection(&data), Some(Err(())));
+    }
 }

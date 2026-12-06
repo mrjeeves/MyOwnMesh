@@ -968,7 +968,7 @@ pub(crate) fn refresh_self_evicted(state: &Arc<EngineState>) {
 
 /// The handshake gate: if the authenticated `device_id` is evicted by
 /// our signed state, deny it WITH PROOF (the signed logs ride the deny)
-/// and drop the session. Returns true when the peer was denied — the
+/// and drop the session. Returns true when eviction blocks admission — the
 /// caller must stop the admission flow (no pending-approval, no
 /// auto-approve; those were exactly the resurrection engine). The proof
 /// costs nothing to trust: the denied device verifies it independently
@@ -977,6 +977,21 @@ pub(super) async fn deny_if_evicted(state: &Arc<EngineState>, device_id: &str) -
     if !log_evicted(state, device_id) {
         return false;
     }
+    let epoch = {
+        let Some(peer) = state.peers.get(device_id) else {
+            return true;
+        };
+        // Log adoption can reach this gate while WebRTC is still connecting
+        // or hybrid TLS is handshaking. Let complete_authentication retry
+        // the denial on the authenticated channel before it can approve.
+        if !matches!(
+            peer.state.read().data_protection,
+            Some(crate::DataProtection::ClassicalDtls | crate::DataProtection::HybridTls)
+        ) {
+            return true;
+        }
+        peer.epoch
+    };
     let (transitions, member_log) = {
         let gov = state.governance_state.read();
         (gov.transitions.clone(), gov.member_log.clone())
@@ -1010,7 +1025,7 @@ pub(super) async fn deny_if_evicted(state: &Arc<EngineState>, device_id: &str) -
     let dev = device_id.to_string();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        super::drop_peer(&janitor, &dev, DropReason::Denied).await;
+        super::drop_peer_if_epoch(&janitor, &dev, epoch, DropReason::Denied).await;
     });
     true
 }
@@ -1751,6 +1766,52 @@ pub async fn broadcast_state(state: &Arc<EngineState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn eviction_does_not_close_a_link_before_it_can_carry_the_signed_proof() {
+        let state = crate::engine::build_test_state("eviction-proof-waits-for-auth");
+        let member = crate::identity::Identity::ephemeral();
+        let device_id = member.public_id();
+        for variant in [
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            TransitionVariant::RoleGrant {
+                target: device_id.to_string(),
+                role: Role::Member,
+            },
+            TransitionVariant::Evict {
+                target: device_id.to_string(),
+            },
+        ] {
+            propose(&state, variant, None).await.unwrap();
+        }
+        crate::engine::insert_session_less_peer(&state, device_id, None);
+
+        for protection in [None, Some(crate::DataProtection::NegotiatingHybrid)] {
+            state
+                .peers
+                .get(device_id)
+                .unwrap()
+                .state
+                .write()
+                .data_protection = protection;
+            assert!(deny_if_evicted(&state, device_id).await);
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            assert!(state.peers.contains_key(device_id));
+        }
+
+        state
+            .peers
+            .get(device_id)
+            .unwrap()
+            .state
+            .write()
+            .data_protection = Some(crate::DataProtection::HybridTls);
+        assert!(deny_if_evicted(&state, device_id).await);
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        assert!(!state.peers.contains_key(device_id));
+    }
 
     #[test]
     fn roster_projection_repairs_only_verified_requirements_and_tombstones() {
