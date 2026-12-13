@@ -194,6 +194,11 @@ impl Ticker for ReliableSendTicker {
     }
 
     async fn tick(&mut self, state: &Arc<NetworkState>) {
+        // Streams return a plain receiver for API compatibility. Reclaim
+        // abandoned receivers even if no further chunks ever arrive.
+        if let Some(rpc) = state.rpc.read().as_ref() {
+            rpc.reap_closed();
+        }
         super::reliable::tick(state).await;
     }
 }

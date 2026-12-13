@@ -981,10 +981,13 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
 /// handshake / ladder / watchdog modules render peer IDs in their
 /// diag entries the same way.
 pub(crate) fn short_peer(id: &str) -> String {
-    if id.len() <= 12 {
+    // A diagnostic may include input that has not yet been validated.
+    if id.chars().take(13).count() <= 12 {
         return id.to_string();
     }
-    format!("{}…{}", &id[..6], &id[id.len() - 4..])
+    let prefix: usize = id.chars().take(6).map(char::len_utf8).sum();
+    let suffix: usize = id.chars().rev().take(4).map(char::len_utf8).sum();
+    format!("{}…{}", &id[..prefix], &id[id.len() - suffix..])
 }
 
 /// Emit a presence announce, but only if we haven't already emitted one
@@ -1717,6 +1720,7 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
         if let Some(previous) = &previous {
             // ICE can arrive between discovery and SDP. Its username
             // fragment will be checked when the offer is applied.
+            previous.retired.cancel();
             let mut discovered = previous.state.write();
             data.pending_remote_candidates =
                 std::mem::take(&mut discovered.pending_remote_candidates);
@@ -1814,7 +1818,7 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
     let driver_tx = state.cmd_tx.clone();
     let peer_id_for_pump = device_id.clone();
     let session_epoch = peer.epoch;
-    tokio::spawn(async move {
+    tokio::spawn(peer.retired.clone().run_until_cancelled_owned(async move {
         while let Some(ev) = rx.recv().await {
             if driver_tx
                 .send(NetworkCmd::TransportEvent {
@@ -1827,7 +1831,7 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
                 break;
             }
         }
-    });
+    }));
 }
 
 async fn apply_remote_sdp(
@@ -3001,6 +3005,13 @@ async fn on_rpc_request(state: &Arc<NetworkState>, device_id: &str, req: RpcRequ
         .await;
         return;
     };
+    let Some((epoch, retired)) = state
+        .peers
+        .get(device_id)
+        .map(|p| (p.epoch, p.retired.clone()))
+    else {
+        return;
+    };
     match &*handler {
         crate::rpc::HandlerEntry::Single(h) => {
             let fut = (h.clone())(call);
@@ -3008,7 +3019,7 @@ async fn on_rpc_request(state: &Arc<NetworkState>, device_id: &str, req: RpcRequ
             let device_id = device_id.to_string();
             let request_id = req.request_id;
             drop(handler);
-            tokio::spawn(async move {
+            tokio::spawn(retired.run_until_cancelled_owned(async move {
                 let resp = fut.await;
                 let frame = match resp {
                     Ok(r) => RpcResponseMessage {
@@ -3022,8 +3033,14 @@ async fn on_rpc_request(state: &Arc<NetworkState>, device_id: &str, req: RpcRequ
                         error: Some(e),
                     },
                 };
-                let _ = send_to_peer(&state, &device_id, &MeshMessage::RpcResponse(frame)).await;
-            });
+                let _ = send_on_epoch(
+                    &state,
+                    &device_id,
+                    &MeshMessage::RpcResponse(frame),
+                    Some(epoch),
+                )
+                .await;
+            }));
         }
         crate::rpc::HandlerEntry::Stream(h) => {
             let fut = (h.clone())(call);
@@ -3031,17 +3048,18 @@ async fn on_rpc_request(state: &Arc<NetworkState>, device_id: &str, req: RpcRequ
             let device_id = device_id.to_string();
             let request_id = req.request_id;
             drop(handler);
-            tokio::spawn(async move {
+            tokio::spawn(retired.run_until_cancelled_owned(async move {
                 let mut rx = match fut.await {
                     Ok(rx) => rx,
                     Err(e) => {
-                        let _ = send_to_peer(
+                        let _ = send_on_epoch(
                             &state,
                             &device_id,
                             &MeshMessage::RpcStreamEnd(RpcStreamEndMessage {
                                 request_id,
                                 error: Some(e),
                             }),
+                            Some(epoch),
                         )
                         .await;
                         return;
@@ -3050,7 +3068,7 @@ async fn on_rpc_request(state: &Arc<NetworkState>, device_id: &str, req: RpcRequ
                 let mut seq = 0u64;
                 while let Some(payload) = rx.recv().await {
                     seq += 1;
-                    let _ = send_to_peer(
+                    let _ = send_on_epoch(
                         &state,
                         &device_id,
                         &MeshMessage::RpcStreamChunk(RpcStreamChunkMessage {
@@ -3058,32 +3076,36 @@ async fn on_rpc_request(state: &Arc<NetworkState>, device_id: &str, req: RpcRequ
                             seq,
                             payload,
                         }),
+                        Some(epoch),
                     )
                     .await;
                 }
-                let _ = send_to_peer(
+                let _ = send_on_epoch(
                     &state,
                     &device_id,
                     &MeshMessage::RpcStreamEnd(RpcStreamEndMessage {
                         request_id,
                         error: None,
                     }),
+                    Some(epoch),
                 )
                 .await;
-            });
+            }));
         }
     }
 }
 
-async fn on_rpc_response(state: &Arc<NetworkState>, _device_id: &str, resp: RpcResponseMessage) {
+async fn on_rpc_response(state: &Arc<NetworkState>, device_id: &str, resp: RpcResponseMessage) {
     let rpc = match state.rpc.read().clone() {
         Some(r) => r,
         None => return,
     };
-    let Some((_, entry)) = rpc.pending.remove(&resp.request_id) else {
+    let Some((_, entry)) = rpc.pending.remove_if(&resp.request_id, |_, call| {
+        call.peer == device_id && matches!(call.entry, crate::rpc::PendingEntry::Single(_))
+    }) else {
         return;
     };
-    if let crate::rpc::PendingEntry::Single(tx) = entry {
+    if let crate::rpc::PendingEntry::Single(tx) = entry.entry {
         let result = if let Some(err) = resp.error {
             Err(err)
         } else {
@@ -3097,7 +3119,7 @@ async fn on_rpc_response(state: &Arc<NetworkState>, _device_id: &str, resp: RpcR
 
 async fn on_rpc_stream_chunk(
     state: &Arc<NetworkState>,
-    _device_id: &str,
+    device_id: &str,
     chunk: RpcStreamChunkMessage,
 ) {
     let rpc = match state.rpc.read().clone() {
@@ -3110,7 +3132,8 @@ async fn on_rpc_stream_chunk(
     let sender = rpc
         .pending
         .get(&chunk.request_id)
-        .and_then(|entry| match &*entry {
+        .filter(|call| call.peer == device_id)
+        .and_then(|call| match &call.entry {
             crate::rpc::PendingEntry::Stream(tx) => Some(tx.clone()),
             crate::rpc::PendingEntry::Single(_) => None,
         });
@@ -3119,12 +3142,20 @@ async fn on_rpc_stream_chunk(
     }
 }
 
-async fn on_rpc_stream_end(state: &Arc<NetworkState>, _device_id: &str, end: RpcStreamEndMessage) {
+async fn on_rpc_stream_end(state: &Arc<NetworkState>, device_id: &str, end: RpcStreamEndMessage) {
     let rpc = match state.rpc.read().clone() {
         Some(r) => r,
         None => return,
     };
-    if let Some((_, crate::rpc::PendingEntry::Stream(tx))) = rpc.pending.remove(&end.request_id) {
+    if let Some((
+        _,
+        crate::rpc::PendingCall {
+            entry: crate::rpc::PendingEntry::Stream(tx),
+            ..
+        },
+    )) = rpc.pending.remove_if(&end.request_id, |_, call| {
+        call.peer == device_id && matches!(call.entry, crate::rpc::PendingEntry::Stream(_))
+    }) {
         if let Some(err) = end.error {
             let _ = tx.send(Err(err));
         }
@@ -3601,6 +3632,12 @@ async fn drop_peer_inner(
     }
     let mut release_close_gate = true;
     if let Some((_, peer)) = removed {
+        peer.retired.cancel();
+        if let Some(rpc) = state.rpc.read().as_ref() {
+            // RPCs carry no replay contract. Only reliable outboxes
+            // survive a transport rebuild.
+            rpc.pending.retain(|_, call| call.peer != device_id);
+        }
         state.clear_deferred_ice_restart(device_id);
         let session = peer.session.lock().clone();
         if let Some(session) = session {
@@ -3766,6 +3803,89 @@ pub(crate) fn insert_session_less_peer(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn peer_diagnostics_bound_unvalidated_unicode_and_keep_ascii_format() {
+        assert_eq!(short_peer("abcdefghijkl"), "abcdefghijkl");
+        assert_eq!(short_peer("abcdefghijklm"), "abcdef…jklm");
+        assert_eq!(short_peer("abcdeé0123456789éabc"), "abcdeé…éabc");
+        assert!(short_peer(&"界".repeat(1024)).len() <= 48);
+    }
+
+    #[tokio::test]
+    async fn only_expected_peer_and_reply_type_can_finish_a_call() {
+        use crate::rpc::{PendingCall, PendingEntry, Rpc};
+        let state = build_test_state("rpc-peer");
+        let rpc = Rpc::attach(&state);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rpc.inner.pending.insert(
+            "request".into(),
+            PendingCall {
+                peer: "alice".into(),
+                entry: PendingEntry::Single(tx),
+            },
+        );
+        let response = || RpcResponseMessage {
+            request_id: "request".into(),
+            ok: Some(42.into()),
+            error: None,
+        };
+        on_rpc_response(&state, "bob", response()).await;
+        on_rpc_stream_end(
+            &state,
+            "alice",
+            RpcStreamEndMessage {
+                request_id: "request".into(),
+                error: None,
+            },
+        )
+        .await;
+        assert_eq!(state.traffic_snapshot().rpc_pending, 1);
+        on_rpc_response(&state, "alice", response()).await;
+        assert_eq!(rx.await.unwrap().unwrap().body, 42);
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn retired_peer_cancels_blocked_rpc_handler() {
+        use crate::rpc::Rpc;
+        let state = build_test_state("rpc-retire");
+        insert_session_less_peer(&state, "alice", None);
+        let rpc = Rpc::attach(&state);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        rpc.serve("hold", move |_| {
+            let tx = tx.clone();
+            async move {
+                tx.send(()).await.unwrap();
+                std::future::pending().await
+            }
+        });
+        on_rpc_request(
+            &state,
+            "alice",
+            RpcRequestMessage {
+                request_id: "q".into(),
+                method: "hold".into(),
+                payload: serde_json::Value::Null,
+                streaming: false,
+            },
+        )
+        .await;
+        rpc.forget("hold");
+        assert_eq!(rx.recv().await, Some(()));
+        let old = state.peers.get("alice").unwrap().clone();
+        assert!(drop_peer_if_epoch(&state, "alice", old.epoch, DropReason::HeartbeatTimeout).await);
+        insert_session_less_peer(&state, "alice", None);
+        assert!(old.retired.is_cancelled());
+        assert!(!state.peers.get("alice").unwrap().retired.is_cancelled());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap(),
+            None
+        );
+        state.shutdown().await;
+    }
 
     fn stale_instant() -> Instant {
         Instant::now()

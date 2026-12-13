@@ -37,7 +37,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use tracing::{debug, trace, warn};
 
 use crate::error::{Error, Result};
@@ -53,11 +53,56 @@ pub const DEFAULT_TTL_MS: u64 = super::scheduler::RECONNECTING_GRACE_MS;
 /// backpressured with an error instead of growing memory unboundedly.
 pub const OUTBOX_CAP: usize = 256;
 
+// Count encoded channel + JSON payload across peers. This is a backlog
+// budget, not a measurement of allocator overhead. Even the appliance
+// profile must be able to park one maximum-sized hybrid frame.
+pub(crate) const BYTE_LIMIT: usize = if cfg!(target_pointer_width = "32") {
+    16 * 1024 * 1024
+} else {
+    32 * 1024 * 1024
+};
+
+#[derive(Default)]
+struct EncodedSize(usize);
+
+impl std::io::Write for EncodedSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn reserve(
+    state: &NetworkState,
+    channel: &str,
+    payload: &serde_json::Value,
+) -> Result<OwnedSemaphorePermit> {
+    let mut size = EncodedSize::default();
+    serde_json::to_writer(&mut size, &(channel, payload))
+        .map_err(|e| Error::Transport(format!("cannot size reliable frame: {e}")))?;
+    let bytes = u32::try_from(size.0).unwrap_or(u32::MAX);
+    state
+        .reliable_budget
+        .clone()
+        .try_acquire_many_owned(bytes)
+        .map_err(|_| {
+            Error::Transport(format!(
+                "reliable queue full ({BYTE_LIMIT} byte network budget)"
+            ))
+        })
+}
+
 /// One queued frame awaiting acknowledged delivery.
 struct Pending {
     seq: u64,
     channel: String,
-    payload: serde_json::Value,
+    payload: Arc<serde_json::Value>,
+    // Every exit path releases this once. Replaying never charges twice.
+    _budget: OwnedSemaphorePermit,
     /// When the entry lapses; expiry resolves `reply` with an error.
     expires_at: Instant,
     /// Whether the frame is on the wire for the *current* session.
@@ -113,10 +158,27 @@ pub(crate) async fn enqueue(
     ttl_ms: Option<u64>,
     reply: oneshot::Sender<Result<()>>,
 ) {
+    let Some(expires_at) =
+        Instant::now().checked_add(Duration::from_millis(ttl_ms.unwrap_or(DEFAULT_TTL_MS)))
+    else {
+        let _ = reply.send(Err(Error::Transport(
+            "invalid reliable send deadline".into(),
+        )));
+        return;
+    };
+    let budget = match reserve(state, channel, &payload) {
+        Ok(budget) => budget,
+        Err(e) => {
+            state.traffic.record_reliable_refusal();
+            let _ = reply.send(Err(e));
+            return;
+        }
+    };
     {
         let mut out = state.reliable_out.lock();
         let outbox = out.entry(peer.to_string()).or_insert_with(Outbox::new);
         if outbox.entries.len() >= OUTBOX_CAP {
+            state.traffic.record_reliable_refusal();
             drop(out);
             let _ = reply.send(Err(Error::Transport(format!(
                 "reliable outbox for {peer} is full ({OUTBOX_CAP} frames pending)"
@@ -125,12 +187,12 @@ pub(crate) async fn enqueue(
         }
         outbox.next_seq += 1;
         let seq = outbox.next_seq;
-        let ttl = Duration::from_millis(ttl_ms.unwrap_or(DEFAULT_TTL_MS));
         outbox.entries.push_back(Pending {
             seq,
             channel: channel.to_string(),
-            payload,
-            expires_at: Instant::now() + ttl,
+            payload: Arc::new(payload),
+            _budget: budget,
+            expires_at,
             sent: false,
             reply: Some(reply),
         });
@@ -163,7 +225,7 @@ pub(crate) async fn flush_peer(state: &Arc<NetworkState>, peer: &str) {
     };
 
     // Collect what needs sending without holding the lock across awaits.
-    let (stream, to_send): (u64, Vec<(u64, String, serde_json::Value)>) = {
+    let (stream, to_send) = {
         let mut out = state.reliable_out.lock();
         let Some(outbox) = out.get_mut(peer) else {
             return;
@@ -186,15 +248,15 @@ pub(crate) async fn flush_peer(state: &Arc<NetworkState>, peer: &str) {
             MeshMessage::ChannelSeq {
                 stream,
                 seq,
-                channel: channel.clone(),
-                payload: payload.clone(),
+                channel,
+                payload: (*payload).clone(),
             }
         } else {
             // Fallback peer: plain frame, no ack coming. The entry
             // resolves on send success below.
             MeshMessage::Channel {
-                channel: channel.clone(),
-                payload: payload.clone(),
+                channel,
+                payload: (*payload).clone(),
             }
         };
         match super::send_to_peer(state, peer, &msg).await {
@@ -380,6 +442,7 @@ pub(crate) async fn tick(state: &Arc<NetworkState>) {
             !outbox.entries.is_empty()
         });
     }
+    state.traffic.record_reliable_expired(expired.len());
     for (peer, reply) in expired {
         warn!(peer = %super::short_peer(&peer), "reliable send expired before delivery");
         let _ = reply.send(Err(Error::Transport(format!(
@@ -404,6 +467,43 @@ mod tests {
 
     fn recv_now(rx: &mut oneshot::Receiver<Result<()>>) -> Option<Result<()>> {
         rx.try_recv().ok()
+    }
+
+    #[tokio::test]
+    async fn shared_budget_tracks_replay_ack_expiry_and_terminal_failure() {
+        let state = build_test_state("budget");
+        let payload = serde_json::json!({"text": "escaped\né"});
+        let size = serde_json::to_vec(&("c", &payload)).unwrap().len();
+        let (tx, rx) = oneshot::channel();
+        enqueue(&state, "a", "c", payload.clone(), None, tx).await;
+        mark_unsent(&state, "a");
+        let snap = state.traffic_snapshot();
+        assert_eq!(snap.reliable_pending_bytes, size as u64);
+        let rest = state
+            .reliable_budget
+            .clone()
+            .try_acquire_many_owned((BYTE_LIMIT - size) as u32)
+            .unwrap();
+        let (blocked, refused) = oneshot::channel();
+        enqueue(&state, "b", "c", payload.clone(), None, blocked).await;
+        assert!(refused.await.unwrap().is_err());
+        assert!(!state.reliable_out.lock().contains_key("b"));
+        assert_eq!(state.traffic_snapshot().reliable_refused, 1);
+        let stream = state.reliable_out.lock()["a"].stream;
+        on_channel_ack(&state, "a", stream, 1);
+        rx.await.unwrap().unwrap();
+        assert_eq!(state.reliable_budget.available_permits(), size);
+        drop(rest);
+        let (tx, rx) = oneshot::channel();
+        enqueue(&state, "b", "c", payload.clone(), Some(0), tx).await;
+        tick(&state).await;
+        assert!(rx.await.unwrap().is_err());
+        assert_eq!(state.traffic_snapshot().reliable_expired, 1);
+        let (tx, rx) = oneshot::channel();
+        enqueue(&state, "b", "c", payload, None, tx).await;
+        fail_peer(&state, "b", "evicted");
+        assert!(rx.await.unwrap().is_err());
+        assert_eq!(state.traffic_snapshot().reliable_pending_bytes, 0);
     }
 
     #[tokio::test]

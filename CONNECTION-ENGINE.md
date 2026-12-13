@@ -98,6 +98,27 @@ STUN and TURN lists and check that both selected candidates are hosts.
 Each layer fires events upward; the next-higher layer decides
 whether the event is a normal transition or a fault to recover from.
 
+## Queue pressure and session lifetime
+
+Run `myownmesh ctl networks list` and look under each network's `traffic`.
+The existing `reliable_pending` count includes frames waiting for a link
+and frames waiting for acknowledgement. Compare `reliable_pending_bytes`
+with `reliable_byte_limit` to see how much of the shared network budget
+is occupied. Each entry counts its encoded JSON channel and payload.
+This measures backlog, excluding allocator and transport overhead.
+
+The limit is 16 MiB on 32-bit targets and 32 MiB on 64-bit targets.
+The existing per-peer limit of 256 entries still applies. When either
+limit is reached, a new send fails immediately and increments
+`reliable_refused`. Existing entries keep their place and original
+deadline across reconnects. `reliable_expired` counts missed delivery
+deadlines. Both counters start at zero on network join.
+
+`rpc_pending` counts outgoing RPCs and streams on the network. A call
+belongs to its original peer. Losing that connection ends the call and
+cancels its inbound handlers. Callers decide whether a new call is safe.
+A dropped stream receiver is reclaimed on the existing state-watch tick.
+
 ## The recovery ladder
 
 Ordered cheapest → most disruptive. On per-peer trouble the engine tries
