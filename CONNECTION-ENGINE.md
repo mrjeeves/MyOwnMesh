@@ -111,7 +111,7 @@ retained as wire/UI variants but the engine no longer produces them.
 |------|---------|--------|-------|
 | **1. Steady** | Inbound frame arrives | Reset `last_recv_at`; if the peer was recovering, promote it back (`tier → Steady`). | Inbound traffic is the one signal that *confirms* a link is really carrying frames. |
 | **2. Wake probe** | Wake event (OS or tick gap > `WAKE_DETECTION_THRESHOLD_MS`) | Ping all peers; any that don't answer within `WAKE_PROBE_DELAY_MS` (1.5 s) are **rebuilt**. | Catches resume-from-sleep where heartbeats were paused. |
-| **2.5. ICE watchdog** | Per-peer `iceConnectionState == disconnected` | After `ICE_DISCONNECTED_RESTART_MS` (1 s), **renegotiate ICE** in place: `pc.restart_ice()` *and* a fresh offer (`renegotiate_ice`), re-driven each `ICE_POLL_INTERVAL_MS`. | A bare `restart_ice()` only re-gathers our candidates + rotates our ufrag; the peer never hears about it, so the offer is the other half. The data channel survives. |
+| **2.5. ICE watchdog** | ICE reports `Disconnected` or `Failed` | The state watch checks disconnected peers after `ICE_DISCONNECTED_RESTART_MS` (1 s). Recent inbound traffic defers a failure until the path has been quiet for `HEARTBEAT_TIMEOUT_MS`. | Recheck the live ICE state on each pass. A failed link may never send another state change. An in-flight restart keeps its own confirmation deadline. |
 | **3. ICE restart + traffic-confirm** | Network change (primary IP moved) or ICE failed | `renegotiate_ice` per peer, forced past the stale `Connected` a just-moved interface reports. When ICE reconnects, fire a confirm-ping and wait for **inbound traffic** to prove the path carries frames — `Connected` alone doesn't. Traffic → `Steady`. | Recovers a Wi-Fi↔cellular handoff in place, in seconds. Only the deterministic offerer emits the offer (no glare); single-flighted so the watchdog + network-watch don't flood signaling. |
 | **4. Rebuild** | A restart that reached `Connected` but got no traffic within `RESTART_TRAFFIC_GRACE_MS` (10 s); a session whose data channel never opened within `DATA_CHANNEL_OPEN_TIMEOUT_MS` (30 s); a closed data channel; or inbound silence past the heartbeat. | Drop the peer; discovery builds a fresh `RTCPeerConnection` (fresh DTLS + data channel). On the answerer side, a fresh offer for a stuck-connecting peer rebuilds to align generations. | The in-place restart is fragile across some handoffs (webrtc-rs reports `Connected` on a dead TURN path); a clean rebuild is the reliable fallback. Replaces the old re-handshake / room-rejoin loops. |
 | **6. Stop + Start** | Signaling / STUN / TURN config edit | Reconcile teardown + fresh start, immediately. | Triggered only by user action — never automatic recovery. |
@@ -188,14 +188,14 @@ ANNOUNCE_LIVENESS_IDLE_MS           = HEARTBEAT_INTERVAL_MS + WAKE_PROBE_DELAY_M
 LIVENESS_PROBE_MIN_INTERVAL_MS      = 5_000               // single-flight floor for the announce-driven liveness probe
 
 ICE_DISCONNECTED_RESTART_MS         = 1_000               // tier-2.5 watchdog: how long Disconnected before restart
-ICE_POLL_INTERVAL_MS                = 3_000               // ICE watchdog poll + renegotiation retry cadence
+STATE_WATCH_INTERVAL_MS             = 2_000               // shared state watch, including ICE and reconnect work
 NETWORK_CHANGE_RESTART_COOLDOWN_MS  = 5_000               // coalesce the IP-flip burst of one handoff (offline edges exempt)
 
 DATA_CHANNEL_OPEN_TIMEOUT_MS        = 30_000              // connecting peer: rebuild if the data channel never opens
 RESTART_TRAFFIC_GRACE_MS           = 10_000              // after ICE reconnects: rebuild if no inbound traffic confirms
 RELAY_RESCUE_MIN_INTERVAL_MS        = 30_000              // throttle for the "0 remote candidates" forced relay redial
 STALE_INBOUND_MS                    = (signaling crate)   // inbound-silence threshold for zombie clearing on a fresh offer
-RECONNECTING_GRACE_MS               = 90_000              // reconnect-skip-approval grace window (surfaced in Dropped)
+RECONNECTING_GRACE_MS               = 90_000              // reconnect grace and default reliable message lifetime
 
 SIGNALING_DIAG_HEARTBEAT_MS         = 5 * 60 * 1000       // periodic "all relays OK" diag emit
 NETWORK_WATCH_POLL_MS               = 3_000               // network-change watcher poll cadence
@@ -211,6 +211,17 @@ DIAG_MAX                            = 80                  // diag ring buffer ca
 Field-discovered behaviors the engine implements — many pinned down on
 the Mac / Windows / Linux rig with the connection tracer. The comments in
 the source files carry the rationale; this section is the index.
+
+- **A process restart changes the DTLS fingerprint.** A fresh offer or
+  a matching answer with a different fingerprint means the other endpoint
+  has replaced its peer connection. Rebuild locally and authenticate again.
+  A change of ICE credentials alone keeps the existing session. Untagged
+  legacy answers cannot trigger a rebuild on a fingerprint change.
+
+- **Reliable delivery has a fixed deadline.** By default, a message can
+  wait one reconnect window (90 seconds) from enqueue. A caller-supplied
+  lifetime takes precedence. Disconnecting and replaying the message
+  leave the deadline unchanged.
 
 - **Traffic confirms recovery, not ICE.** When an in-place ICE restart
   reaches `Connected`, the engine does *not* declare the peer recovered —

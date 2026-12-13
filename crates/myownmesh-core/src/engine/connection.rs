@@ -203,7 +203,8 @@ pub struct PeerStateData {
     /// is in place.
     pub remote_description_set: bool,
     /// Remote ICE candidates that arrived before we'd applied the
-    /// peer's SDP. Drained and applied after the first successful
+    /// peer's SDP, including a new answer during an ICE restart.
+    /// Filtered by ICE generation and drained after a successful
     /// `set_remote_description`; see [`remote_description_set`].
     pub pending_remote_candidates: Vec<LocalIceCandidate>,
     /// Count of inbound frames the admission gate dropped because the peer

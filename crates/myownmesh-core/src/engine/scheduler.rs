@@ -193,9 +193,8 @@ pub const NETWORK_CHANGE_RESTART_COOLDOWN_MS: u64 = 5_000;
 
 /// Grace window, surfaced in [`crate::events::PeerEvent::Dropped`],
 /// during which a fresh reconnect from a just-dropped (previously
-/// approved) peer skips the user-approval prompt. Not a timer the engine
-/// itself waits on — the embedder/GUI uses it to decide how long a
-/// "reconnecting" affordance stays warm before treating the peer as gone.
+/// approved) peer skips the user-approval prompt. Also bounds ordinary
+/// reconnect intent and the default lifetime of a reliable message.
 pub const RECONNECTING_GRACE_MS: u64 = 90_000;
 
 /// Inbound-message staleness threshold for zombie clearing. When a

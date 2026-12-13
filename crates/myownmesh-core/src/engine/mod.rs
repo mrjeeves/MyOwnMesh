@@ -677,14 +677,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                 .get(&device_id)
                 .and_then(|p| p.session.lock().clone());
             let rebuilt = match existing_session {
-                Some(session) => match session.remote_fingerprint().await {
-                    Some(prev) => crate::transport::webrtc::sdp_fingerprint(&sdp)
-                        .map(|now| now != prev)
-                        .unwrap_or(false),
-                    // No remote applied yet (we offered, they're now offering —
-                    // glare) — nothing to mismatch; fall through.
-                    None => false,
-                },
+                Some(session) => session.remote_rebuilt(&sdp).await,
                 None => false,
             };
             // If our session for this peer has been stuck connecting (data
@@ -789,7 +782,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             // delayed answer to offer N arrives after offer N+1 was sent, both
             // observe HaveLocalOffer; correlate on the wire id before applying.
             // Empty ids remain accepted for pre-correlation peers.
-            if let Some(peer) = state.peers.get(&device_id) {
+            let correlated = if let Some(peer) = state.peers.get(&device_id) {
                 let mut data = peer.state.write();
                 if !offer_id.is_empty()
                     && data.pending_offer_id.as_deref() != Some(offer_id.as_str())
@@ -807,6 +800,43 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                     return;
                 }
                 data.pending_offer_id = None;
+                drop(data);
+                peer.session
+                    .lock()
+                    .clone()
+                    .filter(|_| !offer_id.is_empty())
+                    .map(|s| (s, peer.epoch))
+            } else {
+                None
+            };
+            // A restart answer from a new process cannot revive our old
+            // DTLS/SCTP association. Untagged legacy replies and stale
+            // answers must never trigger this destructive transition.
+            if let Some((session, epoch)) = correlated {
+                if session.awaiting_answer() && session.remote_rebuilt(&sdp).await {
+                    if !session.awaiting_answer()
+                        || state.peers.get(&device_id).is_none_or(|peer| {
+                            peer.epoch != epoch || peer.state.read().pending_offer_id.is_some()
+                        })
+                    {
+                        return;
+                    }
+                    state.log_diag_with(
+                        crate::events::DiagLevel::Info,
+                        "signaling",
+                        format!(
+                            "fresh answer from {} (new DTLS fingerprint) — rebuilding to re-offer",
+                            short_peer(&device_id)
+                        ),
+                        serde_json::json!({ "peer": device_id, "reason": "peer_rebuilt" }),
+                    );
+                    if drop_peer_if_epoch(state, &device_id, epoch, DropReason::IceFailed).await
+                        && state.has_reconnect_intent(&device_id)
+                    {
+                        reoffer_after_failed_answer(state, &device_id).await;
+                    }
+                    return;
+                }
             }
             state.log_diag_with(
                 crate::events::DiagLevel::Debug,
@@ -849,7 +879,9 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             let action = if let Some(peer) = state.peers.get(&device_id) {
                 let mut data = peer.state.write();
                 data.diag.remote_candidates.record(kind);
-                if !data.remote_description_set {
+                // A restart can deliver candidates ahead of its answer
+                // while the *previous* remote description is still set.
+                if !data.remote_description_set || data.pending_offer_id.is_some() {
                     if data.pending_remote_candidates.len() >= MAX_PENDING_REMOTE_CANDIDATES {
                         data.pending_remote_candidates.remove(0);
                     }
@@ -2106,14 +2138,25 @@ async fn handle_transport_event(
                 peer.state.write().media_reneg_pending = true;
             }
         }
-        TransportEvent::LocalIceCandidate(Some(cand)) => {
+        TransportEvent::LocalIceCandidate(Some(mut cand)) => {
             // Classify before moving `cand` into the signaling
             // message so the no-TURN diagnostic
             // (`ice_watchdog::maybe_emit_no_turn_diag`) has accurate
             // host/srflx/relay counts to report.
             let kind = crate::transport::classify_candidate_sdp(&cand.candidate);
-            if let Some(peer) = state.peers.get(&device_id) {
+            if let Some(peer) = state
+                .peers
+                .get(&device_id)
+                .filter(|peer| peer.epoch == epoch)
+            {
+                // The driver drains candidate events after applying the
+                // local description, including gathers started by restart_ice.
+                if let Some(session) = peer.session.lock().as_ref() {
+                    session.tag_local_candidate(&mut cand);
+                }
                 peer.state.write().record_local_candidate(kind);
+            } else {
+                return;
             }
             // Debug-level: candidates are noisy (one per
             // host/srflx/relay), so the per-candidate detail lands
@@ -2380,15 +2423,9 @@ async fn handle_ice_state_change(
                 // working link: the renegotiate disrupts it, then the
                 // restart-verify watchdog can't confirm traffic and rebuilds.
                 // Trust inbound traffic over the ICE state — only escalate when
-                // the path isn't actually carrying anything. A genuinely dead
-                // link has no recent inbound (escalated here, or reclaimed by
-                // the heartbeat); a network move is driven by the
-                // network-change handler regardless of this.
-                let carrying_traffic = data
-                    .last_recv_at
-                    .map(|t| t.elapsed() < Duration::from_millis(scheduler::HEARTBEAT_TIMEOUT_MS))
-                    .unwrap_or(false);
-                !carrying_traffic
+                // the path isn't actually carrying anything. The existing
+                // watchdog rechecks Failed if that evidence goes stale.
+                ice_watchdog::failure_actionable(&data, Instant::now())
             }
             _ => false,
         }
@@ -2399,9 +2436,6 @@ async fn handle_ice_state_change(
         // record: every candidate pair, every STUN check counter, and a
         // plain-language diagnosis the user can act on.
         log_ice_check_snapshot(state, device_id, "ICE failed", true).await;
-        if !peer_epoch_matches(state, device_id, epoch) {
-            return;
-        }
         ice_watchdog::on_failed(state, device_id, epoch).await;
     }
     if confirm_ping {
@@ -4366,6 +4400,117 @@ mod tests {
         assert!(!state.unanswered_connect_delayed(peer, Instant::now()));
         state.clear_reconnect_intent(peer);
         assert!(!state.has_reconnect_intent(peer));
+    }
+
+    #[tokio::test]
+    async fn only_a_current_answer_can_signal_a_rebuilt_remote() {
+        if cfg!(windows) && std::env::var("MYOWNMESH_RUN_LAN_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = build_test_state("rebuilt-answer");
+        // Sort after the local identity so we are the deterministic offerer.
+        let id = format!("{}z", state.identity.public_id());
+        let mut outbound = state.take_signaling_outbound_rx().unwrap();
+        ensure_peer_session(&state, id.clone(), Role::Offerer).await;
+        let SignalingOutbound::Offer { offer_id, sdp, .. } = outbound.try_recv().unwrap() else {
+            panic!("expected an initial offer");
+        };
+        let (session, epoch) = {
+            let peer = state.peers.get(&id).unwrap();
+            let session = peer.session.lock().clone().unwrap();
+            (session, peer.epoch)
+        };
+        let answer = |offer_id, sdp| SignalingInbound::Answer {
+            device_id: id.clone(),
+            offer_id,
+            sdp,
+        };
+        let (first, _rx) = state
+            .transport
+            .open_peer(Role::Answerer, &[], &[])
+            .await
+            .unwrap();
+        first
+            .set_remote_description(RTCSessionDescription::offer(sdp).unwrap())
+            .await
+            .unwrap();
+        let initial = first.create_answer().await.unwrap();
+        handle_signaling_inbound(&state, answer(offer_id.clone(), initial.sdp.clone())).await;
+        assert_eq!(
+            session.remote_fingerprint().await,
+            first.local_fingerprint().await
+        );
+        assert!(!session.remote_rebuilt(&initial.sdp).await);
+        assert!(!session.remote_rebuilt("v=0\r\n").await);
+
+        // A fresh peer answers a re-offer on the old session. Deliver the
+        // changed fingerprint with a superseded id first, then the right id.
+        let (next, _rx2) = state
+            .transport
+            .open_peer(Role::Answerer, &[], &[])
+            .await
+            .unwrap();
+        next.set_remote_description(session.create_offer().await.unwrap())
+            .await
+            .unwrap();
+        let current = issue_offer_id(&state, &id, epoch).unwrap();
+        let changed = next.create_answer().await.unwrap().sdp;
+        // A late trickle from the previous answer must be distinguishable
+        // from an early trickle for the current one, even on the same host.
+        let mut old = crate::transport::LocalIceCandidate {
+            candidate: "candidate:1 1 udp 2122260223 192.0.2.1 42000 typ host".into(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+            username_fragment: None,
+        };
+        let mut early = old.clone();
+        first.tag_local_candidate(&mut old);
+        next.tag_local_candidate(&mut early);
+        let expected = crate::transport::webrtc::sdp_ice_ufrags(&changed);
+        assert!(!crate::transport::webrtc::candidate_matches_ufrags(
+            &old, &expected
+        ));
+        assert!(crate::transport::webrtc::candidate_matches_ufrags(
+            &early, &expected
+        ));
+        handle_signaling_inbound(
+            &state,
+            SignalingInbound::Candidate {
+                device_id: id.clone(),
+                candidate: early,
+            },
+        )
+        .await;
+        assert_eq!(
+            state
+                .peers
+                .get(&id)
+                .unwrap()
+                .state
+                .read()
+                .pending_remote_candidates
+                .len(),
+            1
+        );
+        handle_signaling_inbound(&state, answer(offer_id, changed.clone())).await;
+        assert!(peer_epoch_matches(&state, &id, epoch));
+        assert!(session.awaiting_answer());
+        handle_signaling_inbound(&state, answer(current, changed)).await;
+        assert_ne!(state.peers.get(&id).unwrap().epoch, epoch);
+        assert!(state
+            .peers
+            .get(&id)
+            .unwrap()
+            .state
+            .read()
+            .pending_remote_candidates
+            .is_empty());
+        assert!(matches!(
+            outbound.try_recv(),
+            Ok(SignalingOutbound::Offer { .. })
+        ));
+        first.close().await.unwrap();
+        next.close().await.unwrap();
     }
 
     #[tokio::test]

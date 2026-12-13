@@ -582,6 +582,7 @@ impl Transport {
             PeerSession {
                 pc,
                 data_channel,
+                local_ufrag: parking_lot::Mutex::new(None),
                 hybrid: std::sync::OnceLock::new(),
                 video_tracks: std::sync::Mutex::new(video_tracks),
                 audio_tracks: std::sync::Mutex::new(audio_tracks),
@@ -1559,6 +1560,9 @@ pub(crate) fn candidate_matches_ufrags(
 pub struct PeerSession {
     pc: Arc<RTCPeerConnection>,
     data_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    // webrtc-rs omits username_fragment from trickled candidates. Keep
+    // the generation of our bundled local description for signaling.
+    local_ufrag: parking_lot::Mutex<Option<String>>,
     // Taking the TLS state through a send makes cancellation fail closed.
     // Reusing it after losing a queued record would desynchronize TLS.
     hybrid: std::sync::OnceLock<Mutex<Option<super::hybrid::HybridChannel>>>,
@@ -1615,6 +1619,21 @@ impl Drop for PendingTlsWrite<'_> {
 }
 
 impl PeerSession {
+    fn remember_local_generation(&self, sdp: &str) {
+        let mut ufrags = sdp_ice_ufrags(sdp);
+        *self.local_ufrag.lock() = if ufrags.len() == 1 {
+            ufrags.pop()
+        } else {
+            None
+        };
+    }
+
+    pub(crate) fn tag_local_candidate(&self, candidate: &mut LocalIceCandidate) {
+        if candidate_ufrag(candidate).is_none() {
+            candidate.username_fragment = self.local_ufrag.lock().clone();
+        }
+    }
+
     pub fn role(&self) -> Role {
         self.role
     }
@@ -1657,6 +1676,7 @@ impl PeerSession {
             .set_local_description(offer.clone())
             .await
             .map_err(|e| Error::Transport(format!("set_local_description (offer): {e}")))?;
+        self.remember_local_generation(&offer.sdp);
         debug!("create_offer: local description applied");
         Ok(offer)
     }
@@ -1783,6 +1803,15 @@ impl PeerSession {
         sdp_fingerprint(&self.pc.remote_description().await?.sdp)
     }
 
+    /// A new ICE ufrag alone is an in-place restart. Only a change between
+    /// two known DTLS fingerprints signals a new remote peer connection.
+    pub(crate) async fn remote_rebuilt(&self, sdp: &str) -> bool {
+        self.remote_fingerprint()
+            .await
+            .zip(sdp_fingerprint(sdp))
+            .is_some_and(|(previous, incoming)| previous != incoming)
+    }
+
     pub async fn remote_ice_ufrags(&self) -> Vec<String> {
         self.pc
             .remote_description()
@@ -1834,6 +1863,7 @@ impl PeerSession {
             .set_local_description(answer.clone())
             .await
             .map_err(|e| Error::Transport(format!("set_local_description (answer): {e}")))?;
+        self.remember_local_generation(&answer.sdp);
         self.drain_receiver_rtcp().await;
         debug!("create_answer: local description applied");
         Ok(answer)
