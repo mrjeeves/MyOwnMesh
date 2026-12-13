@@ -26,8 +26,7 @@ pub(crate) struct TurnTcpBridge {
 }
 
 impl TurnTcpBridge {
-    pub(crate) async fn start(bind: SocketAddr, udp_target: SocketAddr) -> io::Result<Self> {
-        let listener = TcpListener::bind(bind).await?;
+    pub(crate) fn start(listener: TcpListener, udp_target: SocketAddr) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
