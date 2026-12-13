@@ -1279,6 +1279,9 @@ impl NetworkState {
             let Some(p) = self.peers.get(peer) else {
                 return Err(Error::Network(format!("peer not found: {peer}")));
             };
+            if !p.state.read().is_admitted() {
+                return Err(Error::Network("media requires an admitted peer".into()));
+            }
             let session = p.session.lock().clone();
             session
         };
@@ -1317,6 +1320,9 @@ impl NetworkState {
             let Some(p) = self.peers.get(peer) else {
                 return Err(Error::Network(format!("peer not found: {peer}")));
             };
+            if !p.state.read().is_admitted() {
+                return Err(Error::Network("media requires an admitted peer".into()));
+            }
             let session = p.session.lock().clone();
             session
         };
@@ -1493,6 +1499,7 @@ impl NetworkState {
                 crate::handle::PeerInfo {
                     device_id: device_id.clone(),
                     status: data.status,
+                    data_protection: data.handshake.protection(),
                     tier: data.tier,
                     rtt_ms: data.rtt_ms,
                     clock_skew_ms: data.clock_skew_ms,
@@ -1500,7 +1507,7 @@ impl NetworkState {
                     capabilities: data.capabilities.clone(),
                     local_shelved: data.local_shelved,
                     remote_shelved: data.remote_shelved,
-                    authenticated: data.authenticated,
+                    authenticated: data.handshake.authenticated(),
                     device_suffix,
                     verification_code_received: data.verification_code_received.clone(),
                     verification_code_sent: data.verification_code_sent.clone(),
@@ -1527,6 +1534,7 @@ impl NetworkState {
         Some(crate::handle::PeerInfo {
             device_id: lookup.to_string(),
             status: data.status,
+            data_protection: data.handshake.protection(),
             tier: data.tier,
             rtt_ms: data.rtt_ms,
             clock_skew_ms: data.clock_skew_ms,
@@ -1534,7 +1542,7 @@ impl NetworkState {
             capabilities: data.capabilities.clone(),
             local_shelved: data.local_shelved,
             remote_shelved: data.remote_shelved,
-            authenticated: data.authenticated,
+            authenticated: data.handshake.authenticated(),
             device_suffix,
             verification_code_received: data.verification_code_received.clone(),
             verification_code_sent: data.verification_code_sent.clone(),

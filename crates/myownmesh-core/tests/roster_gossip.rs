@@ -54,6 +54,7 @@ fn fresh_network(id: &str, network_id: &str) -> NetworkConfig {
         // peers reach ACTIVE without a human Approve click — which is the
         // exact path we want to prove now persists the roster on its own.
         auto_approve: true,
+        require_hybrid: false,
     }
 }
 

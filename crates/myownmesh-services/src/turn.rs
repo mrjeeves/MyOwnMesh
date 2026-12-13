@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::info;
 use turn::auth::{generate_auth_key, AuthHandler};
@@ -303,6 +303,87 @@ impl TurnServerHandle {
     }
 }
 
+async fn bind_listener(addr: &str) -> std::io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(addr).await?;
+    // Winsock reports an ICMP port-unreachable for a departed client on
+    // the next recv_from. The TURN server treats any read error as fatal
+    // to the shared listener. Suppress only that per-destination notice
+    // here, leaving client sockets and individual relay allocations alone.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET_ERROR};
+
+        let report_resets = 0i32;
+        let mut returned = 0;
+        // SAFETY: the socket and both buffers live through this synchronous
+        // call. No output buffer or asynchronous completion is requested.
+        let result = unsafe {
+            WSAIoctl(
+                socket.as_raw_socket() as _,
+                SIO_UDP_CONNRESET,
+                std::ptr::from_ref(&report_resets).cast(),
+                std::mem::size_of_val(&report_resets) as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if result == SOCKET_ERROR {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(socket)
+}
+
+/// Reserve both transports before starting either server. Windows can
+/// reserve different blocks of ports for TCP and UDP. A port selected
+/// automatically for one transport may be unavailable to the other.
+async fn bind_listeners(config: &TurnServiceConfig) -> Result<(UdpSocket, Option<TcpListener>)> {
+    use std::io::ErrorKind;
+
+    let bind = format!("{}:{}", config.bind, config.port);
+    if !config.tcp_enabled {
+        let udp = bind_listener(&bind)
+            .await
+            .map_err(|e| Error::Bind(bind, e))?;
+        return Ok((udp, None));
+    }
+    let mut addr: SocketAddr = bind
+        .parse()
+        .map_err(|e| Error::TurnConfig(format!("invalid TURN TCP bind: {e}")))?;
+    // Start with the OS choice. Consecutive ephemeral assignments can
+    // land in the same excluded block, so on conflict try one port per
+    // 1024-port block of the dynamic range, keeping the OS-chosen offset.
+    const DYNAMIC_START: u16 = 49152;
+    const BLOCK: u16 = 1024;
+    let mut attempts = if config.port == 0 { 16 } else { 1 };
+    loop {
+        let pair = async {
+            let tcp = TcpListener::bind(addr).await?;
+            addr = tcp.local_addr()?;
+            let udp = bind_listener(&addr.to_string()).await?;
+            Ok::<_, std::io::Error>((udp, Some(tcp)))
+        }
+        .await;
+        attempts -= 1;
+        match pair {
+            Ok(sockets) => return Ok(sockets),
+            Err(e)
+                if attempts > 0
+                    && addr.port() != 0
+                    && matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) =>
+            {
+                let offset = addr.port().wrapping_add(BLOCK) % (u16::MAX - DYNAMIC_START + 1);
+                addr.set_port(DYNAMIC_START + offset);
+            }
+            Err(e) => return Err(Error::Bind(addr.to_string(), e)),
+        }
+    }
+}
+
 impl TurnServer {
     /// Bind a UDP listener and start the TURN server. Fails fast on
     /// misconfiguration (no credentials, or a wildcard bind with no
@@ -316,15 +397,11 @@ impl TurnServer {
         }
         let relay_ip = resolve_relay_ip(config)?;
 
-        let bind_addr = format!("{}:{}", config.bind, config.port);
-        let conn = Arc::new(
-            UdpSocket::bind(&bind_addr)
-                .await
-                .map_err(|e| Error::Bind(bind_addr.clone(), e))?,
-        );
+        let (udp, tcp_listener) = bind_listeners(config).await?;
+        let conn = Arc::new(udp);
         let local_addr = conn
             .local_addr()
-            .map_err(|e| Error::Bind(bind_addr.clone(), e))?;
+            .map_err(|e| Error::Bind(format!("{}:{}", config.bind, config.port), e))?;
 
         let auth_handler = Arc::new(StaticAuthHandler::new(&config.realm, &config.credentials));
 
@@ -365,15 +442,7 @@ impl TurnServer {
         .await
         .map_err(|e| Error::Turn(e.to_string()))?;
 
-        let tcp = if config.tcp_enabled {
-            let tcp_port = if config.port == 0 {
-                local_addr.port()
-            } else {
-                config.port
-            };
-            let tcp_bind: SocketAddr = format!("{}:{tcp_port}", config.bind)
-                .parse()
-                .map_err(|e| Error::TurnConfig(format!("invalid TURN TCP bind: {e}")))?;
+        let tcp = if let Some(listener) = tcp_listener {
             let udp_target = SocketAddr::new(
                 if local_addr.ip().is_unspecified() {
                     if local_addr.is_ipv4() {
@@ -387,9 +456,8 @@ impl TurnServer {
                 local_addr.port(),
             );
             Some(
-                TurnTcpBridge::start(tcp_bind, udp_target)
-                    .await
-                    .map_err(|e| Error::Bind(tcp_bind.to_string(), e))?,
+                TurnTcpBridge::start(listener, udp_target)
+                    .map_err(|e| Error::Bind(local_addr.to_string(), e))?,
             )
         } else {
             None
@@ -407,7 +475,7 @@ impl TurnServer {
             credentials = config.credentials.len(),
             relay_ports = %relay_ports,
             "TURN listening — open UDP {} (control) and the relay ports ({}) at the firewall AND your cloud/provider security group",
-            config.port, relay_ports
+            local_addr.port(), relay_ports
         );
         Ok(TurnServerHandle {
             server,
@@ -578,6 +646,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_and_udp_reserve_one_port_and_never_move_a_fixed_listener() {
+        let mut cfg = loopback_config();
+        cfg.tcp_enabled = true;
+        let (udp, tcp) = bind_listeners(&cfg).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = tcp.unwrap();
+        assert_eq!(tcp.local_addr().unwrap(), addr);
+        assert_ne!(addr.port(), 0);
+
+        cfg.port = addr.port();
+        drop(tcp);
+        // Only UDP is occupied. The attempted TCP bind must unwind
+        // without starting a server or selecting a different port.
+        assert!(matches!(bind_listeners(&cfg).await, Err(Error::Bind(..))));
+        let rebound = TcpListener::bind(addr).await.unwrap();
+        assert_eq!(rebound.local_addr().unwrap(), addr);
+    }
+
+    #[tokio::test]
     async fn starts_and_stops_on_loopback() {
         let server = TurnServer::start(&loopback_config()).await.unwrap();
         assert_ne!(server.local_addr().port(), 0);
@@ -701,10 +788,33 @@ mod tests {
         assert!(handler.auth_handle("mallory", "myownmesh", src).is_err());
     }
 
-    // Proves the server actually serves on the wire: a real TURN client
-    // sends a STUN Binding request through the TURN listener and gets a
-    // reflexive address back. (A TURN server answers Binding requests as
-    // part of being a TURN server.)
+    #[tokio::test]
+    async fn departed_client_does_not_break_the_shared_udp_listener() {
+        let listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let live = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let departed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let gone = departed.local_addr().unwrap();
+        drop(departed);
+        listener.send_to(b"late reply", gone).await.unwrap();
+        let mut buf = [0; 32];
+        // Give loopback time to report the missing destination before the
+        // next request. A listener that exits on reset loses all clients.
+        let (request, received) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                live.send_to(b"next request", listener.local_addr().unwrap())
+                    .await
+            },
+            tokio::time::timeout(Duration::from_secs(3), listener.recv_from(&mut buf)),
+        );
+        let (len, sender) = received.unwrap().unwrap();
+        assert_eq!(len, request.unwrap());
+        assert_eq!(sender, live.local_addr().unwrap());
+        assert_eq!(&buf[..len], b"next request");
+    }
+
+    // A real TURN client sends a STUN Binding request through the TURN
+    // listener and gets a reflexive address back.
     #[tokio::test]
     async fn answers_binding_request_through_turn_listener() {
         use turn::client::{Client, ClientConfig};

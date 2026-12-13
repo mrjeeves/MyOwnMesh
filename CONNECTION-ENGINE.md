@@ -35,17 +35,65 @@ The engine runs four independent state machines that compose:
    channel. Watches `iceConnectionState`; treats `disconnected` as
    transient (see [`upstream` item 2][upstream]).
 
-3. **Cryptographic handshake.** ed25519 mutual auth via the
+3. **Cryptographic handshake.** Ed25519 mutual auth via the
    `hello` → `auth_response` exchange, with the 6-char verification
    code as the user-facing anchor. Hello frames retry on a
-   schedule (see [Tunables](#tunables)); a watchdog tears down the
-   transport if no `auth_response` arrives within
-   `HANDSHAKE_TIMEOUT_MS`.
+   schedule (see [Tunables](#tunables)). When both devices support
+   hybrid TLS, the signed exchange is followed by mutual TLS 1.3 on
+   the ordered data channel. The watchdog covers both exchanges
+   until authentication completes.
 
 4. **App protocol.** Frames after the connection becomes ACTIVE:
    `ping`/`pong` heartbeats, `shelve`/`unshelve` topology
    negotiation, `capabilities_update`, generic RPC, and embedder-
    defined typed channels.
+
+### Hybrid data-channel protection
+
+Upgraded peers advertise `hybrid_tls_v1` in Hello and attach a second
+Ed25519 signature to AuthResponse. That proof binds the capability to
+the same fresh challenge, device IDs and DTLS certificate fingerprint.
+Legacy peers accept the original signature and ignore the added field.
+A missing proof for an advertised upgrade, an invalid proof, or a
+failed hybrid handshake closes the connection. The signed proof can
+arrive before Hello. TLS starts after the proof is verified and the
+local AuthResponse is queued.
+
+Both ends pin the TLS raw public key to the verified Ed25519 device
+identity. The TLS provider offers only X25519MLKEM768, with session
+resumption and early data disabled. Approval, control, and application
+data use the encrypted channel as soon as the handshake finishes.
+The negotiated state is visible in the peer details and
+`myownmesh ctl peers <network>`. Native audio and video on RTP still
+use classical DTLS-SRTP, and Ed25519 still authenticates device identity.
+
+Compatibility is the default. To accept only hybrid data links, enable
+**Require hybrid TLS for data** for the local network (`require_hybrid`).
+Changing the setting restarts that network so all links renegotiate.
+An older client can still join a compatible network using classical
+DTLS. A failed upgrade never retries as classical on the same link.
+TURN forwards the encrypted connection intact. When a mesh node forwards
+messages between peers, protection applies separately to each link.
+
+Each TLS application message starts with a four-byte big-endian length.
+The sender splits the encrypted stream into ordered data-channel messages
+of at most 65,535 bytes including the record prefix. Hybrid links accept
+serialized mesh frames up to 16 MiB. Classical links retain the single
+data-channel message limit. Oversize sends fail before writing. Traffic
+counters on both sides measure serialized mesh bytes before encryption.
+
+The existing handshake watchdog covers both proof exchange and TLS.
+Approval and application traffic wait for the selected protection.
+Eviction stops application access immediately, even while the signed
+denial drains. A cancelled encrypted write retires that session through
+the existing transport-close path. Reliable traffic can replay after
+reconnection. Failed verification ends the handshake without replay.
+
+To verify a relay path, start the test daemon with
+`MYOWNMESH_ICE_RELAY_ONLY=1` and a working TURN configuration. Check that
+the selected ICE pair has a relay candidate and that the peer reports
+`hybrid_tls`. For a direct LAN check, use a LAN-only network with empty
+STUN and TURN lists and check that both selected candidates are hosts.
 
 Each layer fires events upward; the next-higher layer decides
 whether the event is a normal transition or a fault to recover from.
@@ -63,9 +111,9 @@ retained as wire/UI variants but the engine no longer produces them.
 |------|---------|--------|-------|
 | **1. Steady** | Inbound frame arrives | Reset `last_recv_at`; if the peer was recovering, promote it back (`tier → Steady`). | Inbound traffic is the one signal that *confirms* a link is really carrying frames. |
 | **2. Wake probe** | Wake event (OS or tick gap > `WAKE_DETECTION_THRESHOLD_MS`) | Ping all peers; any that don't answer within `WAKE_PROBE_DELAY_MS` (1.5 s) are **rebuilt**. | Catches resume-from-sleep where heartbeats were paused. |
-| **2.5. ICE watchdog** | Per-peer `iceConnectionState == disconnected` | After `ICE_DISCONNECTED_RESTART_MS` (1 s), **renegotiate ICE** in place: `pc.restart_ice()` *and* a fresh offer (`renegotiate_ice`), re-driven each `ICE_POLL_INTERVAL_MS`. | A bare `restart_ice()` only re-gathers our candidates + rotates our ufrag; the peer never hears about it, so the offer is the other half. The data channel survives. |
+| **2.5. ICE watchdog** | ICE reports `Disconnected` or `Failed` | The state watch checks disconnected peers after `ICE_DISCONNECTED_RESTART_MS` (1 s). Recent inbound traffic defers a failure until the path has been quiet for `HEARTBEAT_TIMEOUT_MS`. | Recheck the live ICE state on each pass. A failed link may never send another state change. An in-flight restart keeps its own confirmation deadline. |
 | **3. ICE restart + traffic-confirm** | Network change (primary IP moved) or ICE failed | `renegotiate_ice` per peer, forced past the stale `Connected` a just-moved interface reports. When ICE reconnects, fire a confirm-ping and wait for **inbound traffic** to prove the path carries frames — `Connected` alone doesn't. Traffic → `Steady`. | Recovers a Wi-Fi↔cellular handoff in place, in seconds. Only the deterministic offerer emits the offer (no glare); single-flighted so the watchdog + network-watch don't flood signaling. |
-| **4. Rebuild** | A restart that reached `Connected` but got no traffic within `RESTART_TRAFFIC_GRACE_MS` (10 s); a session whose data channel never opened within `DATA_CHANNEL_OPEN_TIMEOUT_MS` (30 s); a closed data channel; or inbound silence past the heartbeat. | Drop the peer; discovery builds a fresh `RTCPeerConnection` (fresh DTLS + data channel). On the answerer side, a fresh offer for a stuck-connecting peer rebuilds to align generations. | The in-place restart is fragile across some handoffs (webrtc-rs reports `Connected` on a dead TURN path); a clean rebuild is the reliable fallback. Replaces the old re-handshake / room-rejoin loops. |
+| **4. Rebuild** | The data channel closed, the peer replaced its connection, or the session failed to establish or prove liveness. | Drop the affected session and authenticate a fresh peer connection through the usual offer and answer exchange. | A restart has 30 s to restore connectivity. Once ICE connects, wait up to 10 s for inbound traffic. A repeated disconnect cannot extend either deadline. |
 | **6. Stop + Start** | Signaling / STUN / TURN config edit | Reconcile teardown + fresh start, immediately. | Triggered only by user action — never automatic recovery. |
 
 ### Manual reconnect (the refresh button)
@@ -93,7 +141,7 @@ deliberately narrow and keyed only off reliable signals — never
 webrtc-rs's ICE connection state, which has been observed reporting
 `Failed` / `Disconnected` on links carrying traffic and `Connected` (with
 a "nominated, succeeded" pair) on links whose data channel never opened. A
-peer is torn down and rebuilt by exactly three things:
+peer can require a rebuild for the following reasons.
 
 1. **Connect-timeout** — a session whose **data channel never opened**
    within `DATA_CHANNEL_OPEN_TIMEOUT_MS` of creation. The data-channel
@@ -103,16 +151,19 @@ peer is torn down and rebuilt by exactly three things:
    succeeded-but-not-nominated grace window.
 2. **Data-channel close** — a `DataChannelClosed` / PC-`Closed` event, the
    authoritative transport-dead signal for an *open* peer.
-3. **Inbound silence** — no frame received past the heartbeat grace
-   (zombie clearing), the liveness backstop for an *open* peer.
+3. **Inbound silence** — no frame received past the heartbeat grace or
+   the restart verification deadline. Once the disconnect watchdog starts a
+   restart, it stops issuing offers or nudges for that same disconnect.
+4. **A new remote connection** — a changed DTLS fingerprint on a fresh
+   offer or a correlated answer. A fresh offer also replaces a connection
+   still stuck opening its data channel after the negotiation grace.
 
 Everything else — ICE `Disconnected` / `Failed`, a stale nominated pair —
 only ever *schedules an in-place restart* (`renegotiate_ice`); it never
 tears a peer down on its own.
 
-The one signal *outside* this set that drops a peer is an explicit
-**`Leave`** over signaling (`PeerLeft` → `drop_peer(UserLeft)`): not a
-transport judgement but the peer telling us it's gone. A peer making a
+An explicit **`Leave`** over signaling (`PeerLeft` → `drop_peer(UserLeft)`)
+ends the session intentionally. A peer making a
 deliberate exit (network remove / transport restart / daemon shutdown)
 self-announces a `Leave` — the dual of its presence announce — so the
 others drop it *now* and re-handshake on its next announce, instead of
@@ -140,14 +191,14 @@ ANNOUNCE_LIVENESS_IDLE_MS           = HEARTBEAT_INTERVAL_MS + WAKE_PROBE_DELAY_M
 LIVENESS_PROBE_MIN_INTERVAL_MS      = 5_000               // single-flight floor for the announce-driven liveness probe
 
 ICE_DISCONNECTED_RESTART_MS         = 1_000               // tier-2.5 watchdog: how long Disconnected before restart
-ICE_POLL_INTERVAL_MS                = 3_000               // ICE watchdog poll + renegotiation retry cadence
+STATE_WATCH_INTERVAL_MS             = 2_000               // shared state watch, including ICE and reconnect work
 NETWORK_CHANGE_RESTART_COOLDOWN_MS  = 5_000               // coalesce the IP-flip burst of one handoff (offline edges exempt)
 
 DATA_CHANNEL_OPEN_TIMEOUT_MS        = 30_000              // connecting peer: rebuild if the data channel never opens
 RESTART_TRAFFIC_GRACE_MS           = 10_000              // after ICE reconnects: rebuild if no inbound traffic confirms
 RELAY_RESCUE_MIN_INTERVAL_MS        = 30_000              // throttle for the "0 remote candidates" forced relay redial
 STALE_INBOUND_MS                    = (signaling crate)   // inbound-silence threshold for zombie clearing on a fresh offer
-RECONNECTING_GRACE_MS               = 90_000              // reconnect-skip-approval grace window (surfaced in Dropped)
+RECONNECTING_GRACE_MS               = 90_000              // reconnect grace and default reliable message lifetime
 
 SIGNALING_DIAG_HEARTBEAT_MS         = 5 * 60 * 1000       // periodic "all relays OK" diag emit
 NETWORK_WATCH_POLL_MS               = 3_000               // network-change watcher poll cadence
@@ -163,6 +214,17 @@ DIAG_MAX                            = 80                  // diag ring buffer ca
 Field-discovered behaviors the engine implements — many pinned down on
 the Mac / Windows / Linux rig with the connection tracer. The comments in
 the source files carry the rationale; this section is the index.
+
+- **A process restart changes the DTLS fingerprint.** A fresh offer or
+  a matching answer with a different fingerprint means the other endpoint
+  has replaced its peer connection. Rebuild locally and authenticate again.
+  A change of ICE credentials alone keeps the existing session. Untagged
+  legacy answers cannot trigger a rebuild on a fingerprint change.
+
+- **Reliable delivery has a fixed deadline.** By default, a message can
+  wait one reconnect window (90 seconds) from enqueue. A caller-supplied
+  lifetime takes precedence. Disconnecting and replaying the message
+  leave the deadline unchanged.
 
 - **Traffic confirms recovery, not ICE.** When an in-place ICE restart
   reaches `Connected`, the engine does *not* declare the peer recovered —

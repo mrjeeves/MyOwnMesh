@@ -77,6 +77,7 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use crate::config::NetworkConfig;
 use crate::error::{Error, Result};
 use crate::events::{DropReason, MeshEvent, PeerEvent};
+use crate::handle::DataProtection;
 use crate::identity::Identity;
 use crate::protocol::{
     rpc::{
@@ -147,6 +148,7 @@ pub async fn run_driver(
                 "stun_count": stun_count,
                 "turn_count": turn_count,
                 "auto_approve": cfg.auto_approve,
+                "require_hybrid": cfg.require_hybrid,
             }),
         );
         drop(cfg);
@@ -305,6 +307,7 @@ async fn handle_command(state: &Arc<NetworkState>, cmd: NetworkCmd) -> bool {
             let session = state
                 .peers
                 .get(&peer)
+                .filter(|p| p.state.read().is_admitted())
                 .and_then(|p| p.session.lock().clone());
             let result = match session {
                 Some(s) => s.open_media_lane(kind).await,
@@ -674,14 +677,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                 .get(&device_id)
                 .and_then(|p| p.session.lock().clone());
             let rebuilt = match existing_session {
-                Some(session) => match session.remote_fingerprint().await {
-                    Some(prev) => crate::transport::webrtc::sdp_fingerprint(&sdp)
-                        .map(|now| now != prev)
-                        .unwrap_or(false),
-                    // No remote applied yet (we offered, they're now offering —
-                    // glare) — nothing to mismatch; fall through.
-                    None => false,
-                },
+                Some(session) => session.remote_rebuilt(&sdp).await,
                 None => false,
             };
             // If our session for this peer has been stuck connecting (data
@@ -786,7 +782,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             // delayed answer to offer N arrives after offer N+1 was sent, both
             // observe HaveLocalOffer; correlate on the wire id before applying.
             // Empty ids remain accepted for pre-correlation peers.
-            if let Some(peer) = state.peers.get(&device_id) {
+            let correlated = if let Some(peer) = state.peers.get(&device_id) {
                 let mut data = peer.state.write();
                 if !offer_id.is_empty()
                     && data.pending_offer_id.as_deref() != Some(offer_id.as_str())
@@ -804,6 +800,43 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                     return;
                 }
                 data.pending_offer_id = None;
+                drop(data);
+                peer.session
+                    .lock()
+                    .clone()
+                    .filter(|_| !offer_id.is_empty())
+                    .map(|s| (s, peer.epoch))
+            } else {
+                None
+            };
+            // A restart answer from a new process cannot revive our old
+            // DTLS/SCTP association. Untagged legacy replies and stale
+            // answers must never trigger this destructive transition.
+            if let Some((session, epoch)) = correlated {
+                if session.awaiting_answer() && session.remote_rebuilt(&sdp).await {
+                    if !session.awaiting_answer()
+                        || state.peers.get(&device_id).is_none_or(|peer| {
+                            peer.epoch != epoch || peer.state.read().pending_offer_id.is_some()
+                        })
+                    {
+                        return;
+                    }
+                    state.log_diag_with(
+                        crate::events::DiagLevel::Info,
+                        "signaling",
+                        format!(
+                            "fresh answer from {} (new DTLS fingerprint) — rebuilding to re-offer",
+                            short_peer(&device_id)
+                        ),
+                        serde_json::json!({ "peer": device_id, "reason": "peer_rebuilt" }),
+                    );
+                    if drop_peer_if_epoch(state, &device_id, epoch, DropReason::IceFailed).await
+                        && state.has_reconnect_intent(&device_id)
+                    {
+                        reoffer_after_failed_answer(state, &device_id).await;
+                    }
+                    return;
+                }
             }
             state.log_diag_with(
                 crate::events::DiagLevel::Debug,
@@ -846,7 +879,9 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             let action = if let Some(peer) = state.peers.get(&device_id) {
                 let mut data = peer.state.write();
                 data.diag.remote_candidates.record(kind);
-                if !data.remote_description_set {
+                // A restart can deliver candidates ahead of its answer
+                // while the *previous* remote description is still set.
+                if !data.remote_description_set || data.pending_offer_id.is_some() {
                     if data.pending_remote_candidates.len() >= MAX_PENDING_REMOTE_CANDIDATES {
                         data.pending_remote_candidates.remove(0);
                     }
@@ -1320,24 +1355,9 @@ pub(crate) async fn renegotiate_ice(
     let ice_before = session.ice_connection_state();
 
     match session.ice_connection_state() {
-        // Healthy. Unless the caller knows the network just moved
-        // (`force`), leave it alone — and opportunistically settle the
-        // tier back to Steady if a prior restart has since recovered.
+        // Leave a connected path alone. Only inbound traffic confirms
+        // recovery and settles the tier back to Steady.
         RTCIceConnectionState::Connected | RTCIceConnectionState::Completed if !force => {
-            if let Some(peer) = state
-                .peers
-                .get(device_id)
-                .filter(|peer| peer.epoch == session_epoch)
-            {
-                let mut data = peer.state.write();
-                data.ice_disconnected_since = None;
-                if matches!(
-                    data.tier,
-                    ConnectionTier::IceRestart { .. } | ConnectionTier::IceWatchdog { .. }
-                ) {
-                    data.tier = ConnectionTier::Steady;
-                }
-            }
             return;
         }
         // A gather/connectivity check is already in flight — don't
@@ -1440,7 +1460,7 @@ pub(crate) async fn renegotiate_ice(
         }
         if let Err(e) = session.restart_ice().await {
             // Benign when a gather from a previous trigger is still in flight;
-            // the next watchdog poll picks it up once that settles.
+            // the offer can still advertise that gather.
             debug!(peer = %device_id, "restart_ice during renegotiate: {e}");
         }
         // create_offer runs INLINE on the single driver task, so an unbounded
@@ -1449,7 +1469,7 @@ pub(crate) async fn renegotiate_ice(
         // the *initial* offer path is bounded against (see `ensure_peer_session`
         // and `OFFER_BUILD_TIMEOUT_MS`). A network change fans this out across
         // every peer at once, so a stuck offer must cost this one attempt (the
-        // watchdog retries next poll), never the engine. This is the path that
+        // watchdog still verifies it), never the engine. This is the path that
         // froze the bridge's control socket for ~45 s when a USB gadget toggle
         // mis-fired a full network-change fan-out. (restart_ice above is a quick
         // ufrag/pwd flip, not a gather, so it isn't wrapped — and timing it out
@@ -1510,7 +1530,7 @@ pub(crate) async fn renegotiate_ice(
             Ok(Err(e)) => warn!(peer = %device_id, "renegotiate create_offer failed: {e}"),
             Err(_) => warn!(
                 peer = %device_id,
-                "renegotiate create_offer timed out on the driver — retrying next poll"
+                "renegotiate create_offer timed out on the driver — awaiting restart verification"
             ),
         }
     } else {
@@ -2077,12 +2097,15 @@ async fn handle_transport_event(
             // pre-authentication media must never keep a replacement alive.
             if matches!(
                 &event,
-                TransportEvent::VideoSample(_) | TransportEvent::AudioSample(_)
+                TransportEvent::VideoSample(_)
+                    | TransportEvent::AudioSample(_)
+                    | TransportEvent::VideoDiscontinuity { .. }
             ) {
                 let mut data = peer.state.write();
-                if data.is_admitted() {
-                    data.last_recv_at = Some(Instant::now());
+                if !data.is_admitted() {
+                    return;
                 }
+                data.last_recv_at = Some(Instant::now());
             }
         }
         _ => {
@@ -2100,14 +2123,25 @@ async fn handle_transport_event(
                 peer.state.write().media_reneg_pending = true;
             }
         }
-        TransportEvent::LocalIceCandidate(Some(cand)) => {
+        TransportEvent::LocalIceCandidate(Some(mut cand)) => {
             // Classify before moving `cand` into the signaling
             // message so the no-TURN diagnostic
             // (`ice_watchdog::maybe_emit_no_turn_diag`) has accurate
             // host/srflx/relay counts to report.
             let kind = crate::transport::classify_candidate_sdp(&cand.candidate);
-            if let Some(peer) = state.peers.get(&device_id) {
+            if let Some(peer) = state
+                .peers
+                .get(&device_id)
+                .filter(|peer| peer.epoch == epoch)
+            {
+                // The driver drains candidate events after applying the
+                // local description, including gathers started by restart_ice.
+                if let Some(session) = peer.session.lock().as_ref() {
+                    session.tag_local_candidate(&mut cand);
+                }
                 peer.state.write().record_local_candidate(kind);
+            } else {
+                return;
             }
             // Debug-level: candidates are noisy (one per
             // host/srflx/relay), so the per-candidate detail lands
@@ -2249,15 +2283,9 @@ async fn handle_transport_event(
             drop_peer_if_epoch(state, &device_id, epoch, reason).await;
         }
         TransportEvent::Message(bytes) => {
-            handle_inbound_frame(state, &device_id, bytes).await;
+            handle_transport_frame(state, &device_id, epoch, bytes).await;
         }
         TransportEvent::VideoSample(sample) => {
-            // No per-sample admission check on this hot path: an unadmitted peer
-            // can't establish a media route to begin with — its `RouteControl`
-            // rides the data channel, which `handle_inbound_frame` drops
-            // pre-admission — and the embedder matches an inbound sample to an
-            // authorized route. Admission is enforced at the route layer (the
-            // outer layer), not per frame here.
             state.dispatch_video_cooperative(&device_id, sample).await;
         }
         TransportEvent::VideoDiscontinuity {
@@ -2334,7 +2362,6 @@ async fn handle_ice_state_change(
         // links whose channel never came up.
         match ice {
             RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
-                data.ice_disconnected_since = None;
                 // ICE reaching Connected is NOT proof the link carries
                 // traffic — webrtc-rs reports Connected on dead TURN paths
                 // (a network handoff left three peers "Connected" with zero
@@ -2360,16 +2387,7 @@ async fn handle_ice_state_change(
                 false
             }
             RTCIceConnectionState::Disconnected => {
-                // A consent-freshness drop on a previously-live link. Latch
-                // the timestamp + tier so the disconnected-watchdog drives
-                // an in-place `renegotiate_ice` (the data channel survives
-                // a restart). No teardown.
-                if data.ice_disconnected_since.is_none() {
-                    data.ice_disconnected_since = Some(Instant::now());
-                    data.tier = ConnectionTier::IceWatchdog {
-                        since: Instant::now(),
-                    };
-                }
+                data.note_ice_disconnected(Instant::now());
                 false
             }
             RTCIceConnectionState::Failed => {
@@ -2380,15 +2398,9 @@ async fn handle_ice_state_change(
                 // working link: the renegotiate disrupts it, then the
                 // restart-verify watchdog can't confirm traffic and rebuilds.
                 // Trust inbound traffic over the ICE state — only escalate when
-                // the path isn't actually carrying anything. A genuinely dead
-                // link has no recent inbound (escalated here, or reclaimed by
-                // the heartbeat); a network move is driven by the
-                // network-change handler regardless of this.
-                let carrying_traffic = data
-                    .last_recv_at
-                    .map(|t| t.elapsed() < Duration::from_millis(scheduler::HEARTBEAT_TIMEOUT_MS))
-                    .unwrap_or(false);
-                !carrying_traffic
+                // the path isn't actually carrying anything. The existing
+                // watchdog rechecks Failed if that evidence goes stale.
+                ice_watchdog::restart_due(&data, ice, Instant::now())
             }
             _ => false,
         }
@@ -2399,9 +2411,6 @@ async fn handle_ice_state_change(
         // record: every candidate pair, every STUN check counter, and a
         // plain-language diagnosis the user can act on.
         log_ice_check_snapshot(state, device_id, "ICE failed", true).await;
-        if !peer_epoch_matches(state, device_id, epoch) {
-            return;
-        }
         ice_watchdog::on_failed(state, device_id, epoch).await;
     }
     if confirm_ping {
@@ -2668,7 +2677,7 @@ async fn handle_pc_state_change(
 /// above any real handshake / roster / governance / RPC / user-channel frame —
 /// so it only ever bites a pathological one. (Per-peer byte-rate budgets are a
 /// deeper follow-up; this is the hard per-frame ceiling.)
-const MAX_INBOUND_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INBOUND_FRAME_BYTES: usize = crate::transport::hybrid::MAX_FRAME;
 
 /// Whether an inbound frame is small enough to decode. Split out so the
 /// [`MAX_INBOUND_FRAME_BYTES`] boundary is unit-tested.
@@ -2704,7 +2713,88 @@ fn inbound_admission(msg: &MeshMessage) -> Admission {
     }
 }
 
+fn is_bootstrap_frame(msg: &MeshMessage) -> bool {
+    matches!(msg, MeshMessage::Hello(_) | MeshMessage::AuthResponse(_))
+}
+
+// TLS verification errors invalidate the handshake. Transport interruption
+// instead reuses the engine's reconnect and reliable replay rules.
+async fn hybrid_io<T>(
+    state: &Arc<NetworkState>,
+    device_id: &str,
+    epoch: u64,
+    io: impl std::future::Future<Output = Result<T>>,
+) -> Option<T> {
+    let reason = match tokio::time::timeout(
+        Duration::from_millis(scheduler::PEER_SEND_TIMEOUT_MS),
+        io,
+    )
+    .await
+    {
+        Ok(Ok(value)) => return peer_epoch_matches(state, device_id, epoch).then_some(value),
+        Ok(Err(Error::Verification(message))) => {
+            warn!(peer = %device_id, %message, "hybrid verification failed");
+            DropReason::AuthFailed
+        }
+        Ok(Err(err)) => DropReason::TransportError {
+            message: err.to_string(),
+        },
+        Err(_) => DropReason::TransportError {
+            message: "hybrid I/O timed out".into(),
+        },
+    };
+    drop_peer_if_epoch(state, device_id, epoch, reason).await;
+    None
+}
+
+async fn handle_transport_frame(
+    state: &Arc<NetworkState>,
+    device_id: &str,
+    epoch: u64,
+    bytes: Bytes,
+) {
+    let Some(records) = bytes.strip_prefix(crate::transport::hybrid::PREFIX) else {
+        handle_inbound_frame(state, device_id, bytes).await;
+        return;
+    };
+    let Some(session) = state
+        .peers
+        .get(device_id)
+        .filter(|peer| {
+            peer.epoch == epoch
+                && matches!(
+                    peer.state.read().handshake,
+                    connection::Handshake::NegotiatingHybrid | connection::Handshake::Hybrid
+                )
+        })
+        .and_then(|peer| peer.session.lock().clone())
+    else {
+        return;
+    };
+    let Some((completed, payload)) =
+        hybrid_io(state, device_id, epoch, session.receive_hybrid(records)).await
+    else {
+        return;
+    };
+    if completed {
+        handshake::advance_authentication(state, device_id, handshake::Exchange::TlsEstablished)
+            .await;
+    }
+    if let Some(payload) = payload {
+        dispatch_inbound_frame(state, device_id, payload, true).await;
+    }
+}
+
 async fn handle_inbound_frame(state: &Arc<NetworkState>, device_id: &str, bytes: Bytes) {
+    dispatch_inbound_frame(state, device_id, bytes, false).await;
+}
+
+async fn dispatch_inbound_frame(
+    state: &Arc<NetworkState>,
+    device_id: &str,
+    bytes: Bytes,
+    hybrid: bool,
+) {
     // Reject an oversize frame before the deserializer allocates for it.
     if !frame_within_cap(bytes.len()) {
         warn!(
@@ -2738,6 +2828,16 @@ async fn handle_inbound_frame(state: &Arc<NetworkState>, device_id: &str, bytes:
     let application = matches!(inbound_admission(&msg), Admission::Application);
     if let Some(peer) = state.peers.get(device_id) {
         let mut data = peer.state.write();
+        if data.handshake == connection::Handshake::Closing
+            || (hybrid && is_bootstrap_frame(&msg))
+            || (!hybrid
+                && matches!(
+                    data.handshake.protection(),
+                    Some(DataProtection::NegotiatingHybrid | DataProtection::HybridTls)
+                ))
+        {
+            return;
+        }
         if application && !data.is_admitted() {
             data.admission_rejected = data.admission_rejected.saturating_add(1);
             let count = data.admission_rejected;
@@ -2760,10 +2860,8 @@ async fn handle_inbound_frame(state: &Arc<NetworkState>, device_id: &str, bytes:
         data.diag.frames_in += 1;
         // Inbound traffic is the proof a restart actually worked — ICE
         // state isn't (see `handle_ice_state_change`). A frame here
-        // promotes a recovering peer back to Steady and clears the ICE
-        // disconnect marker, so the restart-verify watchdog leaves it
-        // alone. This is the single signal that says "the link is really
-        // carrying frames again."
+        // promotes a recovering peer back to Steady, retiring either
+        // the disconnect watchdog or restart verification.
         if matches!(
             data.tier,
             ConnectionTier::IceWatchdog { .. }
@@ -2771,7 +2869,6 @@ async fn handle_inbound_frame(state: &Arc<NetworkState>, device_id: &str, bytes:
                 | ConnectionTier::WakeProbe
         ) {
             data.tier = ConnectionTier::Steady;
-            data.ice_disconnected_since = None;
         }
     } else if application {
         // No peer entry means nothing can admit an application frame — drop it.
@@ -3054,39 +3151,73 @@ async fn on_channel_frame(
     state.dispatch_channel_frame(&channel, device_id, payload);
 }
 
-/// Send a single MeshMessage to one peer. Best-effort: returns an
-/// error if the peer is unknown or the data channel isn't open
-/// yet. Engine paths use this directly; user-facing channels call
-/// the [`NetworkState::send_channel_frame`] wrapper.
+/// Gate every outbound frame at the same session boundary as inbound delivery.
+fn can_send(data: &connection::PeerStateData, msg: &MeshMessage) -> bool {
+    match msg {
+        MeshMessage::Hello(_) | MeshMessage::AuthResponse(_) => {
+            data.handshake.exchanging() || data.handshake == connection::Handshake::Classical
+        }
+        MeshMessage::Approve(_) => data.handshake.authenticated(),
+        MeshMessage::Deny(_) => {
+            data.handshake.authenticated() || data.handshake == connection::Handshake::Closing
+        }
+        _ => data.is_admitted(),
+    }
+}
+
 pub(crate) async fn send_to_peer(
     state: &Arc<NetworkState>,
     device_id: &str,
     msg: &MeshMessage,
 ) -> Result<()> {
-    let session = {
+    send_on_epoch(state, device_id, msg, None).await
+}
+
+async fn send_on_epoch(
+    state: &Arc<NetworkState>,
+    device_id: &str,
+    msg: &MeshMessage,
+    expected_epoch: Option<u64>,
+) -> Result<()> {
+    let (session, epoch) = {
         let Some(peer) = state.peers.get(device_id) else {
             return Err(Error::Network(format!("peer not found: {device_id}")));
         };
+        if expected_epoch.is_some_and(|expected| expected != peer.epoch)
+            || !can_send(&peer.state.read(), msg)
+        {
+            return Err(Error::Network(format!(
+                "peer not found in admitted set: {device_id}"
+            )));
+        }
         let session = peer.session.lock().clone();
-        session
+        (session, peer.epoch)
     };
     let session = session.ok_or_else(|| Error::Transport("session not yet established".into()))?;
     let serialized = serde_json::to_vec(msg).map_err(Error::Serde)?;
-    // Bounded: this send runs inline on the driver task (reachable via the
-    // heartbeat ping and the state-watch tick's shelve-unshelve), so a
-    // data-channel write that parks on a slow core mid-gather would wedge the
-    // whole driver. Best-effort by contract, so a timed-out control frame is
-    // just dropped and re-sent next cycle (see `scheduler::PEER_SEND_TIMEOUT_MS`;
-    // the reliable channels take `send_channel_frame`, not this path).
+    // Count serialized mesh bytes in both directions. TLS overhead belongs
+    // to the transport, just like SCTP and DTLS overhead.
+    let n = serialized.len();
     let class = traffic::class_of(msg);
-    let n = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_millis(scheduler::PEER_SEND_TIMEOUT_MS),
-        session.send(Bytes::from(serialized)),
+        async {
+            let payload = Bytes::from(serialized);
+            if is_bootstrap_frame(msg) {
+                session.send_bootstrap(payload).await
+            } else {
+                session.send(payload).await
+            }
+        },
     )
     .await
     .map_err(|_| Error::Transport("peer send timed out".into()))??;
     state.traffic.record_tx(class, n);
-    if let Some(peer) = state.peers.get(device_id) {
+    if let Some(peer) = state
+        .peers
+        .get(device_id)
+        .filter(|peer| peer.epoch == epoch)
+    {
         let mut data = peer.state.write();
         data.diag.bytes_out += n as u64;
         data.diag.frames_out += 1;
@@ -3130,6 +3261,7 @@ async fn send_channel_frame(
         // Under a shaped topology "no direct link" is the normal state
         // for most pairs — hand the frame to the shape's forwarders
         // instead of surfacing an error the caller can't act on.
+        Err(e @ Error::FrameTooLarge { .. }) => Err(e),
         Err(_) => routing::send_routed(state, peer, channel, &payload).await,
     }
 }
@@ -3607,6 +3739,7 @@ pub(crate) fn build_test_state(network_id_suffix: &str) -> Arc<NetworkState> {
         roster_path: None,
         pinned_peers: Vec::new(),
         auto_approve: true,
+        require_hybrid: false,
     };
     let identity = Arc::new(crate::identity::Identity::ephemeral());
     let transport = crate::transport::Transport::new().expect("transport");
@@ -3734,7 +3867,7 @@ mod tests {
         );
         assert_eq!(entry.state.read().status, connection::PeerStatus::Sighted);
         assert!(
-            !entry.state.read().authenticated,
+            !entry.state.read().handshake.authenticated(),
             "no handshake should have run"
         );
 
@@ -3828,7 +3961,11 @@ mod tests {
     fn set_admission(state: &NetworkState, peer: &str, authenticated: bool, status: PeerStatus) {
         let p = state.peers.get(peer).expect("peer present");
         let mut d = p.state.write();
-        d.authenticated = authenticated;
+        d.handshake = if authenticated {
+            connection::Handshake::Classical
+        } else {
+            connection::Handshake::Waiting
+        };
         d.status = status;
     }
 
@@ -3844,7 +3981,7 @@ mod tests {
             Error,
         ] {
             let d = connection::PeerStateData {
-                authenticated: true,
+                handshake: connection::Handshake::Classical,
                 status,
                 ..Default::default()
             };
@@ -3852,7 +3989,7 @@ mod tests {
         }
         for status in [Active, Shelved] {
             let ok = connection::PeerStateData {
-                authenticated: true,
+                handshake: connection::Handshake::Classical,
                 status,
                 ..Default::default()
             };
@@ -3861,7 +3998,7 @@ mod tests {
                 "authenticated {status:?} must be admitted"
             );
             let no_auth = connection::PeerStateData {
-                authenticated: false,
+                handshake: connection::Handshake::Waiting,
                 status,
                 ..Default::default()
             };
@@ -3869,6 +4006,42 @@ mod tests {
                 !no_auth.is_admitted(),
                 "{status:?} without authentication is never admitted"
             );
+        }
+    }
+
+    #[test]
+    fn only_an_admitted_session_can_send_application_data() {
+        use connection::{Handshake, PeerStateData};
+        let frame = MeshMessage::Channel {
+            channel: "test".into(),
+            payload: serde_json::Value::Null,
+        };
+        for handshake in [
+            Handshake::Waiting,
+            Handshake::ResponseSent,
+            Handshake::ProofVerified { hybrid: true },
+            Handshake::NegotiatingHybrid,
+            Handshake::Closing,
+            Handshake::Classical,
+            Handshake::Hybrid,
+        ] {
+            for status in [
+                PeerStatus::Handshaking,
+                PeerStatus::PendingApproval,
+                PeerStatus::Active,
+                PeerStatus::Shelved,
+            ] {
+                let data = PeerStateData {
+                    handshake,
+                    status,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    can_send(&data, &frame),
+                    matches!(handshake, Handshake::Hybrid | Handshake::Classical)
+                        && matches!(status, PeerStatus::Active | PeerStatus::Shelved)
+                );
+            }
         }
     }
 
@@ -4202,6 +4375,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_current_answer_can_signal_a_rebuilt_remote() {
+        if cfg!(windows) && std::env::var("MYOWNMESH_RUN_LAN_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = build_test_state("rebuilt-answer");
+        // Sort after the local identity so we are the deterministic offerer.
+        let id = format!("{}z", state.identity.public_id());
+        let mut outbound = state.take_signaling_outbound_rx().unwrap();
+        ensure_peer_session(&state, id.clone(), Role::Offerer).await;
+        let SignalingOutbound::Offer { offer_id, sdp, .. } = outbound.try_recv().unwrap() else {
+            panic!("expected an initial offer");
+        };
+        let (session, epoch) = {
+            let peer = state.peers.get(&id).unwrap();
+            let session = peer.session.lock().clone().unwrap();
+            (session, peer.epoch)
+        };
+        let answer = |offer_id, sdp| SignalingInbound::Answer {
+            device_id: id.clone(),
+            offer_id,
+            sdp,
+        };
+        let (first, _rx) = state
+            .transport
+            .open_peer(Role::Answerer, &[], &[])
+            .await
+            .unwrap();
+        first
+            .set_remote_description(RTCSessionDescription::offer(sdp).unwrap())
+            .await
+            .unwrap();
+        let initial = first.create_answer().await.unwrap();
+        handle_signaling_inbound(&state, answer(offer_id.clone(), initial.sdp.clone())).await;
+        assert_eq!(
+            session.remote_fingerprint().await,
+            first.local_fingerprint().await
+        );
+        assert!(!session.remote_rebuilt(&initial.sdp).await);
+        assert!(!session.remote_rebuilt("v=0\r\n").await);
+
+        // A fresh peer answers a re-offer on the old session. Deliver the
+        // changed fingerprint with a superseded id first, then the right id.
+        let (next, _rx2) = state
+            .transport
+            .open_peer(Role::Answerer, &[], &[])
+            .await
+            .unwrap();
+        next.set_remote_description(session.create_offer().await.unwrap())
+            .await
+            .unwrap();
+        let current = issue_offer_id(&state, &id, epoch).unwrap();
+        let changed = next.create_answer().await.unwrap().sdp;
+        // A late trickle from the previous answer must be distinguishable
+        // from an early trickle for the current one, even on the same host.
+        let mut old = crate::transport::LocalIceCandidate {
+            candidate: "candidate:1 1 udp 2122260223 192.0.2.1 42000 typ host".into(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+            username_fragment: None,
+        };
+        let mut early = old.clone();
+        first.tag_local_candidate(&mut old);
+        next.tag_local_candidate(&mut early);
+        let expected = crate::transport::webrtc::sdp_ice_ufrags(&changed);
+        assert!(!crate::transport::webrtc::candidate_matches_ufrags(
+            &old, &expected
+        ));
+        assert!(crate::transport::webrtc::candidate_matches_ufrags(
+            &early, &expected
+        ));
+        handle_signaling_inbound(
+            &state,
+            SignalingInbound::Candidate {
+                device_id: id.clone(),
+                candidate: early,
+            },
+        )
+        .await;
+        assert_eq!(
+            state
+                .peers
+                .get(&id)
+                .unwrap()
+                .state
+                .read()
+                .pending_remote_candidates
+                .len(),
+            1
+        );
+        handle_signaling_inbound(&state, answer(offer_id, changed.clone())).await;
+        assert!(peer_epoch_matches(&state, &id, epoch));
+        assert!(session.awaiting_answer());
+        handle_signaling_inbound(&state, answer(current, changed)).await;
+        assert_ne!(state.peers.get(&id).unwrap().epoch, epoch);
+        assert!(state
+            .peers
+            .get(&id)
+            .unwrap()
+            .state
+            .read()
+            .pending_remote_candidates
+            .is_empty());
+        assert!(matches!(
+            outbound.try_recv(),
+            Ok(SignalingOutbound::Offer { .. })
+        ));
+        first.close().await.unwrap();
+        next.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn replayed_offer_recovers_a_lost_answer_and_trickle_candidates() {
         if cfg!(windows) && std::env::var("MYOWNMESH_RUN_LAN_TESTS").as_deref() != Ok("1") {
             return;
@@ -4369,6 +4653,35 @@ mod tests {
             state.take_deferred_ice_restarts(),
             vec![("peer-a".to_string(), true)]
         );
+    }
+
+    #[tokio::test]
+    async fn hybrid_io_only_replays_reliable_traffic_after_transport_failure() {
+        for (error, retry) in [
+            (Error::Transport("interrupted write".into()), true),
+            (Error::Verification("invalid TLS proof".into()), false),
+        ] {
+            let state = build_test_state("hybrid-io");
+            let id = "peer-io";
+            insert_session_less_peer(&state, id, None);
+            let epoch = state.peers.get(id).unwrap().epoch;
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            reliable::enqueue(&state, id, "test", serde_json::json!(1), None, tx).await;
+            assert_eq!(reliable::pending_total(&state), 1);
+            // A late error on a prior session cannot consume this outbox.
+            hybrid_io(&state, id, epoch.wrapping_add(1), async {
+                Err::<(), _>(Error::Verification("stale proof".into()))
+            })
+            .await;
+            assert!(state.peers.contains_key(id));
+            assert_eq!(reliable::pending_total(&state), 1);
+            hybrid_io(&state, id, epoch, async { Err::<(), _>(error) }).await;
+            assert!(!state.peers.contains_key(id));
+            assert_eq!(reliable::pending_total(&state), usize::from(retry));
+            if !retry {
+                assert!(rx.try_recv().unwrap().is_err());
+            }
+        }
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@
 //!   races on per-peer state.
 
 pub mod diag;
+pub(crate) mod hybrid;
 pub mod ice;
 #[cfg(test)]
 mod nack_history_tests;

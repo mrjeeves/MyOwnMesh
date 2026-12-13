@@ -45,7 +45,7 @@ use crate::protocol::{
 };
 
 use super::connection::PeerStatus;
-use super::state::{NetworkCmd, NetworkState as EngineState};
+use super::state::NetworkState as EngineState;
 
 // ---- helpers --------------------------------------------------------
 
@@ -99,8 +99,7 @@ fn active_peer_ids(state: &Arc<EngineState>) -> Vec<String> {
         .filter_map(|entry| {
             let peer = entry.value();
             let data = peer.state.read();
-            if matches!(data.status, PeerStatus::Active | PeerStatus::Shelved) && data.authenticated
-            {
+            if data.is_admitted() {
                 Some(entry.key().clone())
             } else {
                 None
@@ -968,7 +967,7 @@ pub(crate) fn refresh_self_evicted(state: &Arc<EngineState>) {
 
 /// The handshake gate: if the authenticated `device_id` is evicted by
 /// our signed state, deny it WITH PROOF (the signed logs ride the deny)
-/// and drop the session. Returns true when the peer was denied — the
+/// and drop the session. Returns true when eviction blocks admission — the
 /// caller must stop the admission flow (no pending-approval, no
 /// auto-approve; those were exactly the resurrection engine). The proof
 /// costs nothing to trust: the denied device verifies it independently
@@ -977,6 +976,20 @@ pub(super) async fn deny_if_evicted(state: &Arc<EngineState>, device_id: &str) -
     if !log_evicted(state, device_id) {
         return false;
     }
+    let epoch = {
+        let Some(peer) = state.peers.get(device_id) else {
+            return true;
+        };
+        // Wait until the link can carry proof. On an existing active link
+        // revoke admission *before* the buffered denial or any other await.
+        let mut data = peer.state.write();
+        if !data.handshake.authenticated() {
+            return true;
+        }
+        data.handshake = super::connection::Handshake::Closing;
+        data.status = PeerStatus::Offline;
+        peer.epoch
+    };
     let (transitions, member_log) = {
         let gov = state.governance_state.read();
         (gov.transitions.clone(), gov.member_log.clone())
@@ -995,7 +1008,7 @@ pub(super) async fn deny_if_evicted(state: &Arc<EngineState>, device_id: &str) -
         transitions,
         member_log,
     });
-    if let Err(e) = super::send_to_peer(state, device_id, &deny).await {
+    if let Err(e) = super::send_on_epoch(state, device_id, &deny, Some(epoch)).await {
         tracing::debug!(peer = %device_id, err = %e, "eviction deny send failed");
     }
     // Do NOT tear the session down in the same breath: the data channel's
@@ -1004,13 +1017,12 @@ pub(super) async fn deny_if_evicted(state: &Arc<EngineState>, device_id: &str) -
     // redials forever (observed: every retry denied, zero adoptions). The
     // receiving side drops the link itself the moment the deny lands
     // (`on_deny`); this delayed drop is only the janitor for a peer that
-    // never processes it. Until then the peer sits unauthenticated-for-
-    // app-traffic (never approved), so nothing rides the grace window.
+    // never processes it. Closing already revoked application admission.
     let janitor = state.clone();
     let dev = device_id.to_string();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        super::drop_peer(&janitor, &dev, DropReason::Denied).await;
+        super::drop_peer_if_epoch(&janitor, &dev, epoch, DropReason::Denied).await;
     });
     true
 }
@@ -1111,6 +1123,27 @@ pub(super) fn signed_projection_contains(
 /// key is decorated for display.
 fn matches_tombstone(removed: &std::collections::BTreeSet<String>, device_id: &str) -> bool {
     removed.contains(&pk(device_id))
+}
+
+/// Apply the same signed eviction whether we ratified it here or learned
+/// it from another device. Live IDs may have display suffixes and a stale
+/// local roster may already be missing the removed device.
+async fn deny_removed_sessions(
+    state: &Arc<EngineState>,
+    removed: &std::collections::BTreeSet<String>,
+) {
+    if removed.is_empty() {
+        return;
+    }
+    let sessions: Vec<_> = state
+        .peers
+        .iter()
+        .filter(|entry| matches_tombstone(removed, entry.key()))
+        .map(|entry| entry.key().clone())
+        .collect();
+    for device_id in sessions {
+        deny_if_evicted(state, &device_id).await;
+    }
 }
 
 /// Rebuild the derived governance-role and operative-roster projections from
@@ -1302,32 +1335,14 @@ async fn adopt_transition_log(
             ),
         );
     }
+    if changed || repair.roster_changed() {
+        deny_removed_sessions(state, &removed).await;
+    }
     // A valid signed member may already be authenticated and waiting only for
     // our approval. Complete the existing bilateral handshake in place; the
     // send path is idempotent, so active or disconnected members are no-ops.
     for device_id in roles.keys() {
         super::handshake::send_local_approve(state, device_id).await;
-    }
-    // A newly learned/repaired tombstone must terminate any session admitted
-    // under stale state, even if its roster row had already disappeared. Route
-    // it through the existing deny-with-proof path: data-channel sends are
-    // buffered, so an immediate drop here can discard the signed proof before
-    // the evicted device learns it must stand down. The delayed janitor in
-    // `deny_if_evicted` still guarantees teardown. Gate this work on a real
-    // change/repair so identical steady-state gossip cannot repeatedly deny or
-    // schedule drops, and compare canonical pubkeys because live peer keys may
-    // carry display suffixes.
-    if changed || repair.roster_changed() {
-        let tombstoned_sessions: Vec<String> = state
-            .peers
-            .iter()
-            .filter_map(|entry| {
-                matches_tombstone(&removed, entry.key()).then(|| entry.key().clone())
-            })
-            .collect();
-        for device_id in tombstoned_sessions {
-            deny_if_evicted(state, &device_id).await;
-        }
     }
     if changed {
         diag(
@@ -1675,22 +1690,11 @@ async fn try_ratify(state: &Arc<EngineState>, proposal_id: &str) -> Result<()> {
             // peer that ratifies this transition runs the same mirror,
             // the removal propagates across the closed network (unlike a
             // bare roster remove, which is local + additive-gossip only).
-            let removed = {
-                let mut roster = state.roster.write();
-                let was = crate::roster::is_authorized(&roster, target);
-                if was {
-                    crate::roster::remove_peer_in(&mut roster, target);
-                    crate::roster::save(&roster)?;
-                }
-                was
-            };
-            if removed {
-                // Tear down any live session to the evicted device so it
-                // can't keep riding an already-open data channel.
-                let _ = state.cmd_tx.send(NetworkCmd::DropPeer {
-                    device_id: target.clone(),
-                    reason: DropReason::Denied,
-                });
+            deny_removed_sessions(state, &std::collections::BTreeSet::from([pk(target)])).await;
+            let mut roster = state.roster.write();
+            if crate::roster::is_authorized(&roster, target) {
+                crate::roster::remove_peer_in(&mut roster, target);
+                crate::roster::save(&roster)?;
             }
         }
         if let TransitionVariant::TopologyChange { to } = &transition.variant {
@@ -1751,6 +1755,62 @@ pub async fn broadcast_state(state: &Arc<EngineState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn eviction_does_not_close_a_link_before_it_can_carry_the_signed_proof() {
+        let state = crate::engine::build_test_state("eviction-proof-waits-for-auth");
+        let member = crate::identity::Identity::ephemeral();
+        let device_id = member.public_id();
+        for variant in [
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            TransitionVariant::RoleGrant {
+                target: device_id.to_string(),
+                role: Role::Member,
+            },
+            TransitionVariant::Evict {
+                target: device_id.to_string(),
+            },
+        ] {
+            propose(&state, variant, None).await.unwrap();
+        }
+        crate::engine::insert_session_less_peer(&state, device_id, None);
+
+        use super::super::connection::Handshake;
+        for stage in [Handshake::Waiting, Handshake::NegotiatingHybrid] {
+            state.peers.get(device_id).unwrap().state.write().handshake = stage;
+            assert!(deny_if_evicted(&state, device_id).await);
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            assert!(state.peers.contains_key(device_id));
+        }
+
+        {
+            let peer = state.peers.get(device_id).unwrap();
+            let mut data = peer.state.write();
+            data.handshake = Handshake::Hybrid;
+            data.status = PeerStatus::Active;
+            assert!(data.is_admitted());
+        }
+        assert!(deny_if_evicted(&state, device_id).await);
+        assert!(!state
+            .peers
+            .get(device_id)
+            .unwrap()
+            .state
+            .read()
+            .is_admitted());
+        super::super::handshake::on_approve(&state, device_id).await;
+        assert!(!state
+            .peers
+            .get(device_id)
+            .unwrap()
+            .state
+            .read()
+            .is_admitted());
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        assert!(!state.peers.contains_key(device_id));
+    }
 
     #[test]
     fn roster_projection_repairs_only_verified_requirements_and_tombstones() {

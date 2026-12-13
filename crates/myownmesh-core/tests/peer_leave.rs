@@ -36,6 +36,7 @@ fn fresh_network(id: &str) -> NetworkConfig {
         roster_path: None,
         pinned_peers: Vec::new(),
         auto_approve: true,
+        require_hybrid: false,
     }
 }
 

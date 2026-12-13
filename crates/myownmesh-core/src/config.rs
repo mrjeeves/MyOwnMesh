@@ -308,6 +308,10 @@ pub struct NetworkConfig {
     /// fleet members; off by default.
     #[serde(default)]
     pub auto_approve: bool,
+    /// Require hybrid TLS on every local peer link, including links to forwarders.
+    /// Older configurations retain mixed-version connectivity.
+    #[serde(default)]
+    pub require_hybrid: bool,
 }
 
 impl NetworkConfig {
@@ -330,6 +334,7 @@ impl NetworkConfig {
             roster_path: None,
             pinned_peers: Vec::new(),
             auto_approve: false,
+            require_hybrid: false,
         }
     }
 }

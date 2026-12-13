@@ -12,7 +12,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc::error::TrySendError;
@@ -217,17 +216,13 @@ async fn bridge_client(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TURN TCP connect timed out"))??;
     tcp.set_nodelay(true)?;
     let stream: Box<dyn TurnStream> = if endpoint.tls {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = myownmesh_signaling::relay_tls_config();
         let name = ServerName::try_from(endpoint.host.clone())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TURN TLS name"))?;
         Box::new(
             timeout(
                 CONNECT_TIMEOUT,
-                TlsConnector::from(Arc::new(config)).connect(name, tcp),
+                TlsConnector::from(config).connect(name, tcp),
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TURN TLS timed out"))??,

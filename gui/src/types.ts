@@ -129,6 +129,7 @@ export interface NetworkConfigInput {
   turn_servers?: TurnServer[];
   roster_path?: string | null;
   auto_approve?: boolean;
+  require_hybrid?: boolean;
 }
 
 // ---- mesh config (read-only shape from ConfigShow) -------------------
@@ -303,6 +304,7 @@ export interface CapabilityAdvert {
 // ---- peer snapshot ----------------------------------------------------
 
 export interface PeerInfo {
+  data_protection?: "negotiating_hybrid" | "classical_dtls" | "hybrid_tls";
   device_id: string;
   status: PeerStatus;
   tier: ConnectionTier;

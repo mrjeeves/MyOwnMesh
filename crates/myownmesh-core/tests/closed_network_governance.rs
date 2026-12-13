@@ -43,6 +43,7 @@ fn fresh_network(id: &str, network_id: &str) -> NetworkConfig {
         // belt-and-braces seed so the test doesn't depend on that
         // handshake side effect's timing.
         auto_approve: true,
+        require_hybrid: false,
     }
 }
 

@@ -384,6 +384,7 @@ impl LocalIceCandidate {
 pub struct Transport {
     api: Arc<webrtc::api::API>,
     turn_stream_bridges: Arc<TurnStreamBridges>,
+    relay_only: bool,
     /// Media lanes provisioned per peer connection (see [`resolve_media_lanes`]).
     media_lanes: usize,
 }
@@ -393,6 +394,12 @@ impl Transport {
     /// interceptors. The webrtc-rs defaults cover everything we
     /// need for data-channel-only operation.
     pub fn new() -> Result<Self> {
+        // webrtc-dtls builds its verifier with the process default. Rustls
+        // can't infer one with ring and AWS-LC both compiled in. Preserve
+        // an embedder's choice, otherwise retain WebRTC's previous provider.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
         let mut media_engine = MediaEngine::default();
         media_engine
             .register_default_codecs()
@@ -490,6 +497,7 @@ impl Transport {
         Ok(Self {
             api: Arc::new(api),
             turn_stream_bridges: Arc::new(TurnStreamBridges::default()),
+            relay_only: std::env::var("MYOWNMESH_ICE_RELAY_ONLY").as_deref() == Ok("1"),
             media_lanes,
         })
     }
@@ -505,7 +513,11 @@ impl Transport {
         turn: &[crate::config::TurnServer],
     ) -> Result<(PeerSession, mpsc::UnboundedReceiver<TransportEvent>)> {
         let turn = self.turn_stream_bridges.rewrite(turn).await;
-        let config = build_rtc_configuration(stun, &turn);
+        let mut config = build_rtc_configuration(stun, &turn);
+        if self.relay_only {
+            config.ice_transport_policy =
+                webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy::Relay;
+        }
         self.open_peer_with_config(role, config).await
     }
 
@@ -570,6 +582,8 @@ impl Transport {
             PeerSession {
                 pc,
                 data_channel,
+                local_ufrag: parking_lot::Mutex::new(None),
+                hybrid: std::sync::OnceLock::new(),
                 video_tracks: std::sync::Mutex::new(video_tracks),
                 audio_tracks: std::sync::Mutex::new(audio_tracks),
                 rtcp_receivers: parking_lot::Mutex::new(HashMap::new()),
@@ -1546,6 +1560,12 @@ pub(crate) fn candidate_matches_ufrags(
 pub struct PeerSession {
     pc: Arc<RTCPeerConnection>,
     data_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    // webrtc-rs omits username_fragment from trickled candidates. Keep
+    // the generation of our bundled local description for signaling.
+    local_ufrag: parking_lot::Mutex<Option<String>>,
+    // Taking the TLS state through a send makes cancellation fail closed.
+    // Reusing it after losing a queued record would desynchronize TLS.
+    hybrid: std::sync::OnceLock<Mutex<Option<super::hybrid::HybridChannel>>>,
     /// Lifecycle-managed lane slots, index = lane id. `None` = lane
     /// never opened (or fully reaped); see [`LaneSlot`] for the
     /// open/draining split. Slot count is fixed at
@@ -1561,7 +1581,59 @@ pub struct PeerSession {
     role: Role,
 }
 
+/// A TLS record consumes a sequence number before SCTP accepts it. Losing
+/// such a write (including future cancellation) invalidates this session.
+/// Reuse the epoch-tagged DataChannelClosed path for recovery and replay.
+struct PendingTlsWrite<'a> {
+    events: &'a mpsc::UnboundedSender<TransportEvent>,
+    slot: &'a mut Option<super::hybrid::HybridChannel>,
+    channel: Option<super::hybrid::HybridChannel>,
+}
+
+impl<'a> PendingTlsWrite<'a> {
+    fn start(
+        events: &'a mpsc::UnboundedSender<TransportEvent>,
+        slot: &'a mut Option<super::hybrid::HybridChannel>,
+    ) -> Result<Self> {
+        let channel = slot
+            .take()
+            .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
+        Ok(Self {
+            events,
+            slot,
+            channel: Some(channel),
+        })
+    }
+
+    fn commit(mut self) {
+        *self.slot = self.channel.take();
+    }
+}
+
+impl Drop for PendingTlsWrite<'_> {
+    fn drop(&mut self) {
+        if self.channel.is_some() {
+            let _ = self.events.send(TransportEvent::DataChannelClosed);
+        }
+    }
+}
+
 impl PeerSession {
+    fn remember_local_generation(&self, sdp: &str) {
+        let mut ufrags = sdp_ice_ufrags(sdp);
+        *self.local_ufrag.lock() = if ufrags.len() == 1 {
+            ufrags.pop()
+        } else {
+            None
+        };
+    }
+
+    pub(crate) fn tag_local_candidate(&self, candidate: &mut LocalIceCandidate) {
+        if candidate_ufrag(candidate).is_none() {
+            candidate.username_fragment = self.local_ufrag.lock().clone();
+        }
+    }
+
     pub fn role(&self) -> Role {
         self.role
     }
@@ -1604,6 +1676,7 @@ impl PeerSession {
             .set_local_description(offer.clone())
             .await
             .map_err(|e| Error::Transport(format!("set_local_description (offer): {e}")))?;
+        self.remember_local_generation(&offer.sdp);
         debug!("create_offer: local description applied");
         Ok(offer)
     }
@@ -1730,6 +1803,15 @@ impl PeerSession {
         sdp_fingerprint(&self.pc.remote_description().await?.sdp)
     }
 
+    /// A new ICE ufrag alone is an in-place restart. Only a change between
+    /// two known DTLS fingerprints signals a new remote peer connection.
+    pub(crate) async fn remote_rebuilt(&self, sdp: &str) -> bool {
+        self.remote_fingerprint()
+            .await
+            .zip(sdp_fingerprint(sdp))
+            .is_some_and(|(previous, incoming)| previous != incoming)
+    }
+
     pub async fn remote_ice_ufrags(&self) -> Vec<String> {
         self.pc
             .remote_description()
@@ -1781,6 +1863,7 @@ impl PeerSession {
             .set_local_description(answer.clone())
             .await
             .map_err(|e| Error::Transport(format!("set_local_description (answer): {e}")))?;
+        self.remember_local_generation(&answer.sdp);
         self.drain_receiver_rtcp().await;
         debug!("create_answer: local description applied");
         Ok(answer)
@@ -1798,6 +1881,93 @@ impl PeerSession {
     /// Send bytes on the data channel. Returns the number of bytes
     /// queued for transmission (matches webrtc-rs's contract).
     pub async fn send(&self, payload: Bytes) -> Result<usize> {
+        let Some(hybrid) = self.hybrid.get() else {
+            return self.send_bootstrap(payload).await;
+        };
+        if payload.len() > super::hybrid::MAX_FRAME {
+            return Err(Error::FrameTooLarge {
+                size: payload.len(),
+                limit: super::hybrid::MAX_FRAME,
+            });
+        }
+        if payload.is_empty() {
+            return Err(Error::Transport("empty hybrid data frame".into()));
+        }
+        let mut slot = hybrid.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(super::hybrid::HybridChannel::is_handshaking)
+        {
+            return Err(Error::Transport(
+                "hybrid handshake still in progress".into(),
+            ));
+        }
+        let mut write = PendingTlsWrite::start(&self.events_tx, &mut slot)?;
+        let packet = write.channel.as_mut().unwrap().seal(&payload)?;
+        let n = self.send_records(packet).await?;
+        write.commit();
+        Ok(n)
+    }
+
+    async fn send_records(&self, mut wire: Bytes) -> Result<usize> {
+        use super::hybrid::{MAX_PACKET, PREFIX};
+        // The common single-packet case reuses the buffer from rustls.
+        // The TLS lock spans all fragments so concurrent writers cannot interleave.
+        let first = wire.split_to(wire.len().min(MAX_PACKET));
+        let mut sent = self.send_bootstrap(first).await?;
+        for fragment in wire.chunks(MAX_PACKET - PREFIX.len()) {
+            let packet = Bytes::from([PREFIX, fragment].concat());
+            sent += self.send_bootstrap(packet).await?;
+        }
+        Ok(sent)
+    }
+
+    pub(crate) async fn begin_hybrid(
+        &self,
+        signing_key: &ed25519_dalek::SigningKey,
+        peer: &str,
+    ) -> Result<()> {
+        let channel = super::hybrid::HybridChannel::new(
+            signing_key,
+            peer,
+            matches!(self.role, Role::Offerer),
+        )?;
+        let slot = self.hybrid.get_or_init(|| Mutex::new(Some(channel)));
+        let mut slot = slot.lock().await;
+        let mut channel = slot
+            .take()
+            .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
+        if let Some(flight) = channel.flush()? {
+            self.send_records(flight).await?;
+        }
+        *slot = Some(channel);
+        Ok(())
+    }
+
+    pub(crate) async fn receive_hybrid(&self, records: &[u8]) -> Result<(bool, Option<Bytes>)> {
+        let hybrid = self
+            .hybrid
+            .get()
+            .ok_or_else(|| Error::Transport("unexpected hybrid records".into()))?;
+        let mut slot = hybrid.lock().await;
+        let mut channel = slot
+            .take()
+            .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
+        let received = channel.receive(records)?;
+        if let Some(reply) = received.reply {
+            self.send_records(reply).await?;
+        }
+        *slot = Some(channel);
+        Ok((received.completed, received.payload))
+    }
+
+    pub(crate) async fn send_bootstrap(&self, payload: Bytes) -> Result<usize> {
+        if payload.len() > super::hybrid::MAX_PACKET {
+            return Err(Error::FrameTooLarge {
+                size: payload.len(),
+                limit: super::hybrid::MAX_PACKET,
+            });
+        }
         let dc = self.data_channel.lock().await;
         let dc = dc
             .as_ref()
@@ -2254,6 +2424,34 @@ impl PeerSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_tls_write_closes_only_the_affected_session() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let peer = data_encoding::BASE32_NOPAD.encode(key.verifying_key().as_bytes());
+        let mut slot = Some(super::super::hybrid::HybridChannel::new(&key, &peer, true).unwrap());
+        PendingTlsWrite::start(&events, &mut slot).unwrap().commit();
+        assert!(slot.is_some() && rx.try_recv().is_err());
+
+        let interrupted = async {
+            let write = PendingTlsWrite::start(&events, &mut slot).unwrap();
+            std::future::pending::<()>().await;
+            write.commit();
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), interrupted)
+                .await
+                .is_err()
+        );
+        assert!(slot.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TransportEvent::DataChannelClosed)
+        ));
+        assert!(PendingTlsWrite::start(&events, &mut slot).is_err());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn nack_window_covers_the_shaped_game_burst_before_feedback() {

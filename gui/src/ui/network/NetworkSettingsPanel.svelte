@@ -50,6 +50,7 @@
   let turnDraft = $state<TurnEntry[]>([]);
   let turnEntry = $state<TurnEntry>({ url: "", username: "", credential: "" });
   let autoApprove = $state(false);
+  let requireHybrid = $state(false);
 
   let loaded = $state(false);
   let busy = $state(false);
@@ -114,6 +115,7 @@
       ...(t.credential ? { credential: t.credential } : {}),
     }));
     autoApprove = cfg.auto_approve ?? false;
+    requireHybrid = cfg.require_hybrid ?? false;
   }
 
   function seedDefaults() {
@@ -123,6 +125,7 @@
     stunDraft = [...DEFAULT_NETWORK_STUN];
     turnDraft = DEFAULT_NETWORK_TURN.map((t) => ({ ...t }));
     autoApprove = false;
+    requireHybrid = false;
   }
 
   // ---- governed topology (owner-signed, network-wide) -----------------
@@ -311,6 +314,7 @@
         stunUrls: stunDraft,
         turnEntries: turnDraft,
         autoApprove,
+        requireHybrid,
       });
     } catch (e) {
       actionError = `Invalid config: ${String(e)}`;
@@ -723,7 +727,17 @@
 
     <!-- Auto-approve -->
     <div class="card">
-      <div class="card-title">Approval policy</div>
+      <div class="card-title">Connection policy</div>
+      <label class="checkbox">
+        <input type="checkbox" bind:checked={requireHybrid} />
+        <span>
+          <strong>Require hybrid TLS for data</strong>
+          <span class="muted-inline">
+            Reconnects this device’s links and excludes older peers. Applies to
+            each local link. Forwarders can read routed messages. RTP media uses DTLS-SRTP.
+          </span>
+        </span>
+      </label>
       <label class="checkbox">
         <input type="checkbox" bind:checked={autoApprove} />
         <span>

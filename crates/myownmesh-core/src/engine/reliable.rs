@@ -43,14 +43,11 @@ use tracing::{debug, trace, warn};
 use crate::error::{Error, Result};
 use crate::protocol::{features, MeshMessage};
 
-use super::connection::PeerStatus;
 use super::state::NetworkState;
 
-/// Default time an entry may wait for acknowledged delivery before its
-/// caller is told the truth. Long enough to ride out a reconnect (ICE
-/// rebuild lands well inside it), short enough that "the peer is gone"
-/// isn't discovered minutes later.
-pub const DEFAULT_TTL_MS: u64 = 60_000;
+/// Give a queued message one reconnect window from enqueue. Redial and
+/// retransmission never extend this deadline. Callers can set a shorter one.
+pub const DEFAULT_TTL_MS: u64 = super::scheduler::RECONNECTING_GRACE_MS;
 
 /// Per-peer outbox ceiling. A caller that outruns delivery this far is
 /// backpressured with an error instead of growing memory unboundedly.
@@ -146,8 +143,7 @@ pub(crate) async fn enqueue(
 fn link_ready(state: &Arc<NetworkState>, peer: &str) -> Option<bool> {
     let entry = state.peers.get(peer)?;
     let data = entry.state.read();
-    let up =
-        matches!(data.status, PeerStatus::Active | PeerStatus::Shelved) && data.data_channel_open;
+    let up = data.is_admitted() && data.data_channel_open;
     if !up {
         return None;
     }
@@ -217,6 +213,17 @@ pub(crate) async fn flush_peer(state: &Arc<NetworkState>, peer: &str) {
                     if let Some(pos) = outbox.entries.iter().position(|p| p.seq == seq) {
                         if let Some(reply) = outbox.entries.remove(pos).and_then(|p| p.reply) {
                             let _ = reply.send(Ok(()));
+                        }
+                    }
+                }
+            }
+            Err(e @ Error::FrameTooLarge { .. }) => {
+                // A permanent size error must never block later sequence numbers.
+                let mut out = state.reliable_out.lock();
+                if let Some(outbox) = out.get_mut(peer) {
+                    if let Some(pos) = outbox.entries.iter().position(|p| p.seq == seq) {
+                        if let Some(reply) = outbox.entries.remove(pos).and_then(|p| p.reply) {
+                            let _ = reply.send(Err(e));
                         }
                     }
                 }
@@ -397,6 +404,22 @@ mod tests {
 
     fn recv_now(rx: &mut oneshot::Receiver<Result<()>>) -> Option<Result<()>> {
         rx.try_recv().ok()
+    }
+
+    #[tokio::test]
+    async fn default_deadline_covers_one_reconnect_window() {
+        let state = build_test_state("rel-default-lifetime");
+        let (tx, _rx) = oneshot::channel();
+        let start = Instant::now();
+        enqueue(&state, "peer-a", "c", serde_json::json!(1), None, tx).await;
+        let grace = Duration::from_millis(super::super::scheduler::RECONNECTING_GRACE_MS);
+        let deadline = state.reliable_out.lock()["peer-a"].entries[0].expires_at;
+        assert!((start + grace..=Instant::now() + grace).contains(&deadline));
+        mark_unsent(&state, "peer-a");
+        assert_eq!(
+            state.reliable_out.lock()["peer-a"].entries[0].expires_at,
+            deadline
+        );
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ fn network(id: &str, listen_only: bool) -> NetworkConfig {
         roster_path: None,
         pinned_peers: Vec::new(),
         auto_approve: true,
+        require_hybrid: false,
     }
 }
 

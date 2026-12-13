@@ -11,6 +11,7 @@ use std::time::Instant;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use crate::handle::DataProtection;
 use crate::protocol::CapabilityAdvert;
 use crate::transport::{
     IceCandidateKind, IceCandidateStats, LocalIceCandidate, PeerDiag, PeerSession,
@@ -44,11 +45,49 @@ pub enum PeerStatus {
     Error,
 }
 
+/// One progression per WebRTC session. Either half of the signed exchange
+/// may arrive first. Only the two established states can reach approval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Handshake {
+    #[default]
+    Waiting,
+    ResponseSent,
+    ProofVerified {
+        hybrid: bool,
+    },
+    NegotiatingHybrid,
+    Classical,
+    Hybrid,
+    Closing,
+}
+
+impl Handshake {
+    pub fn protection(self) -> Option<DataProtection> {
+        match self {
+            Self::Classical => Some(DataProtection::ClassicalDtls),
+            Self::Hybrid => Some(DataProtection::HybridTls),
+            Self::NegotiatingHybrid => Some(DataProtection::NegotiatingHybrid),
+            _ => None,
+        }
+    }
+
+    pub fn authenticated(self) -> bool {
+        matches!(self, Self::Classical | Self::Hybrid)
+    }
+
+    pub fn exchanging(self) -> bool {
+        matches!(
+            self,
+            Self::Waiting | Self::ResponseSent | Self::ProofVerified { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerStateData {
     pub status: PeerStatus,
     pub tier: ConnectionTier,
-    pub authenticated: bool,
+    pub(crate) handshake: Handshake,
     /// Features the peer advertised in its `hello` (see
     /// `protocol::features`). Empty until the hello lands — and empty
     /// forever for a pre-features build, which is exactly the "assume
@@ -107,7 +146,6 @@ pub struct PeerStateData {
     /// surfaced in `PeerInfo` and folded into the network-wide check in
     /// `heartbeat::tick`. `None` until the first inbound ping.
     pub clock_skew_ms: Option<i64>,
-    pub ice_disconnected_since: Option<Instant>,
     /// When this peer's transport session (the `RTCPeerConnection`) was
     /// created. The single clock for a *connecting* peer: if its data
     /// channel hasn't opened within `DATA_CHANNEL_OPEN_TIMEOUT_MS` of
@@ -164,7 +202,8 @@ pub struct PeerStateData {
     /// is in place.
     pub remote_description_set: bool,
     /// Remote ICE candidates that arrived before we'd applied the
-    /// peer's SDP. Drained and applied after the first successful
+    /// peer's SDP, including a new answer during an ICE restart.
+    /// Filtered by ICE generation and drained after a successful
     /// `set_remote_description`; see [`remote_description_set`].
     pub pending_remote_candidates: Vec<LocalIceCandidate>,
     /// Count of inbound frames the admission gate dropped because the peer
@@ -184,6 +223,17 @@ pub struct PeerStateData {
 }
 
 impl PeerStateData {
+    /// A disconnect arms the watchdog once. A restart already waiting for
+    /// traffic owns its deadline, even if ICE keeps reporting Disconnected.
+    pub(super) fn note_ice_disconnected(&mut self, now: Instant) {
+        if !matches!(
+            self.tier,
+            ConnectionTier::IceWatchdog { .. } | ConnectionTier::IceRestart { .. }
+        ) {
+            self.tier = ConnectionTier::IceWatchdog { since: now };
+        }
+    }
+
     /// The admission boundary: `true` once this peer has proven its ed25519
     /// identity (`authenticated`) **and** both sides have approved (`Active`,
     /// or `Shelved` — an admitted `Active` peer parked by the topology
@@ -195,7 +245,8 @@ impl PeerStateData {
     /// depth — even if some path reached `Active` without authenticating, no
     /// traffic flows.
     pub fn is_admitted(&self) -> bool {
-        self.authenticated && matches!(self.status, PeerStatus::Active | PeerStatus::Shelved)
+        self.handshake.authenticated()
+            && matches!(self.status, PeerStatus::Active | PeerStatus::Shelved)
     }
 
     pub(crate) fn begin_local_gather(&mut self) {
@@ -233,7 +284,7 @@ impl Default for PeerStateData {
         Self {
             status: PeerStatus::Sighted,
             tier: ConnectionTier::Steady,
-            authenticated: false,
+            handshake: Handshake::Waiting,
             features: Vec::new(),
             local_approve_sent: false,
             remote_approve_seen: false,
@@ -255,7 +306,6 @@ impl Default for PeerStateData {
             rtt_ms: None,
             clock_skew_samples: Vec::new(),
             clock_skew_ms: None,
-            ice_disconnected_since: None,
             session_started_at: None,
             media_reneg_pending: false,
             media_reneg_inflight: false,
