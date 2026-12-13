@@ -2,11 +2,16 @@
 
 The mesh runtime. This is the crate embedders depend on.
 
-Pull via git tag — library crates aren't on crates.io yet:
+Pin the core and both WebRTC patches to the same release. Put the patch
+table in the workspace root. See the [quick start](../../docs/QUICKSTART.md).
 
 ```toml
-myownmesh-core      = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.3.3" }
-myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.3.3" }  # Nostr driver
+[dependencies]
+myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+
+[patch.crates-io]
+interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
 ```
 
 See [`../../RELEASE.md`](../../RELEASE.md) for the published-artifact
@@ -19,6 +24,7 @@ catalogue and the path to crates.io.
 - **Wire protocol** — `MeshMessage` variants, capability matrix.
 - **Topology** — Ring (default) / Star / FullMesh selectors. Pure functions; symmetric across peers.
 - **Transport** — webrtc-rs wrapper. `PeerSession` per peer, event mpsc the engine drains.
+- **[Hybrid TLS](../../CONNECTION-ENGINE.md#hybrid-data-channel-protection)** — X25519 and ML-KEM-768 protect data links between upgraded devices. Set `require_hybrid` to exclude older peers.
 - **Engine** — `hello` → `auth_response` handshake, ping/pong heartbeat, recovery driven by reliable transport signals (in-place ICE restart confirmed by inbound traffic, clean rebuild on failure), topology shelving.
 - **Channels** — typed pub/sub via `Channel<T>`.
 - **RPC** — generic `Rpc::call` / `serve` / `call_stream` / `serve_stream`.
@@ -27,11 +33,13 @@ catalogue and the path to crates.io.
 ## Public API tour
 
 ```rust
-use myownmesh_core::{Mesh, MeshConfig, NetworkConfig, TopologyMode};
+use myownmesh_core::{Mesh, MeshConfig, NetworkConfig};
 
 let mesh = Mesh::open(MeshConfig::default()).await?;
-let net = mesh.join(NetworkConfig { /* ... */ }).await?;
-let chan = net.channel::<MyMessage>("my-channel");
+let config = NetworkConfig::from_network_id("home", "home-studio");
+let net = mesh.join(config).await?;
+let _signaling = myownmesh_core::engine::attach_signaling(&net.state());
+let chan = net.channel::<String>("my-channel");
 let rpc  = net.rpc();
 ```
 

@@ -23,13 +23,13 @@ Two upgraded peers automatically combine **X25519** with **[ML-KEM-768](https://
 in TLS 1.3. This helps protect mesh data captured today from future decryption.
 The devices authenticate each other before exchanging approvals, control messages or application data.
 
-> **Available on `main`** since [#139](https://github.com/mrjeeves/MyOwnMesh/pull/139).
-> The v0.3.22 downloads use classical DTLS. To try hybrid links now, [build from source](#get-started)
-> on both devices or [run the two-peer test](#4-try-it-without-leaving-the-workspace).
+> **[New in v0.4.0](https://github.com/mrjeeves/MyOwnMesh/releases/tag/v0.4.0)** · [Install MyOwnMesh](#install) on both devices.
+> Hybrid TLS starts automatically when both peers support it. You can upgrade one device
+> at a time and [test the handshake locally](#4-try-it-without-leaving-the-workspace).
 
 [![MyOwnMesh desktop showing LAN, STUN and TURN routes and the Render peer’s hybrid TLS data link](docs/images/link.png)](docs/images/link.png)
 
-*Desktop build from `main` with sample devices. Select a peer and look for **data on this link**,
+*Desktop view with sample devices. Select a peer and look for **data on this link**,
 or run `myownmesh ctl peers <network>` and check `data_protection`.*
 
 | Connection | What happens |
@@ -102,7 +102,7 @@ depend on each other, so any combination works on the same box.
 ### 1. Run a node (build from source)
 
 ```bash
-git clone https://github.com/mrjeeves/MyOwnMesh
+git clone --branch v0.4.0 https://github.com/mrjeeves/MyOwnMesh
 cd MyOwnMesh
 just setup                                    # Rust toolchain via rustup
 cargo install --locked --path crates/myownmesh --bin myownmesh         # daemon + CLI on $PATH
@@ -139,19 +139,19 @@ For a release build of the GUI: `cd gui && pnpm tauri build`.
 
 ### 3. Embed in your Rust app (library)
 
-The library crates are Git dependencies. Use the same revision for the core and
+The library crates are Git dependencies. Use the same release tag for the core and
 both WebRTC patches. Cargo reads `[patch.crates-io]` from the **root of your
 workspace**, even when the application is a member crate. Put `[dependencies]`
 in the application's manifest. For a standalone app, both go in `Cargo.toml`.
 
 ```toml
 [dependencies]
-myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", rev = "e0f7b1f2c5b0" }
+myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
 tokio = { version = "1", features = ["full"] }
 
 [patch.crates-io]
-interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", rev = "e0f7b1f2c5b0" }
-webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", rev = "e0f7b1f2c5b0" }
+interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
 ```
 
 This example requires hybrid TLS for the local network. Omit the
@@ -176,11 +176,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For a release build, replace all three `rev` pins together with the same
-`tag` that includes hybrid support. For a sibling checkout, point the core
+When upgrading, change all three tags together. For a sibling checkout, point the core
 to `../MyOwnMesh/crates/myownmesh-core` and the patches to
 `../MyOwnMesh/vendor/interceptor` and `../MyOwnMesh/vendor/webrtc-util`.
-If you import `myownmesh-signaling` directly, use the same revision as the core.
+If you import `myownmesh-signaling` directly, use the same tag as the core.
 
 Override `MYOWNMESH_HOME=~/.youapp/mesh` to keep your app's identity
 + rosters under its own directory tree (defaults to
@@ -189,14 +188,13 @@ Override `MYOWNMESH_HOME=~/.youapp/mesh` to keep your app's identity
 
 ### 4. Try it without leaving the workspace
 
-Two ephemeral peers exchange a full handshake + a typed channel
-message in-process via the LocalBroker — no Nostr relays, no
-network, no installation:
+The two-peer test verifies hybrid TLS on both ends and sends typed messages
+over loopback. It uses temporary identities and a local signaling broker.
 
 ```bash
-git clone https://github.com/mrjeeves/MyOwnMesh
+git clone --branch v0.4.0 https://github.com/mrjeeves/MyOwnMesh
 cd MyOwnMesh
-cargo test -p myownmesh-core --test two_peer_handshake -- --nocapture
+cargo test --locked -p myownmesh-core --test two_peer_handshake -- --nocapture
 ```
 
 The runnable examples cover the three common embedder shapes:
