@@ -1501,7 +1501,11 @@ async fn dispatch(state: &Arc<ControlState>, req: Request) -> Response {
             let req_id_for_task = request_id.clone();
             tokio::spawn(async move {
                 let mut rx = rx;
-                while let Some(chunk) = rx.recv().await {
+                loop {
+                    let chunk = tokio::select! {
+                        _ = writer_tx.closed() => return,
+                        chunk = rx.recv() => match chunk { Some(chunk) => chunk, None => break },
+                    };
                     match chunk {
                         Ok(payload) => {
                             let _ = writer_tx.send(crate::ipc::ServerOut::RpcCallStreamChunk {

@@ -236,6 +236,7 @@ impl RelayAddressGenerator for ThrottledRelayGenerator {
 /// past startup.
 struct StaticAuthHandler {
     cred_map: HashMap<String, Vec<u8>>,
+    limits: (usize, usize),
 }
 
 impl StaticAuthHandler {
@@ -247,11 +248,21 @@ impl StaticAuthHandler {
                 generate_auth_key(&c.username, realm, &c.password),
             );
         }
-        Self { cred_map }
+        // One credential can serve a whole fleet. Reserve room for
+        // another username only when multiple users are configured.
+        let per_user = if cred_map.len() > 1 { 512 } else { 1024 };
+        Self {
+            cred_map,
+            limits: (1024, per_user),
+        }
     }
 }
 
 impl AuthHandler for StaticAuthHandler {
+    fn allocation_limits(&self) -> Option<(usize, usize)> {
+        Some(self.limits)
+    }
+
     fn auth_handle(
         &self,
         username: &str,
@@ -390,6 +401,17 @@ impl TurnServer {
     /// public IP to advertise) since a TURN server that can't be
     /// reached or authenticated against is worse than none.
     pub async fn start(config: &TurnServiceConfig) -> Result<TurnServerHandle> {
+        Self::start_with_auth(
+            config,
+            StaticAuthHandler::new(&config.realm, &config.credentials),
+        )
+        .await
+    }
+
+    async fn start_with_auth(
+        config: &TurnServiceConfig,
+        auth: StaticAuthHandler,
+    ) -> Result<TurnServerHandle> {
         if config.credentials.is_empty() {
             return Err(Error::TurnConfig(
                 "TURN requires at least one username/password credential".into(),
@@ -403,7 +425,7 @@ impl TurnServer {
             .local_addr()
             .map_err(|e| Error::Bind(format!("{}:{}", config.bind, config.port), e))?;
 
-        let auth_handler = Arc::new(StaticAuthHandler::new(&config.realm, &config.credentials));
+        let auth_handler = Arc::new(auth);
 
         // Clamp the relay range so `min <= max` always holds (a
         // misconfigured max collapses to a single port rather than
@@ -511,6 +533,8 @@ fn resolve_relay_ip(config: &TurnServiceConfig) -> Result<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod allocation;
 
     struct TcpTurnConn {
         reader: AsyncMutex<tokio::net::tcp::OwnedReadHalf>,

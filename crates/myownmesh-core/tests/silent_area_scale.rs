@@ -16,7 +16,7 @@
 //!
 //! And measures what the user actually feels:
 //!   * discovery time (attach → the operator sees all N),
-//!   * deliberate-dial latency (connect_peer → both sides authenticated),
+//!   * deliberate-dial latency (connect_peer → both sides admitted),
 //!   * app-frame round trip through the established session,
 //!
 //! printed as p50/p95/max with the per-lane traffic counters, so two
@@ -85,6 +85,13 @@ fn authenticated(state: &Arc<NetworkState>, peer: &str) -> bool {
         .peer_info(peer)
         .map(|p| p.authenticated)
         .unwrap_or(false)
+}
+
+fn admitted(state: &NetworkState, peer: &str) -> bool {
+    state
+        .peers
+        .get(peer)
+        .is_some_and(|p| p.state.read().is_admitted())
 }
 
 fn percentile(sorted_ms: &[f64], p: f64) -> f64 {
@@ -177,9 +184,10 @@ async fn run_area(n_spokes: usize) {
                 operator.state.connect_peer(&spoke.id);
                 next_dial = Instant::now() + Duration::from_secs(4);
             }
-            if authenticated(&operator.state, &spoke.id)
-                && authenticated(&spoke.state, &operator.id)
-            {
+            // Identity proof can precede approval. Both the probe and its
+            // echo need admission, while the no-dial checks above must still
+            // catch authentication alone.
+            if admitted(&operator.state, &spoke.id) && admitted(&spoke.state, &operator.id) {
                 break;
             }
             assert!(
@@ -207,9 +215,7 @@ async fn run_area(n_spokes: usize) {
     println!("  shape: every member holds exactly one session (the operator) ✓");
 
     // ---- app-frame RTT through each session ------------------------------
-    // Every member echoes probe frames back; the operator measures the round
-    // trip. This is the Phase B acked path end to end: queue → wire →
-    // deliver → echo → wire → deliver.
+    // Measure an application frame and its echo end to end.
     for spoke in &spokes {
         let mut rx = spoke.state.subscribe_channel(CHANNEL);
         let echo_state = spoke.state.clone();

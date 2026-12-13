@@ -176,6 +176,20 @@ you STUN for free on the same port — you rarely need both the STUN and
 TURN services on one host. (So `stun:` and `turn:` URLs can point at the
 same host:3478.)
 
+**Capacity and ownership.** A listener admits up to 1,024 live TURN
+allocations across UDP and bridged TCP. With multiple usernames, each
+username can hold up to 512. A single shared credential can use the full
+listener capacity. A smaller configured relay port range can fill sooner.
+At quota the server returns TURN error 486 on new allocations. Existing
+allocations can still refresh or close. Refresh, permission and channel
+binding requests must authenticate as the allocation creator. A different
+valid username receives TURN error 441.
+
+The TCP bridge admits up to 256 concurrent streams, including clients
+that have yet to authenticate. Extra sockets close immediately. This
+limit is independent of native UDP. Stopping the bridge retires its
+client tasks before the listener reports shutdown.
+
 **Bandwidth cap (QoS).** `max_bps_per_connection` shapes each
 allocation's relayed throughput to a byte/sec ceiling, applied
 independently in each direction (`0` = unlimited). It's a global knob —

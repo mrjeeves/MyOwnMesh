@@ -12,11 +12,14 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tokio::sync::Notify;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+// Every accepted stream owns a UDP socket and a pair of frame buffers.
+// Bound even unauthenticated clients without queueing behind a slow reader.
+const MAX_TCP_CLIENTS: usize = 256;
 const MAX_TURN_FRAME: usize = 65_556;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -27,18 +30,32 @@ pub(crate) struct TurnTcpBridge {
 
 impl TurnTcpBridge {
     pub(crate) fn start(listener: TcpListener, udp_target: SocketAddr) -> io::Result<Self> {
+        Self::with_limit(listener, udp_target, MAX_TCP_CLIENTS)
+    }
+
+    fn with_limit(listener: TcpListener, udp_target: SocketAddr, limit: usize) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let task = tokio::spawn(async move {
+            let mut clients = JoinSet::new();
             loop {
                 tokio::select! {
+                    biased;
                     _ = task_cancel.cancelled() => break,
+                    finished = clients.join_next(), if !clients.is_empty() => {
+                        if let Some(Err(error)) = finished {
+                            warn!(%error, "TURN TCP client task failed");
+                        }
+                    }
                     accepted = listener.accept() => match accepted {
                         Ok((stream, peer)) => {
-                            let child = task_cancel.child_token();
-                            tokio::spawn(async move {
-                                if let Err(error) = bridge_connection(stream, udp_target, child).await {
+                            if clients.len() >= limit {
+                                debug!(%peer, "TURN TCP client limit reached");
+                                continue;
+                            }
+                            clients.spawn(async move {
+                                if let Err(error) = bridge_connection(stream, udp_target).await {
                                     debug!(%peer, %error, "TURN TCP client closed");
                                 }
                             });
@@ -50,6 +67,8 @@ impl TurnTcpBridge {
                     }
                 }
             }
+            // Also interrupts a blocked socket write before stop returns.
+            clients.shutdown().await;
         });
         info!(%local_addr, %udp_target, "TURN TCP listening");
         Ok(Self { cancel, task })
@@ -61,11 +80,7 @@ impl TurnTcpBridge {
     }
 }
 
-async fn bridge_connection(
-    stream: TcpStream,
-    udp_target: SocketAddr,
-    cancel: CancellationToken,
-) -> io::Result<()> {
+async fn bridge_connection(stream: TcpStream, udp_target: SocketAddr) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let udp_bind = match udp_target.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -74,24 +89,38 @@ async fn bridge_connection(
     let udp = UdpSocket::bind(udp_bind).await?;
     udp.connect(udp_target).await?;
     let (mut reader, mut writer) = stream.into_split();
-    let mut datagram = vec![0u8; MAX_TURN_FRAME];
-    let idle = tokio::time::sleep(CLIENT_IDLE_TIMEOUT);
-    tokio::pin!(idle);
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            result = read_turn_stream_frame(&mut reader) => {
-                udp.send(&result?).await?;
-            },
-            result = udp.recv(&mut datagram) => {
-                let received = result?;
-                write_turn_stream_frame(&mut writer, &datagram[..received]).await?;
-            },
-            _ = &mut idle => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "TURN TCP idle timeout"));
-            }
+    // read_exact is not cancellation-safe. Keep both copies alive for
+    // the whole connection so a relay reply cannot discard a partial frame.
+    let activity = Notify::new();
+    let upstream = async {
+        loop {
+            let frame = read_turn_stream_frame(&mut reader).await?;
+            udp.send(&frame).await?;
+            activity.notify_one();
         }
-        idle.as_mut().reset(Instant::now() + CLIENT_IDLE_TIMEOUT);
+    };
+    let downstream = async {
+        let mut datagram = vec![0u8; MAX_TURN_FRAME];
+        loop {
+            let n = udp.recv(&mut datagram).await?;
+            write_turn_stream_frame(&mut writer, &datagram[..n]).await?;
+            activity.notify_one();
+        }
+    };
+    let idle = async {
+        while tokio::time::timeout(CLIENT_IDLE_TIMEOUT, activity.notified())
+            .await
+            .is_ok()
+        {}
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TURN TCP idle timeout",
+        ))
+    };
+    tokio::select! {
+        result = upstream => result,
+        result = downstream => result,
+        result = idle => result,
     }
 }
 
@@ -143,6 +172,38 @@ pub(crate) async fn write_turn_stream_frame<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn split_frame_survives_reverse_traffic_and_clients_stop_with_listener() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server =
+                TurnTcpBridge::with_limit(listener, backend.local_addr().unwrap(), 1).unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let frame = [0x40, 1, 0, 4, 1, 2, 3, 4];
+            let mut buf = [0; 8];
+            client.write_all(&frame).await.unwrap();
+            let (_, bridge) = backend.recv_from(&mut buf).await.unwrap();
+            let mut extra = TcpStream::connect(addr).await.unwrap();
+            assert!(!matches!(extra.read(&mut buf).await, Ok(n) if n > 0));
+            client.write_all(&frame[..5]).await.unwrap();
+            backend.send_to(&frame, bridge).await.unwrap();
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, frame);
+            client.write_all(&frame[5..]).await.unwrap();
+            assert_eq!(
+                backend.recv_from(&mut buf).await.unwrap(),
+                (frame.len(), bridge)
+            );
+            assert_eq!(buf, frame);
+            server.stop().await;
+            assert!(!matches!(client.read(&mut buf).await, Ok(n) if n > 0));
+        })
+        .await
+        .expect("bridge stalled");
+    }
 
     #[tokio::test]
     async fn stream_frames_stun_and_padded_channel_data() {

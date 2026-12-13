@@ -336,6 +336,8 @@ pub struct PeerConnection {
     /// recognised as stale and ignored, instead of calling `drop_peer` on
     /// the live session and triggering yet another needless rebuild.
     pub epoch: u64,
+    /// Transport pump and inbound RPC work belong to this installation.
+    pub(super) retired: tokio_util::sync::CancellationToken,
 }
 
 /// Process-wide monotonic source for [`PeerConnection::epoch`]. A plain
@@ -343,12 +345,19 @@ pub struct PeerConnection {
 /// check needs, and wrap-around at u64 is not reachable in practice.
 static SESSION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+impl Drop for PeerConnection {
+    fn drop(&mut self) {
+        self.retired.cancel();
+    }
+}
+
 impl PeerConnection {
     pub fn new(device_id: String, session: Option<Arc<PeerSession>>) -> Self {
         Self {
             device_id,
             state: RwLock::new(PeerStateData::default()),
             session: Mutex::new(session),
+            retired: tokio_util::sync::CancellationToken::new(),
             epoch: SESSION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }

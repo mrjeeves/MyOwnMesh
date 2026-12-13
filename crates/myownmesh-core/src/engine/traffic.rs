@@ -103,9 +103,22 @@ pub struct TrafficCounters {
     negotiation_rx: AtomicU64,
     announces_tx: AtomicU64,
     negotiation_tx: AtomicU64,
+    reliable_refused: AtomicU64,
+    reliable_expired: AtomicU64,
 }
 
 impl TrafficCounters {
+    pub(super) fn record_reliable_refusal(&self) {
+        self.reliable_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_reliable_expired(&self, count: usize) {
+        if count != 0 {
+            self.reliable_expired
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+    }
+
     fn lane(&self, class: FrameClass, tx: bool) -> &Lane {
         match (class, tx) {
             (FrameClass::Keepalive, true) => &self.keepalive_tx,
@@ -167,6 +180,11 @@ impl TrafficCounters {
             negotiation_rx: self.negotiation_rx.load(Ordering::Relaxed),
             announces_tx: self.announces_tx.load(Ordering::Relaxed),
             negotiation_tx: self.negotiation_tx.load(Ordering::Relaxed),
+            reliable_pending_bytes: 0,
+            reliable_byte_limit: super::reliable::BYTE_LIMIT as u64,
+            reliable_refused: self.reliable_refused.load(Ordering::Relaxed),
+            reliable_expired: self.reliable_expired.load(Ordering::Relaxed),
+            rpc_pending: 0,
             reliable_pending: 0, // filled by the caller, which can see the outboxes
         }
     }
@@ -204,11 +222,43 @@ pub struct TrafficSnapshot {
     pub negotiation_tx: u64,
     /// Acked-delivery frames currently queued across all peers.
     pub reliable_pending: u64,
+    /// Encoded channel and payload bytes retained across all peer outboxes.
+    #[serde(default)]
+    pub reliable_pending_bytes: u64,
+    #[serde(default)]
+    pub reliable_byte_limit: u64,
+    /// Cumulative admission refusals and delivery deadlines missed.
+    #[serde(default)]
+    pub reliable_refused: u64,
+    #[serde(default)]
+    pub reliable_expired: u64,
+    /// Outstanding outgoing requests, including active streams.
+    #[serde(default)]
+    pub rpc_pending: u64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_status_without_queue_metrics_deserializes() {
+        let mut old = serde_json::to_value(TrafficSnapshot::default()).unwrap();
+        for key in [
+            "rpc_pending",
+            "reliable_pending_bytes",
+            "reliable_byte_limit",
+            "reliable_refused",
+            "reliable_expired",
+        ] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(
+            serde_json::from_value::<TrafficSnapshot>(old).unwrap(),
+            TrafficSnapshot::default()
+        );
+    }
+
     use crate::protocol::keepalive::PingMessage;
 
     #[test]

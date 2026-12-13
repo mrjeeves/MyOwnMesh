@@ -1241,7 +1241,9 @@ fn handle_inbound_frame(
         }
         "NOTICE" => {
             let body = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
-            debug!(relay = %short(url), "relay notice: {body}");
+            // Keep the full message for lifecycle classification above.
+            // Only render a bounded, escaped excerpt in human logs.
+            debug!(relay = %short(url), notice = ?body.chars().take(256).collect::<String>(), "relay notice");
         }
         _ => {
             trace!(relay = %short(url), "unhandled tag: {tag}");

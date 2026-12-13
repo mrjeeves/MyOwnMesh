@@ -567,6 +567,7 @@ pub struct NetworkState {
     /// Acked-delivery outboxes, one per peer with frames pending (see
     /// [`super::reliable`]). Driver-serial like all engine state; the
     /// mutex guards snapshot readers only.
+    pub(crate) reliable_budget: Arc<tokio::sync::Semaphore>,
     pub(crate) reliable_out: Mutex<std::collections::HashMap<String, super::reliable::Outbox>>,
 
     /// Receive-side high-water marks for acked delivery, one per peer
@@ -804,6 +805,7 @@ impl NetworkState {
             reconnect_intents: Mutex::new(std::collections::HashMap::new()),
             sticky_peers: Mutex::new(pinned),
             self_evicted: std::sync::atomic::AtomicBool::new(false),
+            reliable_budget: Arc::new(tokio::sync::Semaphore::new(super::reliable::BYTE_LIMIT)),
             reliable_out: Mutex::new(std::collections::HashMap::new()),
             reliable_in: Mutex::new(std::collections::HashMap::new()),
             routing_seen: Mutex::new(std::collections::VecDeque::new()),
@@ -1558,6 +1560,13 @@ impl NetworkState {
     /// Tear down every active peer session. Called from the
     /// driver's shutdown path.
     pub async fn shutdown(&self) {
+        // Break the NetworkState -> RpcInner -> NetworkState cycle.
+        if let Some(rpc) = self.rpc.write().take() {
+            rpc.interrupt(None);
+        }
+        for peer in self.peers.iter() {
+            peer.retired.cancel();
+        }
         let sessions: Vec<_> = self
             .peers
             .iter()
@@ -1665,6 +1674,13 @@ impl NetworkState {
     /// topology experiment) compares across configurations.
     pub fn traffic_snapshot(&self) -> super::traffic::TrafficSnapshot {
         let mut snap = self.traffic.snapshot();
+        snap.rpc_pending = self
+            .rpc
+            .read()
+            .as_ref()
+            .map_or(0, |rpc| rpc.pending.len() as u64);
+        snap.reliable_pending_bytes =
+            (super::reliable::BYTE_LIMIT - self.reliable_budget.available_permits()) as u64;
         snap.reliable_pending = super::reliable::pending_total(self) as u64;
         snap
     }
