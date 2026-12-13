@@ -526,6 +526,21 @@ impl Request {
         //    but SHOULD define it based on the username used to authenticate
         //    the request, and not on the client's transport address.
 
+        // Each listener owns one Manager and handles Allocate serially.
+        // Check live allocations before reserving a relay socket. Refresh
+        // and teardown must continue to work even at capacity.
+        if let Some((total, per_user)) = self.auth_handler.allocation_limits() {
+            if self
+                .allocation_manager
+                .at_capacity(&username, total, per_user)
+                .await
+            {
+                return self
+                    .authenticated_error(m, CODE_ALLOC_QUOTA_REACHED, message_integrity)
+                    .await;
+            }
+        }
+
         // 8. Also at any point, the server MAY choose to reject the request
         //    with a 300 (Try Alternate) error if it wishes to redirect the
         //    client to a different server.  The use of this error code and
@@ -614,10 +629,32 @@ impl Request {
         build_and_send(&self.conn, self.src_addr, msg).await
     }
 
+    // RFC 8656 section 5. Return an authenticated error for the actual
+    // method, even on Refresh with lifetime zero.
+    async fn authenticated_error(
+        &self,
+        m: &Message,
+        code: ErrorCode,
+        integrity: MessageIntegrity,
+    ) -> Result<()> {
+        let reply = build_msg(
+            m.transaction_id,
+            MessageType::new(m.typ.method, CLASS_ERROR_RESPONSE),
+            vec![
+                Box::new(ErrorCodeAttribute {
+                    code,
+                    reason: vec![],
+                }),
+                Box::new(integrity),
+            ],
+        )?;
+        build_and_send(&self.conn, self.src_addr, reply).await
+    }
+
     pub(crate) async fn handle_refresh_request(&mut self, m: &Message) -> Result<()> {
         log::debug!("received RefreshRequest from {}", self.src_addr);
 
-        let (_, message_integrity) =
+        let (username, message_integrity) =
             if let Some(mi) = self.authenticate_request(m, METHOD_REFRESH).await? {
                 mi
             } else {
@@ -632,40 +669,45 @@ impl Request {
             protocol: PROTO_UDP,
         };
 
+        let Some(a) = self.allocation_manager.get_allocation(&five_tuple).await else {
+            return self
+                .authenticated_error(m, CODE_ALLOC_MISMATCH, message_integrity)
+                .await;
+        };
+        if !a.owned_by(&username) {
+            return self
+                .authenticated_error(m, CODE_WRONG_CREDENTIALS, message_integrity)
+                .await;
+        }
         if lifetime_duration != Duration::from_secs(0) {
-            let a = self.allocation_manager.get_allocation(&five_tuple).await;
-            if let Some(a) = a {
-                // If a server receives a Refresh Request with a REQUESTED-ADDRESS-FAMILY
-                // attribute, and the attribute's value doesn't match the address
-                // family of the allocation, the server MUST reply with a 443 (Peer
-                // Address Family Mismatch) Refresh error response. [RFC 6156, Section 5.2]
-                let mut req_family = RequestedAddressFamily::default();
-                if req_family.get_from(m).is_ok()
-                    && ((req_family == REQUESTED_FAMILY_IPV6 && !a.relay_addr.is_ipv6())
-                        || (req_family == REQUESTED_FAMILY_IPV4 && !a.relay_addr.is_ipv4()))
-                {
-                    let peer_address_family_mismatch_msg = build_msg(
-                        m.transaction_id,
-                        MessageType::new(METHOD_REFRESH, CLASS_ERROR_RESPONSE),
-                        vec![Box::new(ErrorCodeAttribute {
-                            code: CODE_PEER_ADDR_FAMILY_MISMATCH,
-                            reason: vec![],
-                        })],
-                    )?;
-                    return build_and_send_err(
-                        &self.conn,
-                        self.src_addr,
-                        peer_address_family_mismatch_msg,
-                        Error::ErrPeerAddressFamilyMismatch,
-                    )
-                    .await;
-                }
-                a.refresh(lifetime_duration).await;
-            } else {
-                return Err(Error::ErrNoAllocationFound);
+            // If a server receives a Refresh Request with a REQUESTED-ADDRESS-FAMILY
+            // attribute, and the attribute's value doesn't match the address
+            // family of the allocation, the server MUST reply with a 443 (Peer
+            // Address Family Mismatch) Refresh error response. [RFC 6156, Section 5.2]
+            let mut req_family = RequestedAddressFamily::default();
+            if req_family.get_from(m).is_ok()
+                && ((req_family == REQUESTED_FAMILY_IPV6 && !a.relay_addr.is_ipv6())
+                    || (req_family == REQUESTED_FAMILY_IPV4 && !a.relay_addr.is_ipv4()))
+            {
+                let peer_address_family_mismatch_msg = build_msg(
+                    m.transaction_id,
+                    MessageType::new(METHOD_REFRESH, CLASS_ERROR_RESPONSE),
+                    vec![Box::new(ErrorCodeAttribute {
+                        code: CODE_PEER_ADDR_FAMILY_MISMATCH,
+                        reason: vec![],
+                    })],
+                )?;
+                return build_and_send_err(
+                    &self.conn,
+                    self.src_addr,
+                    peer_address_family_mismatch_msg,
+                    Error::ErrPeerAddressFamilyMismatch,
+                )
+                .await;
             }
+            a.refresh(lifetime_duration).await;
         } else {
-            self.allocation_manager.delete_allocation(&five_tuple).await;
+            a.retire().await;
         }
 
         let msg = build_msg(
@@ -693,7 +735,7 @@ impl Request {
             .await;
 
         if let Some(a) = a {
-            let (_, message_integrity) = if let Some(mi) = self
+            let (username, message_integrity) = if let Some(mi) = self
                 .authenticate_request(m, METHOD_CREATE_PERMISSION)
                 .await?
             {
@@ -702,6 +744,11 @@ impl Request {
                 log::debug!("no MessageIntegrity");
                 return Ok(());
             };
+            if !a.owned_by(&username) {
+                return self
+                    .authenticated_error(m, CODE_WRONG_CREDENTIALS, message_integrity)
+                    .await;
+            }
             let mut add_count = 0;
 
             {
@@ -835,13 +882,18 @@ impl Request {
                 })],
             )?;
 
-            let (_, message_integrity) =
+            let (username, message_integrity) =
                 if let Some(mi) = self.authenticate_request(m, METHOD_CHANNEL_BIND).await? {
                     mi
                 } else {
                     log::debug!("no MessageIntegrity");
                     return Ok(());
                 };
+            if !a.owned_by(&username) {
+                return self
+                    .authenticated_error(m, CODE_WRONG_CREDENTIALS, message_integrity)
+                    .await;
+            }
             let mut channel = ChannelNumber::default();
             if let Err(err) = channel.get_from(m) {
                 return build_and_send_err(&self.conn, self.src_addr, bad_request_msg, err.into())

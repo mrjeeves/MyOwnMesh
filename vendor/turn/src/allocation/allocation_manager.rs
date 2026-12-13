@@ -80,6 +80,13 @@ impl Manager {
         allocations.get(five_tuple).cloned()
     }
 
+    pub(crate) async fn at_capacity(&self, user: &Username, total: usize, per_user: usize) -> bool {
+        let live = self.allocations.lock().await;
+        live.len() >= total
+            || (live.len() >= per_user
+                && live.values().filter(|a| a.owned_by(user)).count() >= per_user)
+    }
+
     /// Creates a new [`Allocation`] and starts relaying.
     pub async fn create_allocation(
         &self,

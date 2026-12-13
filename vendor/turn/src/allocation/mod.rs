@@ -96,6 +96,39 @@ fn addr2ipfingerprint(addr: &SocketAddr) -> String {
 }
 
 impl Allocation {
+    pub(crate) fn owned_by(&self, user: &Username) -> bool {
+        self.username.text == user.text
+    }
+
+    pub(crate) async fn retire(&self) {
+        Self::retire_if_current(&self.allocations, self.five_tuple, &self.timer_expired).await;
+    }
+
+    // The expiry flag is unique to the allocation and already lives as
+    // long as its timer. A late callback must never evict a replacement.
+    async fn retire_if_current(
+        allocations: &Weak<Mutex<AllocationMap>>,
+        tuple: FiveTuple,
+        owner: &Arc<AtomicBool>,
+    ) {
+        let Some(map) = allocations.upgrade() else {
+            return;
+        };
+        let removed = {
+            let mut live = map.lock().await;
+            if !live
+                .get(&tuple)
+                .is_some_and(|a| Arc::ptr_eq(&a.timer_expired, owner))
+            {
+                return;
+            }
+            live.remove(&tuple)
+        };
+        if let Some(a) = removed {
+            let _ = a.close().await;
+        }
+    }
+
     /// Creates a new [`Allocation`].
     pub fn new(
         turn_socket: Arc<dyn Conn + Send + Sync>,
@@ -286,12 +319,7 @@ impl Allocation {
             while !done {
                 tokio::select! {
                     _ = &mut timer => {
-                        if let Some(allocs) = &allocations.upgrade(){
-                            let mut allocs = allocs.lock().await;
-                            if let Some(a) = allocs.remove(&five_tuple) {
-                                let _ = a.close().await;
-                            }
-                        }
+                        Self::retire_if_current(&allocations, five_tuple, &timer_expired).await;
                         done = true;
                     },
                     result = reset_rx.recv() => {
@@ -342,6 +370,7 @@ impl Allocation {
     //  is then sent on the 5-tuple associated with the allocation.
     async fn packet_handler(&mut self) {
         let five_tuple = self.five_tuple;
+        let owner = Arc::clone(&self.timer_expired);
         let relay_addr = self.relay_addr;
         let relay_socket = Arc::clone(&self.relay_socket);
         let turn_socket = Arc::clone(&self.turn_socket);
@@ -362,10 +391,7 @@ impl Allocation {
                         match result {
                             Ok((n, src_addr)) => (n, src_addr),
                             Err(_) => {
-                                if let Some(allocs) = &allocations.upgrade() {
-                                    let mut allocs = allocs.lock().await;
-                                    allocs.remove(&five_tuple);
-                                }
+                                Self::retire_if_current(&allocations, five_tuple, &owner).await;
                                 break;
                             }
                         }

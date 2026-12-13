@@ -12,6 +12,11 @@ use ring::hmac;
 use crate::error::*;
 
 pub trait AuthHandler {
+    /// Optional listener-wide and per-username allocation limits.
+    fn allocation_limits(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     fn auth_handle(&self, username: &str, realm: &str, src_addr: SocketAddr) -> Result<Vec<u8>>;
 }
 
