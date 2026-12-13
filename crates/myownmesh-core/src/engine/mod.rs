@@ -1355,24 +1355,9 @@ pub(crate) async fn renegotiate_ice(
     let ice_before = session.ice_connection_state();
 
     match session.ice_connection_state() {
-        // Healthy. Unless the caller knows the network just moved
-        // (`force`), leave it alone — and opportunistically settle the
-        // tier back to Steady if a prior restart has since recovered.
+        // Leave a connected path alone. Only inbound traffic confirms
+        // recovery and settles the tier back to Steady.
         RTCIceConnectionState::Connected | RTCIceConnectionState::Completed if !force => {
-            if let Some(peer) = state
-                .peers
-                .get(device_id)
-                .filter(|peer| peer.epoch == session_epoch)
-            {
-                let mut data = peer.state.write();
-                data.ice_disconnected_since = None;
-                if matches!(
-                    data.tier,
-                    ConnectionTier::IceRestart { .. } | ConnectionTier::IceWatchdog { .. }
-                ) {
-                    data.tier = ConnectionTier::Steady;
-                }
-            }
             return;
         }
         // A gather/connectivity check is already in flight — don't
@@ -1475,7 +1460,7 @@ pub(crate) async fn renegotiate_ice(
         }
         if let Err(e) = session.restart_ice().await {
             // Benign when a gather from a previous trigger is still in flight;
-            // the next watchdog poll picks it up once that settles.
+            // the offer can still advertise that gather.
             debug!(peer = %device_id, "restart_ice during renegotiate: {e}");
         }
         // create_offer runs INLINE on the single driver task, so an unbounded
@@ -1484,7 +1469,7 @@ pub(crate) async fn renegotiate_ice(
         // the *initial* offer path is bounded against (see `ensure_peer_session`
         // and `OFFER_BUILD_TIMEOUT_MS`). A network change fans this out across
         // every peer at once, so a stuck offer must cost this one attempt (the
-        // watchdog retries next poll), never the engine. This is the path that
+        // watchdog still verifies it), never the engine. This is the path that
         // froze the bridge's control socket for ~45 s when a USB gadget toggle
         // mis-fired a full network-change fan-out. (restart_ice above is a quick
         // ufrag/pwd flip, not a gather, so it isn't wrapped — and timing it out
@@ -1545,7 +1530,7 @@ pub(crate) async fn renegotiate_ice(
             Ok(Err(e)) => warn!(peer = %device_id, "renegotiate create_offer failed: {e}"),
             Err(_) => warn!(
                 peer = %device_id,
-                "renegotiate create_offer timed out on the driver — retrying next poll"
+                "renegotiate create_offer timed out on the driver — awaiting restart verification"
             ),
         }
     } else {
@@ -2377,7 +2362,6 @@ async fn handle_ice_state_change(
         // links whose channel never came up.
         match ice {
             RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
-                data.ice_disconnected_since = None;
                 // ICE reaching Connected is NOT proof the link carries
                 // traffic — webrtc-rs reports Connected on dead TURN paths
                 // (a network handoff left three peers "Connected" with zero
@@ -2403,16 +2387,7 @@ async fn handle_ice_state_change(
                 false
             }
             RTCIceConnectionState::Disconnected => {
-                // A consent-freshness drop on a previously-live link. Latch
-                // the timestamp + tier so the disconnected-watchdog drives
-                // an in-place `renegotiate_ice` (the data channel survives
-                // a restart). No teardown.
-                if data.ice_disconnected_since.is_none() {
-                    data.ice_disconnected_since = Some(Instant::now());
-                    data.tier = ConnectionTier::IceWatchdog {
-                        since: Instant::now(),
-                    };
-                }
+                data.note_ice_disconnected(Instant::now());
                 false
             }
             RTCIceConnectionState::Failed => {
@@ -2425,7 +2400,7 @@ async fn handle_ice_state_change(
                 // Trust inbound traffic over the ICE state — only escalate when
                 // the path isn't actually carrying anything. The existing
                 // watchdog rechecks Failed if that evidence goes stale.
-                ice_watchdog::failure_actionable(&data, Instant::now())
+                ice_watchdog::restart_due(&data, ice, Instant::now())
             }
             _ => false,
         }
@@ -2885,10 +2860,8 @@ async fn dispatch_inbound_frame(
         data.diag.frames_in += 1;
         // Inbound traffic is the proof a restart actually worked — ICE
         // state isn't (see `handle_ice_state_change`). A frame here
-        // promotes a recovering peer back to Steady and clears the ICE
-        // disconnect marker, so the restart-verify watchdog leaves it
-        // alone. This is the single signal that says "the link is really
-        // carrying frames again."
+        // promotes a recovering peer back to Steady, retiring either
+        // the disconnect watchdog or restart verification.
         if matches!(
             data.tier,
             ConnectionTier::IceWatchdog { .. }
@@ -2896,7 +2869,6 @@ async fn dispatch_inbound_frame(
                 | ConnectionTier::WakeProbe
         ) {
             data.tier = ConnectionTier::Steady;
-            data.ice_disconnected_since = None;
         }
     } else if application {
         // No peer entry means nothing can admit an application frame — drop it.

@@ -6,10 +6,9 @@
 //! Recovery goes through [`super::renegotiate_ice`], which does
 //! `restart_ice()` *and* sends a fresh offer — a bare `restart_ice()`
 //! only re-gathers our own candidates and rotates our ufrag, which the
-//! peer never hears about, so the link can't actually come back. The
-//! watchdog poll re-drives the (single-flighted) renegotiation while a
-//! link stays down; the data channel is preserved across the restart, so
-//! a brief blip never tears it down.
+//! peer never hears about, so the link can't actually come back. Once
+//! the restart is underway, traffic confirmation or the existing rebuild
+//! deadline takes over. Polls cannot restart that deadline.
 
 use std::net::UdpSocket;
 use std::sync::Arc;
@@ -34,14 +33,21 @@ use crate::events::{DiagEntry, DiagLevel, MeshEvent};
 /// user the topology won't ever work without TURN.
 const NO_TURN_DIAG_AFTER_FAILURES: u32 = 3;
 
-/// Failed can fire on a working path, and may never fire a second time.
-/// Use the same evidence on the edge and on each poll. Once we commit a
-/// restart, its traffic-confirmation watchdog owns the deadline.
-pub(super) fn failure_actionable(data: &PeerStateData, now: Instant) -> bool {
-    !matches!(data.tier, ConnectionTier::IceRestart { .. })
-        && !data.last_recv_at.is_some_and(|last| {
+/// Use the same evidence on the failure edge and on each poll. A committed
+/// restart has handed off to traffic verification, in either signaling role.
+pub(super) fn restart_due(data: &PeerStateData, ice: RTCIceConnectionState, now: Instant) -> bool {
+    match (data.tier, ice) {
+        (ConnectionTier::IceRestart { .. }, _) => false,
+        (ConnectionTier::IceWatchdog { since }, RTCIceConnectionState::Disconnected) => {
+            now.saturating_duration_since(since)
+                >= Duration::from_millis(ICE_DISCONNECTED_RESTART_MS)
+        }
+        // Failed can fire on a working path, and may never fire a second time.
+        (_, RTCIceConnectionState::Failed) => !data.last_recv_at.is_some_and(|last| {
             now.saturating_duration_since(last) < Duration::from_millis(HEARTBEAT_TIMEOUT_MS)
-        })
+        }),
+        _ => false,
+    }
 }
 
 /// Periodic poll — checks every active peer's ICE state and
@@ -61,17 +67,7 @@ pub async fn poll_all(state: &Arc<NetworkState>) {
             if !matches!(data.status, PeerStatus::Active | PeerStatus::Shelved) {
                 return None;
             }
-            let due = match ice {
-                RTCIceConnectionState::Failed => failure_actionable(&data, now),
-                RTCIceConnectionState::Disconnected => {
-                    data.ice_disconnected_since.is_some_and(|since| {
-                        now.saturating_duration_since(since)
-                            >= Duration::from_millis(ICE_DISCONNECTED_RESTART_MS)
-                    })
-                }
-                _ => false,
-            };
-            due.then(|| (e.key().clone(), e.value().epoch, ice))
+            restart_due(&data, ice, now).then(|| (e.key().clone(), e.value().epoch, ice))
         })
         .collect();
 
@@ -80,12 +76,7 @@ pub async fn poll_all(state: &Arc<NetworkState>) {
             on_failed(state, &peer_id, epoch).await;
             continue;
         }
-        // Renegotiate (restart_ice + a fresh offer), not a bare
-        // restart_ice — see `engine::renegotiate_ice`. Single-flighted
-        // there, so polling every few seconds while a link stays down
-        // retries the offer without flooding signaling. Not forced: ICE
-        // is genuinely disconnected here, so there's no stale-Connected
-        // state to push past.
+        // A throttled attempt stays in IceWatchdog until it can commit.
         super::renegotiate_ice(
             state,
             &peer_id,
@@ -586,7 +577,11 @@ pub async fn on_failed(state: &Arc<NetworkState>, device_id: &str, epoch: u64) {
             .map(|s| s.ice_connection_state());
         peer.epoch == epoch
             && ice == Some(RTCIceConnectionState::Failed)
-            && failure_actionable(&peer.state.read(), Instant::now())
+            && restart_due(
+                &peer.state.read(),
+                RTCIceConnectionState::Failed,
+                Instant::now(),
+            )
     });
     if !actionable {
         return;
@@ -710,6 +705,24 @@ pub async fn force_ice_restart_all(state: &Arc<NetworkState>) {
 #[cfg(test)]
 mod failure_tests {
     use super::*;
+    use RTCIceConnectionState::{Connected, Disconnected, Failed};
+
+    #[test]
+    fn repeated_disconnects_cannot_slide_either_deadline() {
+        let now = Instant::now();
+        let due = now + Duration::from_millis(ICE_DISCONNECTED_RESTART_MS);
+        let mut peer = PeerStateData::default();
+        peer.note_ice_disconnected(now);
+        assert!(!restart_due(&peer, Disconnected, now));
+        peer.note_ice_disconnected(due);
+        assert!(restart_due(&peer, Disconnected, due));
+        assert!(!restart_due(&peer, Connected, due));
+        peer.tier = ConnectionTier::IceRestart { started: due };
+        let later = due + Duration::from_millis(DATA_CHANNEL_OPEN_TIMEOUT_MS);
+        peer.note_ice_disconnected(later);
+        assert!(!restart_due(&peer, Disconnected, later));
+        assert_eq!(peer.tier, ConnectionTier::IceRestart { started: due });
+    }
 
     #[test]
     fn deferred_failure_follows_the_last_frame_not_the_failure_edge() {
@@ -719,24 +732,26 @@ mod failure_tests {
             last_recv_at: Some(now),
             ..PeerStateData::default()
         };
-        assert!(!failure_actionable(
+        assert!(!restart_due(
             &peer,
+            Failed,
             now + window - Duration::from_millis(1)
         ));
-        assert!(failure_actionable(&peer, now + window));
+        assert!(restart_due(&peer, Failed, now + window));
         peer.last_recv_at = Some(now + window);
-        assert!(!failure_actionable(&peer, now + window));
-        assert!(failure_actionable(&peer, now + window * 2));
+        assert!(!restart_due(&peer, Failed, now + window));
+        assert!(restart_due(&peer, Failed, now + window * 2));
     }
 
     #[test]
     fn failure_does_not_rearm_the_restart_verification_deadline() {
         let now = Instant::now();
         let mut peer = PeerStateData::default();
-        assert!(failure_actionable(&peer, now));
+        assert!(restart_due(&peer, Failed, now));
         peer.tier = ConnectionTier::IceRestart { started: now };
-        assert!(!failure_actionable(
+        assert!(!restart_due(
             &peer,
+            Failed,
             now + Duration::from_millis(DATA_CHANNEL_OPEN_TIMEOUT_MS)
         ));
     }

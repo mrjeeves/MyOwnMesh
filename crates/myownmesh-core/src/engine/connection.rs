@@ -146,7 +146,6 @@ pub struct PeerStateData {
     /// surfaced in `PeerInfo` and folded into the network-wide check in
     /// `heartbeat::tick`. `None` until the first inbound ping.
     pub clock_skew_ms: Option<i64>,
-    pub ice_disconnected_since: Option<Instant>,
     /// When this peer's transport session (the `RTCPeerConnection`) was
     /// created. The single clock for a *connecting* peer: if its data
     /// channel hasn't opened within `DATA_CHANNEL_OPEN_TIMEOUT_MS` of
@@ -224,6 +223,17 @@ pub struct PeerStateData {
 }
 
 impl PeerStateData {
+    /// A disconnect arms the watchdog once. A restart already waiting for
+    /// traffic owns its deadline, even if ICE keeps reporting Disconnected.
+    pub(super) fn note_ice_disconnected(&mut self, now: Instant) {
+        if !matches!(
+            self.tier,
+            ConnectionTier::IceWatchdog { .. } | ConnectionTier::IceRestart { .. }
+        ) {
+            self.tier = ConnectionTier::IceWatchdog { since: now };
+        }
+    }
+
     /// The admission boundary: `true` once this peer has proven its ed25519
     /// identity (`authenticated`) **and** both sides have approved (`Active`,
     /// or `Shelved` — an admitted `Active` peer parked by the topology
@@ -296,7 +306,6 @@ impl Default for PeerStateData {
             rtt_ms: None,
             clock_skew_samples: Vec::new(),
             clock_skew_ms: None,
-            ice_disconnected_since: None,
             session_started_at: None,
             media_reneg_pending: false,
             media_reneg_inflight: false,

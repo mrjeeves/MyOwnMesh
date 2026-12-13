@@ -113,7 +113,7 @@ retained as wire/UI variants but the engine no longer produces them.
 | **2. Wake probe** | Wake event (OS or tick gap > `WAKE_DETECTION_THRESHOLD_MS`) | Ping all peers; any that don't answer within `WAKE_PROBE_DELAY_MS` (1.5 s) are **rebuilt**. | Catches resume-from-sleep where heartbeats were paused. |
 | **2.5. ICE watchdog** | ICE reports `Disconnected` or `Failed` | The state watch checks disconnected peers after `ICE_DISCONNECTED_RESTART_MS` (1 s). Recent inbound traffic defers a failure until the path has been quiet for `HEARTBEAT_TIMEOUT_MS`. | Recheck the live ICE state on each pass. A failed link may never send another state change. An in-flight restart keeps its own confirmation deadline. |
 | **3. ICE restart + traffic-confirm** | Network change (primary IP moved) or ICE failed | `renegotiate_ice` per peer, forced past the stale `Connected` a just-moved interface reports. When ICE reconnects, fire a confirm-ping and wait for **inbound traffic** to prove the path carries frames — `Connected` alone doesn't. Traffic → `Steady`. | Recovers a Wi-Fi↔cellular handoff in place, in seconds. Only the deterministic offerer emits the offer (no glare); single-flighted so the watchdog + network-watch don't flood signaling. |
-| **4. Rebuild** | A restart that reached `Connected` but got no traffic within `RESTART_TRAFFIC_GRACE_MS` (10 s); a session whose data channel never opened within `DATA_CHANNEL_OPEN_TIMEOUT_MS` (30 s); a closed data channel; or inbound silence past the heartbeat. | Drop the peer; discovery builds a fresh `RTCPeerConnection` (fresh DTLS + data channel). On the answerer side, a fresh offer for a stuck-connecting peer rebuilds to align generations. | The in-place restart is fragile across some handoffs (webrtc-rs reports `Connected` on a dead TURN path); a clean rebuild is the reliable fallback. Replaces the old re-handshake / room-rejoin loops. |
+| **4. Rebuild** | The data channel closed, the peer replaced its connection, or the session failed to establish or prove liveness. | Drop the affected session and authenticate a fresh peer connection through the usual offer and answer exchange. | A restart has 30 s to restore connectivity. Once ICE connects, wait up to 10 s for inbound traffic. A repeated disconnect cannot extend either deadline. |
 | **6. Stop + Start** | Signaling / STUN / TURN config edit | Reconcile teardown + fresh start, immediately. | Triggered only by user action — never automatic recovery. |
 
 ### Manual reconnect (the refresh button)
@@ -141,7 +141,7 @@ deliberately narrow and keyed only off reliable signals — never
 webrtc-rs's ICE connection state, which has been observed reporting
 `Failed` / `Disconnected` on links carrying traffic and `Connected` (with
 a "nominated, succeeded" pair) on links whose data channel never opened. A
-peer is torn down and rebuilt by exactly three things:
+peer can require a rebuild for the following reasons.
 
 1. **Connect-timeout** — a session whose **data channel never opened**
    within `DATA_CHANNEL_OPEN_TIMEOUT_MS` of creation. The data-channel
@@ -151,16 +151,19 @@ peer is torn down and rebuilt by exactly three things:
    succeeded-but-not-nominated grace window.
 2. **Data-channel close** — a `DataChannelClosed` / PC-`Closed` event, the
    authoritative transport-dead signal for an *open* peer.
-3. **Inbound silence** — no frame received past the heartbeat grace
-   (zombie clearing), the liveness backstop for an *open* peer.
+3. **Inbound silence** — no frame received past the heartbeat grace or
+   the restart verification deadline. Once the disconnect watchdog starts a
+   restart, it stops issuing offers or nudges for that same disconnect.
+4. **A new remote connection** — a changed DTLS fingerprint on a fresh
+   offer or a correlated answer. A fresh offer also replaces a connection
+   still stuck opening its data channel after the negotiation grace.
 
 Everything else — ICE `Disconnected` / `Failed`, a stale nominated pair —
 only ever *schedules an in-place restart* (`renegotiate_ice`); it never
 tears a peer down on its own.
 
-The one signal *outside* this set that drops a peer is an explicit
-**`Leave`** over signaling (`PeerLeft` → `drop_peer(UserLeft)`): not a
-transport judgement but the peer telling us it's gone. A peer making a
+An explicit **`Leave`** over signaling (`PeerLeft` → `drop_peer(UserLeft)`)
+ends the session intentionally. A peer making a
 deliberate exit (network remove / transport restart / daemon shutdown)
 self-announces a `Leave` — the dual of its presence announce — so the
 others drop it *now* and re-handshake on its next announce, instead of
