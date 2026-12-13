@@ -21,5 +21,8 @@ stun = { workspace = true }
 turn = { workspace = true }
 webrtc-util = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

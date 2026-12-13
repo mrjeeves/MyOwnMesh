@@ -303,6 +303,41 @@ impl TurnServerHandle {
     }
 }
 
+async fn bind_listener(addr: &str) -> std::io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(addr).await?;
+    // Winsock reports an ICMP port-unreachable for a departed client on
+    // the next recv_from. The TURN server treats any read error as fatal
+    // to the shared listener. Suppress only that per-destination notice
+    // here, leaving client sockets and individual relay allocations alone.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET_ERROR};
+
+        let report_resets = 0i32;
+        let mut returned = 0;
+        // SAFETY: the socket and both buffers live through this synchronous
+        // call. No output buffer or asynchronous completion is requested.
+        let result = unsafe {
+            WSAIoctl(
+                socket.as_raw_socket() as _,
+                SIO_UDP_CONNRESET,
+                std::ptr::from_ref(&report_resets).cast(),
+                std::mem::size_of_val(&report_resets) as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if result == SOCKET_ERROR {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(socket)
+}
+
 impl TurnServer {
     /// Bind a UDP listener and start the TURN server. Fails fast on
     /// misconfiguration (no credentials, or a wildcard bind with no
@@ -318,7 +353,7 @@ impl TurnServer {
 
         let bind_addr = format!("{}:{}", config.bind, config.port);
         let conn = Arc::new(
-            UdpSocket::bind(&bind_addr)
+            bind_listener(&bind_addr)
                 .await
                 .map_err(|e| Error::Bind(bind_addr.clone(), e))?,
         );
@@ -701,10 +736,33 @@ mod tests {
         assert!(handler.auth_handle("mallory", "myownmesh", src).is_err());
     }
 
-    // Proves the server actually serves on the wire: a real TURN client
-    // sends a STUN Binding request through the TURN listener and gets a
-    // reflexive address back. (A TURN server answers Binding requests as
-    // part of being a TURN server.)
+    #[tokio::test]
+    async fn departed_client_does_not_break_the_shared_udp_listener() {
+        let listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let live = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let departed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let gone = departed.local_addr().unwrap();
+        drop(departed);
+        listener.send_to(b"late reply", gone).await.unwrap();
+        let mut buf = [0; 32];
+        // Give loopback time to report the missing destination before the
+        // next request. A listener that exits on reset loses all clients.
+        let (request, received) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                live.send_to(b"next request", listener.local_addr().unwrap())
+                    .await
+            },
+            tokio::time::timeout(Duration::from_secs(3), listener.recv_from(&mut buf)),
+        );
+        let (len, sender) = received.unwrap().unwrap();
+        assert_eq!(len, request.unwrap());
+        assert_eq!(sender, live.local_addr().unwrap());
+        assert_eq!(&buf[..len], b"next request");
+    }
+
+    // A real TURN client sends a STUN Binding request through the TURN
+    // listener and gets a reflexive address back.
     #[tokio::test]
     async fn answers_binding_request_through_turn_listener() {
         use turn::client::{Client, ClientConfig};
