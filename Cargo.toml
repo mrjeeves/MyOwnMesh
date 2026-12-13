@@ -18,8 +18,8 @@ authors = ["Chris Paul"]
 repository = "https://github.com/mrjeeves/MyOwnMesh"
 description = "Pure-Rust peer-to-peer mesh networking on webrtc-rs."
 
-# Diagnostic branch: narrow fixes to NACK repair and an opt-in real UDP
-# socket configuration hook. Dependency versions remain unchanged.
+# Share the server's TURN library with the WebRTC client in workspace builds.
+# The other patches cover NACK repair and the real UDP socket hook.
 [patch.crates-io]
 turn = { path = "vendor/turn" }
 interceptor = { path = "vendor/interceptor" }
@@ -44,13 +44,12 @@ pin-project-lite = "0.2"
 # WebRTC transport
 webrtc = "0.13"
 
-# Self-hosted STUN / TURN servers. Versions are pinned to the webrtc-rs
-# 0.13 ecosystem so they share the `webrtc-util` Conn trait the
-# transport already links — promoting them to direct deps adds no new
-# tree, they're already transitive deps of `webrtc`.
+# Self-hosted STUN / TURN servers share the webrtc-rs 0.13 Conn trait.
 stun = "0.8"
-turn = "0.10"
 webrtc-util = "0.11"
+# Cargo ignores dependency workspaces' [patch] tables. The server must
+# always use our ownership and quota implementation, even in embedders.
+turn = { path = "vendor/turn" }
 
 # WebSocket (Nostr signaling)
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
