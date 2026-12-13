@@ -4,28 +4,30 @@ This guide walks through depending on `myownmesh-core` from your own
 app: identity, joining a network, typed channels, RPC, and clean
 shutdown.
 
-If you just want a daemon to run on the box, install the binary
-instead: `cargo install --path crates/myownmesh` then
-`myownmesh serve`.
+For a headless install, [download the daemon](https://github.com/mrjeeves/MyOwnMesh/releases/tag/v0.4.0) for your
+platform and run `myownmesh serve`.
 
 ## 1. Dependencies
 
-The library crates aren't on crates.io yet — pin them to a release
-tag via git:
+Add the dependencies to your application’s `Cargo.toml` and the patch table
+to your workspace root. In a standalone app both belong in one file.
 
 ```toml
 [dependencies]
-myownmesh-core      = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.3.3" }
-myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.3.3" }  # only if you want the Nostr driver
+myownmesh-core      = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }  # for the LocalBroker example below
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+
+[patch.crates-io]
+interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
 ```
 
-`tag = "v0.3.3"` gets reproducible builds; switch to
-`branch = "main"` if you're tracking the latest work. Both crates
-resolve out of the same checkout because cargo dedupes git deps by
-URL. See [`../RELEASE.md`](../RELEASE.md) for the published-artifact
-catalogue.
+Keep the Git tags in sync when upgrading. The core uses both WebRTC patches.
+See the [README](../README.md#3-embed-in-your-rust-app-library) for a standalone example.
 
 ## 2. Open the mesh
 
@@ -47,30 +49,24 @@ your app can hold one.
 ## 3. Join a network
 
 ```rust
-use myownmesh_core::{NetworkConfig, TopologyMode};
+use myownmesh_core::NetworkConfig;
 
-let net = mesh.join(NetworkConfig {
-    id: "home".into(),                          // local config record id
-    network_id: "my-cool-mesh".into(),          // wire-level rendezvous handle
-    label: "Home mesh".into(),
-    kind: Default::default(),                   // Open governance
-    topology: TopologyMode::default(),          // Ring
-    signaling: Default::default(),
-    stun_servers: Default::default(),
-    turn_servers: Default::default(),
-    roster_path: None,
-    auto_approve: false,
-}).await?;
+let mut config = NetworkConfig::from_network_id("home", "my-cool-mesh");
+config.label = "Home mesh".into();
+let net = mesh.join(config).await?;
 ```
 
-Then attach a signaling driver. For production, use Nostr:
+Starting in v0.4.0, upgraded peers automatically negotiate [hybrid TLS](../CONNECTION-ENGINE.md#hybrid-data-channel-protection)
+for mesh data. Older peers can still connect using classical DTLS. To refuse
+those links, set `config.require_hybrid = true;` before calling `mesh.join`.
+
+Attach the configured signaling drivers and keep their handles alive.
 
 ```rust
-let nostr_handle = myownmesh_core::engine::attach_nostr(&net.state());
+let _signaling = myownmesh_core::engine::attach_signaling(&net.state());
 ```
 
-For in-process testing (single-process app with multiple
-`MeshHandle`s), use the local broker:
+For an in-process test, attach a shared local broker instead.
 
 ```rust
 use myownmesh_signaling::local::LocalBroker;

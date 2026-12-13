@@ -6,7 +6,7 @@ in-process-only doesn't pay for the Nostr / WebSocket dependency
 stack.
 
 ```toml
-myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.3.3" }
+myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
 ```
 
 ## What's in here
