@@ -1562,7 +1562,7 @@ impl NetworkState {
     pub async fn shutdown(&self) {
         // Break the NetworkState -> RpcInner -> NetworkState cycle.
         if let Some(rpc) = self.rpc.write().take() {
-            rpc.pending.clear();
+            rpc.interrupt(None);
         }
         for peer in self.peers.iter() {
             peer.retired.cancel();

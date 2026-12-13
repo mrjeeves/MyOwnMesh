@@ -208,12 +208,11 @@ impl ClientRegistry {
     /// subscriptions, and any pending inbound RPCs that were
     /// keyed against this client.
     ///
-    /// Pending inbound RPCs are *not* keyed by client (any
-    /// client may answer any id), so we don't have to scan them
-    /// here — they'll be reaped naturally if no `RpcRespond`
-    /// ever lands and the peer side hits its own timeout.
+    /// Requests may still be answered by another client. Retain live
+    /// receivers and discard registrations the engine has retired.
     pub fn unregister(&self, id: ClientId) -> Option<Arc<ClientHandle>> {
         let (_, handle) = self.inner.clients.remove(&id)?;
+        self.reap_closed_inbound();
         // Drop method claims this client owned. Note: we don't
         // tear down the synthetic handler on the engine — a
         // future claimant might re-take the same method
@@ -438,7 +437,21 @@ impl ClientRegistry {
             .unwrap_or_default()
     }
 
+    fn reap_closed_inbound(&self) {
+        if !self.inner.pending_inbound.is_empty() {
+            self.inner
+                .pending_inbound
+                .retain(|_, pending| match pending {
+                    PendingInbound::Single(tx) => !tx.is_closed(),
+                    PendingInbound::Stream(tx) => !tx.is_closed(),
+                });
+        }
+    }
+
     pub fn put_pending_inbound(&self, request_id: String, entry: PendingInbound) {
+        // A peer retirement drops the engine receiver even if the IPC
+        // client never replies. Reuse registration as the cleanup point.
+        self.reap_closed_inbound();
         self.inner.pending_inbound.insert(request_id, entry);
     }
 
@@ -628,6 +641,22 @@ mod tests {
 
         assert!(!reg.unsubscribe_channel(&key, b.id));
         assert!(reg.unsubscribe_channel(&key, a.id));
+    }
+
+    #[tokio::test]
+    async fn new_calls_reclaim_retired_inbound_receivers() {
+        let reg = ClientRegistry::new();
+        let (single, rx) = oneshot::channel();
+        let (stream, chunks) = mpsc::channel(1);
+        reg.put_pending_inbound("a".into(), PendingInbound::Single(single));
+        reg.put_pending_inbound("b".into(), PendingInbound::Stream(stream));
+        assert_eq!(reg.inner.pending_inbound.len(), 2);
+        drop(rx);
+        drop(chunks);
+        let (tx, _live) = oneshot::channel();
+        reg.put_pending_inbound("c".into(), PendingInbound::Single(tx));
+        assert_eq!(reg.inner.pending_inbound.len(), 1);
+        assert!(reg.take_pending_inbound("c").is_some());
     }
 
     #[tokio::test]

@@ -3066,9 +3066,10 @@ async fn on_rpc_request(state: &Arc<NetworkState>, device_id: &str, req: RpcRequ
                     }
                 };
                 let mut seq = 0u64;
+                let mut error = None;
                 while let Some(payload) = rx.recv().await {
                     seq += 1;
-                    let _ = send_on_epoch(
+                    if send_on_epoch(
                         &state,
                         &device_id,
                         &MeshMessage::RpcStreamChunk(RpcStreamChunkMessage {
@@ -3078,15 +3079,17 @@ async fn on_rpc_request(state: &Arc<NetworkState>, device_id: &str, req: RpcRequ
                         }),
                         Some(epoch),
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        error = Some("RPC stream chunk could not be delivered".into());
+                        break;
+                    }
                 }
                 let _ = send_on_epoch(
                     &state,
                     &device_id,
-                    &MeshMessage::RpcStreamEnd(RpcStreamEndMessage {
-                        request_id,
-                        error: None,
-                    }),
+                    &MeshMessage::RpcStreamEnd(RpcStreamEndMessage { request_id, error }),
                     Some(epoch),
                 )
                 .await;
@@ -3100,20 +3103,30 @@ async fn on_rpc_response(state: &Arc<NetworkState>, device_id: &str, resp: RpcRe
         Some(r) => r,
         None => return,
     };
-    let Some((_, entry)) = rpc.pending.remove_if(&resp.request_id, |_, call| {
-        call.peer == device_id && matches!(call.entry, crate::rpc::PendingEntry::Single(_))
+    use crate::rpc::PendingEntry;
+    // Older peers can return an ordinary RPC error for a streaming
+    // request rejected before the handler starts (e.g. unknown method).
+    let Some((_, call)) = rpc.pending.remove_if(&resp.request_id, |_, call| {
+        call.peer == device_id
+            && (resp.error.is_some() || matches!(call.entry, PendingEntry::Single(_)))
     }) else {
         return;
     };
-    if let crate::rpc::PendingEntry::Single(tx) = entry.entry {
-        let result = if let Some(err) = resp.error {
-            Err(err)
-        } else {
-            Ok(crate::rpc::RpcResponse {
-                body: resp.ok.unwrap_or(serde_json::Value::Null),
-            })
-        };
-        let _ = tx.send(result);
+    match call.entry {
+        PendingEntry::Single(tx) => {
+            let result = match resp.error {
+                Some(error) => Err(error),
+                None => Ok(crate::rpc::RpcResponse {
+                    body: resp.ok.unwrap_or(serde_json::Value::Null),
+                }),
+            };
+            let _ = tx.send(result);
+        }
+        PendingEntry::Stream(tx) => {
+            if let Some(error) = resp.error {
+                let _ = tx.send(Err(error));
+            }
+        }
     }
 }
 
@@ -3636,7 +3649,7 @@ async fn drop_peer_inner(
         if let Some(rpc) = state.rpc.read().as_ref() {
             // RPCs carry no replay contract. Only reliable outboxes
             // survive a transport rebuild.
-            rpc.pending.retain(|_, call| call.peer != device_id);
+            rpc.interrupt(Some(device_id));
         }
         state.clear_deferred_ice_restart(device_id);
         let session = peer.session.lock().clone();
@@ -3843,6 +3856,29 @@ mod tests {
         assert_eq!(state.traffic_snapshot().rpc_pending, 1);
         on_rpc_response(&state, "alice", response()).await;
         assert_eq!(rx.await.unwrap().unwrap().body, 42);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rpc.inner.pending.insert(
+            "request".into(),
+            PendingCall {
+                peer: "alice".into(),
+                entry: PendingEntry::Stream(tx),
+            },
+        );
+        on_rpc_response(&state, "alice", response()).await;
+        assert!(!rx.is_closed());
+        on_rpc_response(
+            &state,
+            "alice",
+            RpcResponseMessage {
+                request_id: "request".into(),
+                ok: None,
+                error: Some("unknown method".into()),
+            },
+        )
+        .await;
+        assert_eq!(rx.try_recv().unwrap().unwrap_err(), "unknown method");
+        assert!(rx.is_closed());
         state.shutdown().await;
     }
 

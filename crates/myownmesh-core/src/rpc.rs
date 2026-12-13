@@ -155,6 +155,21 @@ impl RpcInner {
         }
     }
 
+    /// End a peer's outstanding calls, or all calls at network shutdown.
+    /// Closing a oneshot signals NetworkDown. For streams bare EOF means
+    /// success, so the receiver must see an error before its sender drops.
+    pub(crate) fn interrupt(&self, peer: Option<&str>) {
+        self.pending.retain(|_, call| {
+            if peer.is_some_and(|id| id != call.peer) {
+                return true;
+            }
+            if let PendingEntry::Stream(tx) = &call.entry {
+                let _ = tx.send(Err("RPC stream interrupted by disconnect".into()));
+            }
+            false
+        });
+    }
+
     pub(crate) fn reap_closed(&self) {
         if !self.pending.is_empty() {
             self.pending.retain(|_, call| match &call.entry {
@@ -359,6 +374,25 @@ pub fn methods_snapshot(rpc: &Rpc) -> HashMap<String, ()> {
 mod lifetime_tests {
     use super::*;
     use crate::engine::build_test_state;
+
+    #[tokio::test]
+    async fn disconnect_ends_only_affected_stream_with_error_before_eof() {
+        let state = build_test_state("rpc-stream-interruption");
+        let rpc = Rpc::attach(&state);
+        let (a, mut first) = mpsc::unbounded_channel();
+        let (b, mut second) = mpsc::unbounded_channel();
+        a.send(Ok(42.into())).unwrap();
+        let _a = rpc.inner.register("a", "first", PendingEntry::Stream(a));
+        let _b = rpc.inner.register("b", "second", PendingEntry::Stream(b));
+        rpc.inner.interrupt(Some("a"));
+        assert_eq!(first.try_recv().unwrap().unwrap(), 42);
+        assert!(first.try_recv().unwrap().is_err());
+        assert!(first.is_closed());
+        assert!(!second.is_closed());
+        state.shutdown().await;
+        assert!(second.try_recv().unwrap().is_err());
+        assert!(second.is_closed());
+    }
 
     #[tokio::test]
     async fn cancellation_stream_drop_and_shutdown_release_registrations() {

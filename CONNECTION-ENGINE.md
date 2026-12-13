@@ -116,7 +116,8 @@ deadlines. Both counters start at zero on network join.
 
 `rpc_pending` counts outgoing RPCs and streams on the network. A call
 belongs to its original peer. Losing that connection ends the call and
-cancels its inbound handlers. Callers decide whether a new call is safe.
+cancels its inbound handlers. Interrupted streams return an error before
+EOF. Callers decide whether a new call is safe.
 A dropped stream receiver is reclaimed on the existing state-watch tick.
 
 ## The recovery ladder
