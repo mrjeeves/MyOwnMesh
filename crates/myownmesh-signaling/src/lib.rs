@@ -23,6 +23,21 @@ pub mod nostr;
 pub mod server;
 pub mod upstream;
 
+/// Explicit provider for WebSocket signaling and TURN/TLS. Embedders may
+/// enable several rustls providers, so implicit selection can panic.
+pub fn relay_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    std::sync::Arc::new(
+        rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    )
+}
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 

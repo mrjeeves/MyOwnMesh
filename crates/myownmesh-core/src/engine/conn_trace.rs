@@ -248,7 +248,7 @@ impl ConnTracer {
                     ice_state: ice_state.clone(),
                     pc_state: pc_state.clone(),
                     pair_class: data.selected_pair.as_ref().map(classify_pair),
-                    authenticated: data.authenticated,
+                    authenticated: data.handshake.authenticated(),
                     local_shelved: data.local_shelved,
                     remote_shelved: data.remote_shelved,
                 };

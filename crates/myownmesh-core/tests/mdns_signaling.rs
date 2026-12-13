@@ -42,6 +42,7 @@ fn network_config(id: &str, network_id: &str, signaling: SignalingConfig) -> Net
         roster_path: None,
         pinned_peers: Vec::new(),
         auto_approve: true,
+        require_hybrid: false,
     }
 }
 

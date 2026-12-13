@@ -394,6 +394,12 @@ impl Transport {
     /// interceptors. The webrtc-rs defaults cover everything we
     /// need for data-channel-only operation.
     pub fn new() -> Result<Self> {
+        // webrtc-dtls builds its verifier with the process default. Rustls
+        // can't infer one with ring and AWS-LC both compiled in. Preserve
+        // an embedder's choice, otherwise retain WebRTC's previous provider.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
         let mut media_engine = MediaEngine::default();
         media_engine
             .register_default_codecs()
@@ -1571,6 +1577,43 @@ pub struct PeerSession {
     role: Role,
 }
 
+/// A TLS record consumes a sequence number before SCTP accepts it. Losing
+/// such a write (including future cancellation) invalidates this session.
+/// Reuse the epoch-tagged DataChannelClosed path for recovery and replay.
+struct PendingTlsWrite<'a> {
+    events: &'a mpsc::UnboundedSender<TransportEvent>,
+    slot: &'a mut Option<super::hybrid::HybridChannel>,
+    channel: Option<super::hybrid::HybridChannel>,
+}
+
+impl<'a> PendingTlsWrite<'a> {
+    fn start(
+        events: &'a mpsc::UnboundedSender<TransportEvent>,
+        slot: &'a mut Option<super::hybrid::HybridChannel>,
+    ) -> Result<Self> {
+        let channel = slot
+            .take()
+            .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
+        Ok(Self {
+            events,
+            slot,
+            channel: Some(channel),
+        })
+    }
+
+    fn commit(mut self) {
+        *self.slot = self.channel.take();
+    }
+}
+
+impl Drop for PendingTlsWrite<'_> {
+    fn drop(&mut self) {
+        if self.channel.is_some() {
+            let _ = self.events.send(TransportEvent::DataChannelClosed);
+        }
+    }
+}
+
 impl PeerSession {
     pub fn role(&self) -> Role {
         self.role
@@ -1811,8 +1854,14 @@ impl PeerSession {
         let Some(hybrid) = self.hybrid.get() else {
             return self.send_bootstrap(payload).await;
         };
-        if payload.is_empty() || payload.len() > super::hybrid::MAX_FRAME {
-            return Err(Error::Transport("invalid hybrid data frame size".into()));
+        if payload.len() > super::hybrid::MAX_FRAME {
+            return Err(Error::FrameTooLarge {
+                size: payload.len(),
+                limit: super::hybrid::MAX_FRAME,
+            });
+        }
+        if payload.is_empty() {
+            return Err(Error::Transport("empty hybrid data frame".into()));
         }
         let mut slot = hybrid.lock().await;
         if slot
@@ -1823,13 +1872,24 @@ impl PeerSession {
                 "hybrid handshake still in progress".into(),
             ));
         }
-        let mut channel = slot
-            .take()
-            .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
-        let packet = channel.seal(&payload)?;
-        let n = self.send_bootstrap(packet).await?;
-        *slot = Some(channel);
+        let mut write = PendingTlsWrite::start(&self.events_tx, &mut slot)?;
+        let packet = write.channel.as_mut().unwrap().seal(&payload)?;
+        let n = self.send_records(packet).await?;
+        write.commit();
         Ok(n)
+    }
+
+    async fn send_records(&self, mut wire: Bytes) -> Result<usize> {
+        use super::hybrid::{MAX_PACKET, PREFIX};
+        // The common single-packet case reuses the buffer from rustls.
+        // The TLS lock spans all fragments so concurrent writers cannot interleave.
+        let first = wire.split_to(wire.len().min(MAX_PACKET));
+        let mut sent = self.send_bootstrap(first).await?;
+        for fragment in wire.chunks(MAX_PACKET - PREFIX.len()) {
+            let packet = Bytes::from([PREFIX, fragment].concat());
+            sent += self.send_bootstrap(packet).await?;
+        }
+        Ok(sent)
     }
 
     pub(crate) async fn begin_hybrid(
@@ -1848,7 +1908,7 @@ impl PeerSession {
             .take()
             .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
         if let Some(flight) = channel.flush()? {
-            self.send_bootstrap(flight).await?;
+            self.send_records(flight).await?;
         }
         *slot = Some(channel);
         Ok(())
@@ -1865,13 +1925,19 @@ impl PeerSession {
             .ok_or_else(|| Error::Transport("hybrid channel closed".into()))?;
         let received = channel.receive(records)?;
         if let Some(reply) = received.reply {
-            self.send_bootstrap(reply).await?;
+            self.send_records(reply).await?;
         }
         *slot = Some(channel);
         Ok((received.completed, received.payload))
     }
 
     pub(crate) async fn send_bootstrap(&self, payload: Bytes) -> Result<usize> {
+        if payload.len() > super::hybrid::MAX_PACKET {
+            return Err(Error::FrameTooLarge {
+                size: payload.len(),
+                limit: super::hybrid::MAX_PACKET,
+            });
+        }
         let dc = self.data_channel.lock().await;
         let dc = dc
             .as_ref()
@@ -2328,6 +2394,34 @@ impl PeerSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_tls_write_closes_only_the_affected_session() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let peer = data_encoding::BASE32_NOPAD.encode(key.verifying_key().as_bytes());
+        let mut slot = Some(super::super::hybrid::HybridChannel::new(&key, &peer, true).unwrap());
+        PendingTlsWrite::start(&events, &mut slot).unwrap().commit();
+        assert!(slot.is_some() && rx.try_recv().is_err());
+
+        let interrupted = async {
+            let write = PendingTlsWrite::start(&events, &mut slot).unwrap();
+            std::future::pending::<()>().await;
+            write.commit();
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), interrupted)
+                .await
+                .is_err()
+        );
+        assert!(slot.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TransportEvent::DataChannelClosed)
+        ));
+        assert!(PendingTlsWrite::start(&events, &mut slot).is_err());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn nack_window_covers_the_shaped_game_burst_before_feedback() {

@@ -67,6 +67,28 @@ The negotiated state is visible in the peer details and
 `myownmesh ctl peers <network>`. Native audio and video on RTP still
 use classical DTLS-SRTP, and Ed25519 still authenticates device identity.
 
+Compatibility is the default. To accept only hybrid data links, enable
+**Require hybrid TLS for data** for the local network (`require_hybrid`).
+Changing the setting restarts that network so all links renegotiate.
+An older client can still join a compatible network using classical
+DTLS. A failed upgrade never retries as classical on the same link.
+TURN forwards the encrypted connection intact. When a mesh node forwards
+messages between peers, protection applies separately to each link.
+
+Each TLS application message starts with a four-byte big-endian length.
+The sender splits the encrypted stream into ordered data-channel messages
+of at most 65,535 bytes including the record prefix. Hybrid links accept
+serialized mesh frames up to 16 MiB. Classical links retain the single
+data-channel message limit. Oversize sends fail before writing. Traffic
+counters on both sides measure serialized mesh bytes before encryption.
+
+The existing handshake watchdog covers both proof exchange and TLS.
+Approval and application traffic wait for the selected protection.
+Eviction stops application access immediately, even while the signed
+denial drains. A cancelled encrypted write retires that session through
+the existing transport-close path. Reliable traffic can replay after
+reconnection. Failed verification ends the handshake without replay.
+
 To verify a relay path, start the test daemon with
 `MYOWNMESH_ICE_RELAY_ONLY=1` and a working TURN configuration. Check that
 the selected ICE pair has a relay candidate and that the peer reports

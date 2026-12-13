@@ -31,6 +31,7 @@ fn cfg(label: &str, auto_approve: bool) -> NetworkConfig {
         roster_path: None,
         pinned_peers: Vec::new(),
         auto_approve,
+        require_hybrid: false,
     }
 }
 

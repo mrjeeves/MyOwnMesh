@@ -29,9 +29,7 @@ pin-project-lite = { workspace = true }
 webrtc = { workspace = true }
 socket2 = "0.6"
 tokio-rustls = { workspace = true }
-rustls = { workspace = true }
-rustls-pq-addon = { workspace = true }
-webpki-roots = { workspace = true }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 
 dashmap = { workspace = true }
 parking_lot = { workspace = true }

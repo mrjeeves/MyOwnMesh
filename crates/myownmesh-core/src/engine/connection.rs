@@ -45,15 +45,49 @@ pub enum PeerStatus {
     Error,
 }
 
+/// One progression per WebRTC session. Either half of the signed exchange
+/// may arrive first. Only the two established states can reach approval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Handshake {
+    #[default]
+    Waiting,
+    ResponseSent,
+    ProofVerified {
+        hybrid: bool,
+    },
+    NegotiatingHybrid,
+    Classical,
+    Hybrid,
+    Closing,
+}
+
+impl Handshake {
+    pub fn protection(self) -> Option<DataProtection> {
+        match self {
+            Self::Classical => Some(DataProtection::ClassicalDtls),
+            Self::Hybrid => Some(DataProtection::HybridTls),
+            Self::NegotiatingHybrid => Some(DataProtection::NegotiatingHybrid),
+            _ => None,
+        }
+    }
+
+    pub fn authenticated(self) -> bool {
+        matches!(self, Self::Classical | Self::Hybrid)
+    }
+
+    pub fn exchanging(self) -> bool {
+        matches!(
+            self,
+            Self::Waiting | Self::ResponseSent | Self::ProofVerified { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerStateData {
     pub status: PeerStatus,
     pub tier: ConnectionTier,
-    pub authenticated: bool,
-    pub data_protection: Option<DataProtection>,
-    pub auth_response_sent: bool,
-    /// Whether the verified response carried the extra hybrid proof.
-    pub verified_hybrid_offer: Option<bool>,
+    pub(crate) handshake: Handshake,
     /// Features the peer advertised in its `hello` (see
     /// `protocol::features`). Empty until the hello lands — and empty
     /// forever for a pre-features build, which is exactly the "assume
@@ -200,7 +234,8 @@ impl PeerStateData {
     /// depth — even if some path reached `Active` without authenticating, no
     /// traffic flows.
     pub fn is_admitted(&self) -> bool {
-        self.authenticated && matches!(self.status, PeerStatus::Active | PeerStatus::Shelved)
+        self.handshake.authenticated()
+            && matches!(self.status, PeerStatus::Active | PeerStatus::Shelved)
     }
 
     pub(crate) fn begin_local_gather(&mut self) {
@@ -238,10 +273,7 @@ impl Default for PeerStateData {
         Self {
             status: PeerStatus::Sighted,
             tier: ConnectionTier::Steady,
-            authenticated: false,
-            data_protection: None,
-            auth_response_sent: false,
-            verified_hybrid_offer: None,
+            handshake: Handshake::Waiting,
             features: Vec::new(),
             local_approve_sent: false,
             remote_approve_seen: false,

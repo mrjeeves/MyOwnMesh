@@ -129,6 +129,7 @@ export interface NetworkConfigInput {
   turn_servers?: TurnServer[];
   roster_path?: string | null;
   auto_approve?: boolean;
+  require_hybrid?: boolean;
 }
 
 // ---- mesh config (read-only shape from ConfigShow) -------------------

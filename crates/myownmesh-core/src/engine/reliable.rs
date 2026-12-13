@@ -43,7 +43,6 @@ use tracing::{debug, trace, warn};
 use crate::error::{Error, Result};
 use crate::protocol::{features, MeshMessage};
 
-use super::connection::PeerStatus;
 use super::state::NetworkState;
 
 /// Default time an entry may wait for acknowledged delivery before its
@@ -146,8 +145,7 @@ pub(crate) async fn enqueue(
 fn link_ready(state: &Arc<NetworkState>, peer: &str) -> Option<bool> {
     let entry = state.peers.get(peer)?;
     let data = entry.state.read();
-    let up =
-        matches!(data.status, PeerStatus::Active | PeerStatus::Shelved) && data.data_channel_open;
+    let up = data.is_admitted() && data.data_channel_open;
     if !up {
         return None;
     }
@@ -217,6 +215,17 @@ pub(crate) async fn flush_peer(state: &Arc<NetworkState>, peer: &str) {
                     if let Some(pos) = outbox.entries.iter().position(|p| p.seq == seq) {
                         if let Some(reply) = outbox.entries.remove(pos).and_then(|p| p.reply) {
                             let _ = reply.send(Ok(()));
+                        }
+                    }
+                }
+            }
+            Err(e @ Error::FrameTooLarge { .. }) => {
+                // A permanent size error must never block later sequence numbers.
+                let mut out = state.reliable_out.lock();
+                if let Some(outbox) = out.get_mut(peer) {
+                    if let Some(pos) = outbox.entries.iter().position(|p| p.seq == seq) {
+                        if let Some(reply) = outbox.entries.remove(pos).and_then(|p| p.reply) {
+                            let _ = reply.send(Err(e));
                         }
                     }
                 }

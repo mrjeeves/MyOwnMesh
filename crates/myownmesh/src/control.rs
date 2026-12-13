@@ -2045,8 +2045,8 @@ async fn network_update(state: &Arc<ControlState>, config: NetworkConfig) -> Res
         )
     };
     // Name the path taken so a config-driven flap is greppable: a hot-apply
-    // keeps every live peer; a restart drops them. Only network_id/signaling
-    // force the restart now (STUN/TURN are hot — see `reconcile`).
+    // keeps live peers. Network ID, signaling and hybrid policy changes
+    // require a restart. STUN and TURN settings can update in place.
     info!(
         network = %config.network_id,
         needs_restart,

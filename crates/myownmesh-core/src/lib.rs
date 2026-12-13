@@ -28,6 +28,7 @@
 //!     roster_path: None,
 //!     pinned_peers: Vec::new(),
 //!     auto_approve: false,
+//!     require_hybrid: false,
 //! }).await?;
 //!
 //! // Attach a signaling driver.

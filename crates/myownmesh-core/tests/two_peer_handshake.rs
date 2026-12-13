@@ -26,6 +26,7 @@ fn fresh_network(id: &str) -> NetworkConfig {
         roster_path: None,
         pinned_peers: Vec::new(),
         auto_approve: true,
+        require_hybrid: false,
     }
 }
 
@@ -52,6 +53,7 @@ async fn two_peers_handshake_and_exchange_channel_message() {
     let mut bob_cfg = fresh_network("bob");
     // Both peers join the same wire-level network.
     alice_cfg.network_id = "two-peer-handshake".into();
+    alice_cfg.require_hybrid = true;
     bob_cfg.network_id = "two-peer-handshake".into();
 
     let (alice_state, _alice_driver) =
@@ -109,6 +111,43 @@ async fn two_peers_handshake_and_exchange_channel_message() {
     };
     assert_eq!(msg.from, alice_id.public_id());
     assert_eq!(msg.body, "hello from alice");
+
+    // Exercise the SCTP limit on the real ordered channel. A legal mesh
+    // frame can span many RTC messages, including the length and TLS overhead.
+    for bytes in [40 * 1024, 65_535, 65_536, 256 * 1024] {
+        let payload = "a".repeat(bytes);
+        alice_chan
+            .send_to(bob_id.public_id(), &payload)
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(10), bob_sub.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.body.len(), payload.len());
+        assert!(received.body == payload);
+    }
+
+    let oversized = "x".repeat(16 * 1024 * 1024);
+    assert!(alice_chan
+        .send_to(bob_id.public_id(), &oversized)
+        .await
+        .is_err());
+    assert!(alice_chan
+        .send_to_acked(bob_id.public_id(), &oversized, None)
+        .await
+        .is_err());
+    alice_chan
+        .send_to_acked(bob_id.public_id(), &"still open".into(), None)
+        .await
+        .unwrap();
+    let after = tokio::time::timeout(Duration::from_secs(5), bob_sub.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.body, "still open");
 
     // Reverse direction.
     let mut alice_sub = alice_chan.subscribe();

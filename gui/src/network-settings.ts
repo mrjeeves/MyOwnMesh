@@ -169,6 +169,7 @@ export function buildNetworkConfig(args: {
   stunUrls: string[];
   turnEntries: TurnEntry[];
   autoApprove?: boolean;
+  requireHybrid?: boolean;
 }): NetworkConfigInput {
   return {
     id: args.id ?? newNetworkInternalId(),
@@ -188,6 +189,7 @@ export function buildNetworkConfig(args: {
         }))
       : undefined,
     auto_approve: args.autoApprove,
+    require_hybrid: args.requireHybrid,
   };
 }
 

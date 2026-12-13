@@ -540,6 +540,7 @@ async fn run_relay(
     // current generation as seen so a stale value from before this
     // task started can't fire a spurious immediate reconnect.
     let mut force_rx = shared.force_reconnect.subscribe();
+    let tls = tokio_tungstenite::Connector::Rustls(crate::relay_tls_config());
     force_rx.borrow_and_update();
     // Include the room in the jitter seed. One process may have several
     // networks on the same relay; device-only jitter gives every one of them
@@ -549,7 +550,9 @@ async fn run_relay(
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        match tokio_tungstenite::connect_async(&url).await {
+        match tokio_tungstenite::connect_async_tls_with_config(&url, None, false, Some(tls.clone()))
+            .await
+        {
             Ok((stream, _)) => {
                 let report = run_relay_session(
                     &url,

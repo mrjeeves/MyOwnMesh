@@ -128,22 +128,9 @@ pub const OFFER_BUILD_TIMEOUT_MS: u64 = 10_000;
 /// commands between passes even when a peer trips both reads in one tick.
 pub const ICE_INTROSPECT_TIMEOUT_MS: u64 = 1_000;
 
-/// How long a **control-message send to one peer** (`send_to_peer` →
-/// `PeerSession::send` — an engine ping / shelve-unshelve / roster frame over
-/// the data channel) may take before the engine abandons it. Like the offer
-/// build and the ICE stats reads this runs INLINE on the driver task — reachable
-/// on the shared loop via `heartbeat::tick` → `send_ping` and via the
-/// state-watch tick's `drop_peer` → `reevaluate_topology` → `send_shelve_unshelve`
-/// — so a data-channel send that parks on a slow core mid-gather can wedge the
-/// whole driver, the same class of freeze the two constants above bound. This
-/// covers ONLY the best-effort control plane: `send_to_peer` is documented
-/// best-effort and its callers already handle a send failure, so a timed-out
-/// send is just one more dropped ping / shelve that the next tick re-sends. The
-/// reliable user-facing channels (site routes, media) go through
-/// `send_channel_frame`, NOT this path, and are deliberately left unbounded so
-/// their ordered delivery is never truncated. Generous enough to ride transient
-/// SCTP buffer pressure on a healthy link, far under the heartbeat / bridge
-/// control-socket timeouts a real wedge would trip.
+/// Bound a single ordered data-channel write on the shared driver. Reliable
+/// frames stay in the existing outbox across transport recovery. Once a TLS
+/// sequence number is consumed, cancellation also closes that session.
 pub const PEER_SEND_TIMEOUT_MS: u64 = 2_000;
 
 /// After an in-place ICE restart reconnects, how long to wait for *inbound

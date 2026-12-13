@@ -19,6 +19,7 @@
 //!
 //! What still needs a restart
 //! --------------------------
+//! - `require_hybrid`: renegotiate all links when the local admission policy changes.
 //! - `network_id`: a different wire-level network entirely (different
 //!   room, identity context) — nothing to preserve.
 //! - `signaling`: the Nostr driver binds its relay set at start and has
@@ -34,12 +35,12 @@ use crate::error::Result;
 use super::state::NetworkState;
 
 /// Returns `true` when the new config differs from the current one in a
-/// way that can't be applied to a running network — only `network_id`
-/// (a different network) or `signaling` (the relay set the Nostr driver
-/// is bound to). STUN/TURN, topology, label, roster, and auto-approve
-/// are all applied in place by [`apply_hot`] without dropping peers.
+/// way that requires renegotiating peer protection, joining a new network
+/// or recreating the signaling driver.
 pub fn requires_restart(current: &NetworkConfig, next: &NetworkConfig) -> bool {
-    current.network_id != next.network_id || current.signaling != next.signaling
+    current.network_id != next.network_id
+        || current.signaling != next.signaling
+        || current.require_hybrid != next.require_hybrid
 }
 
 /// Apply the hot-reloadable subset of config without tearing down
@@ -110,6 +111,11 @@ mod tests {
     #[test]
     fn signaling_and_network_id_changes_require_restart() {
         let current = base_config();
+
+        let mut strict = current.clone();
+        strict.require_hybrid = true;
+        assert!(requires_restart(&current, &strict));
+        assert!(requires_restart(&strict, &current));
 
         let mut diff_net = current.clone();
         diff_net.network_id = "other-net".into();

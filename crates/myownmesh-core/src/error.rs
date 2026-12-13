@@ -46,6 +46,9 @@ pub enum Error {
     #[error("topology: {0}")]
     Topology(String),
 
+    #[error("mesh frame of {size} bytes exceeds the {limit} byte limit for this link")]
+    FrameTooLarge { size: usize, limit: usize },
+
     #[error("transport: {0}")]
     Transport(String),
 

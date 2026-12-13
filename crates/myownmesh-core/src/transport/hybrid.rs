@@ -20,15 +20,16 @@ use rustls::{
 
 use crate::error::{Error, Result};
 
-// JSON mesh frames cannot start with NUL. The outer RTC message preserves
-// the boundary of each complete TLS flight or each encoded mesh frame.
+// Each ordered RTC message carries a slice of the same TLS stream.
+// Application frame lengths travel inside TLS, independent of SCTP boundaries.
 pub(crate) const PREFIX: &[u8] = b"\0MOMTLS\x01";
-const ALPN: &[u8] = b"myownmesh-data-v1";
+const ALPN: &[u8] = b"myownmesh-framed-data-v1";
 pub(crate) const MAX_FRAME: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_WIRE_FRAME: usize = MAX_FRAME + 64 * 1024;
+// webrtc 0.13 receives into a u16::MAX buffer. Include the prefix in the budget.
+pub(crate) const MAX_PACKET: usize = u16::MAX as usize;
 
 fn error(error: impl std::fmt::Display) -> Error {
-    Error::Transport(format!("hybrid TLS: {error}"))
+    Error::Verification(format!("hybrid TLS: {error}"))
 }
 
 fn provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
@@ -37,7 +38,7 @@ fn provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
         let mut provider = rustls::crypto::ring::default_provider();
         // There is a separate, explicit legacy path. This TLS connection
         // has exactly one acceptable group and cannot negotiate classical.
-        provider.kx_groups = vec![&rustls_pq_addon::X25519MLKEM768];
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
         Arc::new(provider)
     })
 }
@@ -174,7 +175,10 @@ impl ClientCertVerifier for PeerKey {
     }
 }
 
-pub(crate) struct HybridChannel(Connection);
+pub(crate) struct HybridChannel {
+    tls: Connection,
+    pending: Vec<u8>,
+}
 
 pub(crate) struct Received {
     pub reply: Option<Bytes>,
@@ -184,7 +188,7 @@ pub(crate) struct Received {
 
 impl HybridChannel {
     pub fn is_handshaking(&self) -> bool {
-        self.0.is_handshaking()
+        self.tls.is_handshaking()
     }
 
     pub fn new(local: &SigningKey, peer: &str, client: bool) -> Result<Self> {
@@ -226,65 +230,81 @@ impl HybridChannel {
         // larger than rustls's default output queue, so let it allocate up
         // to that explicit bound and immediately drain the TLS records.
         connection.set_buffer_limit(None);
-        Ok(Self(connection))
+        Ok(Self {
+            tls: connection,
+            pending: Vec::new(),
+        })
     }
 
     pub fn flush(&mut self) -> Result<Option<Bytes>> {
-        if !self.0.wants_write() {
+        if !self.tls.wants_write() {
             return Ok(None);
         }
         let mut wire = PREFIX.to_vec();
-        while self.0.wants_write() {
-            self.0.write_tls(&mut wire).map_err(error)?;
+        while self.tls.wants_write() {
+            self.tls.write_tls(&mut wire).map_err(error)?;
         }
         Ok(Some(Bytes::from(wire)))
     }
 
     pub fn seal(&mut self, payload: &[u8]) -> Result<Bytes> {
-        if self.0.is_handshaking() || payload.is_empty() || payload.len() > MAX_FRAME {
+        if self.tls.is_handshaking() || payload.is_empty() || payload.len() > MAX_FRAME {
             return Err(error("cannot send application frame"));
         }
-        self.0.writer().write_all(payload).map_err(error)?;
+        let mut writer = self.tls.writer();
+        writer
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .map_err(error)?;
+        writer.write_all(payload).map_err(error)?;
         self.flush()?
             .ok_or_else(|| error("no ciphertext for application frame"))
     }
 
     pub fn receive(&mut self, mut wire: &[u8]) -> Result<Received> {
-        if wire.is_empty() || wire.len() > MAX_WIRE_FRAME {
+        if wire.is_empty() || wire.len() > MAX_PACKET - PREFIX.len() {
             return Err(error("invalid record length"));
         }
-        let was_handshaking = self.0.is_handshaking();
-        let mut payload = Vec::new();
+        let was_handshaking = self.tls.is_handshaking();
+        let payload = &mut self.pending;
         while !wire.is_empty() {
-            if self.0.read_tls(&mut wire).map_err(error)? == 0 {
+            if self.tls.read_tls(&mut wire).map_err(error)? == 0 {
                 return Err(error("unexpected EOF"));
             }
-            let state = self.0.process_new_packets().map_err(error)?;
+            let state = self.tls.process_new_packets().map_err(error)?;
             let new_len = payload.len() + state.plaintext_bytes_to_read();
-            if new_len > MAX_FRAME || state.peer_has_closed() {
+            if new_len > MAX_FRAME + 4 || state.peer_has_closed() {
                 return Err(error("invalid plaintext length or closed connection"));
             }
             let start = payload.len();
             payload.resize(new_len, 0);
-            self.0
+            self.tls
                 .reader()
                 .read_exact(&mut payload[start..])
                 .map_err(error)?;
         }
-        let completed = was_handshaking && !self.0.is_handshaking();
+        let completed = was_handshaking && !self.tls.is_handshaking();
         if completed
-            && (self.0.alpn_protocol() != Some(ALPN)
+            && (self.tls.alpn_protocol() != Some(ALPN)
                 || self
-                    .0
+                    .tls
                     .negotiated_key_exchange_group()
                     .map(|group| group.name())
                     != Some(NamedGroup::X25519MLKEM768))
         {
             return Err(error("unexpected negotiated protection"));
         }
+        let payload = if payload.len() < 4 {
+            None
+        } else {
+            let size = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
+            if size == 0 || size > MAX_FRAME || payload.len() > size + 4 {
+                return Err(error("invalid mesh frame length"));
+            }
+            (payload.len() == size + 4).then(|| Bytes::from(std::mem::take(payload)).slice(4..))
+        };
         Ok(Received {
             reply: self.flush()?,
-            payload: (!payload.is_empty()).then(|| Bytes::from(payload)),
+            payload,
             completed,
         })
     }
@@ -317,11 +337,13 @@ mod tests {
         let records = client.seal(&payload).unwrap();
         assert!(!records.windows(128).any(|window| window == [b'x'; 128]));
         let ciphertext = &records[PREFIX.len()..];
-        assert_eq!(
-            server.receive(ciphertext).unwrap().payload.as_deref(),
-            Some(payload.as_slice()),
-        );
-        assert!(server.receive(ciphertext).is_err());
+        let mut received = None;
+        for fragment in ciphertext.chunks(MAX_PACKET - PREFIX.len()) {
+            assert!(received.is_none());
+            received = server.receive(fragment).unwrap().payload;
+        }
+        assert_eq!(received.as_deref(), Some(payload.as_slice()));
+        assert!(server.receive(&ciphertext[..1024 * 20]).is_err());
     }
 
     #[test]
