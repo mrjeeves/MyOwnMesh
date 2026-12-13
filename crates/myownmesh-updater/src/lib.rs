@@ -515,10 +515,10 @@ pub fn set_prefs(prefs: UpdatePrefs) -> Result<UpdateStatus> {
         au.check_interval_hours = v.max(1);
     }
     if let Some(v) = prefs.stable_url {
-        au.stable_url = normalise_url_override(v);
+        au.stable_url = normalise_url_override(v)?;
     }
     if let Some(v) = prefs.beta_url {
-        au.beta_url = normalise_url_override(v);
+        au.beta_url = normalise_url_override(v)?;
     }
     cfg.save()?;
     status()
@@ -526,13 +526,13 @@ pub fn set_prefs(prefs: UpdatePrefs) -> Result<UpdateStatus> {
 
 /// An empty/whitespace override clears back to the default feed; anything
 /// else is trimmed and stored verbatim.
-fn normalise_url_override(v: String) -> Option<String> {
+fn normalise_url_override(v: String) -> Result<Option<String>> {
     let t = v.trim();
     if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
+        return Ok(None);
     }
+    https_url(t)?;
+    Ok(Some(t.to_string()))
 }
 
 /// Background ticker. Runs forever; checks the feed at the configured
@@ -648,24 +648,75 @@ fn mark_pm_detected() {
 // Release fetch.
 // ---------------------------------------------------------------------------
 
+const FEED_BYTES: usize = 4 * 1024 * 1024;
+const CHECKSUM_BYTES: usize = 1024 * 1024;
+const SIGNATURE_BYTES: usize = 64 * 1024;
+const ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+
+fn https_url(raw: &str) -> Result<reqwest::Url> {
+    reqwest::Url::parse(raw)
+        .ok()
+        .filter(|url| url.scheme() == "https" && url.has_host())
+        .ok_or_else(|| Error::msg("update feeds and release assets require an HTTPS URL"))
+}
+
+fn download_url(asset: &Value) -> Result<reqwest::Url> {
+    https_url(
+        asset["browser_download_url"]
+            .as_str()
+            .ok_or_else(|| Error::msg("missing asset URL"))?,
+    )
+}
+
+fn validate_filename(name: &str) -> Result<()> {
+    // Releases move between Windows and Unix. Apply the same rules on both.
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(Error::msg("invalid update version or asset filename"));
+    }
+    Ok(())
+}
+
+async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let too_large = || Error::msg(format!("update download exceeds {limit} bytes"));
+    let mut data = Vec::new();
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(too_large());
+    }
+    // Content-Length can be absent. Check before retaining every chunk.
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - data.len() {
+            return Err(too_large());
+        }
+        data.try_reserve(chunk.len())
+            .map_err(|_| Error::msg("insufficient memory for update"))?;
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+async fn download(client: &reqwest::Client, url: reqwest::Url, limit: usize) -> Result<Vec<u8>> {
+    bounded_body(client.get(url).send().await?.error_for_status()?, limit).await
+}
+
 fn http_client(timeout: Duration) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .https_only(true)
         .user_agent(USER_AGENT)
         .timeout(timeout)
         .build()?)
 }
 
 async fn fetch_release(au: &AutoUpdateConfig) -> Result<Value> {
-    let url = resolve_release_url(au);
+    let url = https_url(&resolve_release_url(au))?;
     let client = http_client(Duration::from_secs(15))?;
-    let resp = client.get(&url).send().await?;
-    if !resp.status().is_success() {
-        return Err(Error::msg(format!(
-            "release feed {url} returned {}",
-            resp.status()
-        )));
-    }
-    let body: Value = resp.json().await?;
+    let body: Value = serde_json::from_slice(&download(&client, url, FEED_BYTES).await?)?;
     if au.channel == "beta" {
         // `/releases` returns an array — pick the first non-draft.
         let arr = body
@@ -996,6 +1047,7 @@ async fn stage_release(
         .as_array()
         .ok_or_else(|| Error::msg("release missing assets"))?;
 
+    validate_filename(version)?;
     let updates_dir = myownmesh_core::dirs::updates_dir()?.join(version);
     std::fs::create_dir_all(&updates_dir)?;
     let client = http_client(Duration::from_secs(300))?;
@@ -1077,93 +1129,50 @@ async fn download_verify_stage(
     asset: &Value,
     kind: ArtifactKind,
 ) -> Result<PathBuf> {
-    let dl_url = asset["browser_download_url"]
-        .as_str()
-        .ok_or_else(|| Error::msg("asset missing browser_download_url"))?;
-    let asset_name = asset["name"]
-        .as_str()
-        .unwrap_or(kind.bin_name())
-        .to_string();
+    let asset_name = asset["name"].as_str().unwrap_or(kind.bin_name());
+    validate_filename(asset_name)?;
+    let dl_url = download_url(asset)?;
+    let sha_asset = pick_sha_asset(assets, asset_name)
+        .ok_or_else(|| Error::msg(format!("no checksum sidecar for {asset_name}")))?;
+    let sha_url = download_url(sha_asset)?;
+    let signature = pick_sig_asset(assets, asset_name)
+        .map(download_url)
+        .transpose()?;
+    if RELEASE_PUBKEY.is_some() && signature.is_none() {
+        return Err(Error::msg(format!("no signature for {asset_name}")));
+    }
 
-    let archive_path = updates_dir.join(&asset_name);
-    let part_path = updates_dir.join(format!("{asset_name}.part"));
-
-    let bytes = client
-        .get(dl_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    std::fs::write(&part_path, &bytes)?;
-
-    // Integrity: a published checksum is mandatory. We never stage an
-    // unverified binary — a missing sidecar used to fall through to a warning,
-    // which let anyone able to omit it serve any payload.
-    let Some(sha_asset) = pick_sha_asset(assets, &asset_name) else {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(Error::msg(format!(
-            "no checksum sidecar for {asset_name}; refusing to stage unverified"
-        )));
-    };
-    let sha_url = sha_asset["browser_download_url"]
-        .as_str()
-        .ok_or_else(|| Error::msg("sha asset missing url"))?;
-    let sha_text = client
-        .get(sha_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let expected = expected_sha_for(&sha_text, &asset_name)
+    let sha = download(client, sha_url, CHECKSUM_BYTES).await?;
+    let sha_text = std::str::from_utf8(&sha).map_err(|_| Error::msg("invalid checksum file"))?;
+    let expected = expected_sha_for(sha_text, asset_name)
         .ok_or_else(|| Error::msg(format!("checksum file lists no entry for {asset_name}")))?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let actual = hex::encode(hasher.finalize());
+    let bytes = download(client, dl_url, ARTIFACT_BYTES).await?;
+    let actual = hex::encode(Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(&expected) {
-        let _ = std::fs::remove_file(&part_path);
         return Err(Error::ChecksumMismatch {
-            asset: asset_name,
+            asset: asset_name.to_string(),
             expected,
             actual,
         });
     }
 
-    // Authenticity: when a release signing key is baked in, a valid detached
-    // minisign signature over the artifact is required before staging. SHA-256
-    // comes from the same release and proves only integrity; the signature is
-    // what makes a swapped release asset detectable.
-    match RELEASE_PUBKEY {
-        Some(pubkey) => {
-            let Some(sig_asset) = pick_sig_asset(assets, &asset_name) else {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(Error::msg(format!(
-                    "no signature for {asset_name}; refusing to stage"
-                )));
-            };
-            let sig_url = sig_asset["browser_download_url"]
-                .as_str()
-                .ok_or_else(|| Error::msg("signature asset missing url"))?;
-            let sig_text = client
-                .get(sig_url)
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
-            if let Err(e) = verify_signature(pubkey, &bytes, &sig_text) {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(Error::msg(format!(
-                    "signature check failed for {asset_name}: {e}"
-                )));
-            }
-        }
-        None => tracing::warn!(
+    // A matching checksum alone cannot authenticate a signed release.
+    if let Some(pubkey) = RELEASE_PUBKEY {
+        let sig_url = signature.ok_or_else(|| Error::msg("missing release signature"))?;
+        let sig = download(client, sig_url, SIGNATURE_BYTES).await?;
+        let text = std::str::from_utf8(&sig).map_err(|_| Error::msg("invalid signature file"))?;
+        verify_signature(pubkey, &bytes, text)
+            .map_err(|e| Error::msg(format!("signature check failed for {asset_name}: {e}")))?;
+    } else {
+        tracing::warn!(
             "release signing not configured in this build; {asset_name} verified by SHA-256 only"
-        ),
+        );
     }
 
+    // No partially verified files on disk, even if a sidecar fetch fails.
+    let archive_path = updates_dir.join(asset_name);
+    let part_path = updates_dir.join(format!("{asset_name}.part"));
+    std::fs::write(&part_path, &bytes)?;
     std::fs::rename(&part_path, &archive_path)?;
     let binary = extract_binary_if_archived(&archive_path, updates_dir, kind.bin_name())?;
 
@@ -1526,6 +1535,59 @@ fn iso_now() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn update_inputs_require_https_and_portable_names() {
+        assert!(normalise_url_override("http://example.org/feed".into()).is_err());
+        assert!(normalise_url_override("   ".into()).unwrap().is_none());
+        assert!(https_url("https://example.org/pkg?token=a").is_ok());
+        assert!(download_url(&json!({"browser_download_url": "http://example.org/pkg"})).is_err());
+        let err = http_client(Duration::from_secs(2))
+            .unwrap()
+            .get("http://127.0.0.1:1")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_builder());
+        for name in ["", ".", "..", "sub/f", "C:\\path", "a:b", "f."] {
+            assert!(validate_filename(name).is_err(), "{name}");
+        }
+        validate_filename("myownmesh-armv7-linux.tar.gz").unwrap();
+        validate_filename("0.4.0-beta.1").unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_limit_applies_to_chunked_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (limit, ok) in [(7, false), (8, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                // Closing a socket with unread request data produces a TCP
+                // reset on Windows. Consume the complete GET header first.
+                let mut used = 0;
+                while !buf[..used].ends_with(b"\r\n\r\n") {
+                    let read = stream.read(&mut buf[used..]).await.unwrap();
+                    assert_ne!(read, 0);
+                    used += read;
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n").await.unwrap();
+            });
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap()
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bounded_body(response, limit).await.is_ok(), ok);
+            server.await.unwrap();
+        }
+    }
 
     #[test]
     fn signature_verification_fails_closed_on_garbage() {

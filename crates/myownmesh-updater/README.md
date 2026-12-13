@@ -45,6 +45,16 @@ disables self-update regardless of config.
 
 ## Configurable release URL
 
+The updater requires HTTPS for feeds, redirects, binaries, checksums and
+signatures. Operators of custom HTTP feeds should move their feed and
+asset URLs to HTTPS before upgrading. An empty override restores the
+default feed. A failed check leaves the running installation in place.
+
+Downloads are limited to 4 MiB per feed, 1 MiB per checksum file, 64 KiB
+per signature and 256 MiB per release artifact. The same limits apply
+to chunked responses. The updater verifies the artifact before writing
+it into the staging directory.
+
 Build-time env defaults:
 
 ```
