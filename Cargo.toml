@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/interceptor", "vendor/webrtc-util"]
+exclude = ["vendor/interceptor", "vendor/webrtc-util", "vendor/turn"]
 members = [
     "crates/myownmesh-core",
     "crates/myownmesh-signaling",
@@ -21,6 +21,7 @@ description = "Pure-Rust peer-to-peer mesh networking on webrtc-rs."
 # Diagnostic branch: narrow fixes to NACK repair and an opt-in real UDP
 # socket configuration hook. Dependency versions remain unchanged.
 [patch.crates-io]
+turn = { path = "vendor/turn" }
 interceptor = { path = "vendor/interceptor" }
 webrtc-util = { path = "vendor/webrtc-util" }
 
