@@ -58,6 +58,11 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace --no-fail-fast
 
+      # Patched dependencies are outside the workspace. Run their simulated
+      # socket failures explicitly without depending on a multicast interface.
+      - name: mDNS receive backoff and cancellation
+        run: cargo test --locked --manifest-path vendor/webrtc-mdns/Cargo.toml --lib conn::receive::tests
+
       - name: Verify release asset rules
         if: runner.os == 'Linux'
         run: python3 -B -m unittest discover -s scripts/tests -v
