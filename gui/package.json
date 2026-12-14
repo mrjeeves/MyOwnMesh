@@ -1,7 +1,7 @@
 {
   "name": "myownmesh-gui",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "packageManager": "pnpm@10.34.7",
   "description": "MyOwnMesh — node-graph UI for the mesh daemon (Tauri + Svelte).",
