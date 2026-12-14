@@ -60,8 +60,8 @@ jobs:
 
       # Patched dependencies are outside the workspace. Run their simulated
       # socket failures explicitly without depending on a multicast interface.
-      - name: mDNS receive backoff and cancellation
-        run: cargo test --locked --manifest-path vendor/webrtc-mdns/Cargo.toml --lib conn::receive::tests
+      - name: mDNS receive and send backoff and cancellation
+        run: cargo test --locked --manifest-path vendor/webrtc-mdns/Cargo.toml --lib -- conn::receive::tests conn::send::tests
 
       - name: Verify release asset rules
         if: runner.os == 'Linux'

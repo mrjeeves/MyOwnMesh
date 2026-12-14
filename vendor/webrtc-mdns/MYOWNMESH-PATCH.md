@@ -12,6 +12,11 @@ interrupts a pending receive or delay. A datagram resets the failure streak.
 This addresses the busy loop following a socket error. The trigger for the
 disconnect is still unknown.
 
+Query sends also back off after a routing failure. The default delay
+doubles up to 30 seconds, reporting once until a send succeeds. Closing
+the mDNS server interrupts pending queries even when the caller keeps its
+own cancellation channel open. See `src/conn/send.rs`.
+
 Embedding applications must also patch `webrtc-mdns` at their Cargo workspace
 root to the same MyOwnMesh revision. Before replacing this patch, run
-`cargo test --locked --manifest-path vendor/webrtc-mdns/Cargo.toml --lib conn::receive::tests`.
+`cargo test --locked --manifest-path vendor/webrtc-mdns/Cargo.toml --lib -- conn::receive::tests conn::send::tests`.
