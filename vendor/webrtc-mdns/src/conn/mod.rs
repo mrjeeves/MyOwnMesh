@@ -20,6 +20,7 @@ use crate::message::*;
 
 mod conn_test;
 mod receive;
+mod send;
 
 pub const DEFAULT_DEST_ADDR: &str = "224.0.0.251:5353";
 
@@ -174,74 +175,49 @@ impl DnsConn {
         }
 
         let name_with_suffix = name.to_owned() + ".";
+        let packet = Message {
+            header: Header::default(),
+            questions: vec![Question {
+                typ: DnsType::A,
+                class: DNSCLASS_INET,
+                name: Name::new(&name_with_suffix)?,
+            }],
+            ..Default::default()
+        }
+        .pack()?;
 
         let (query_tx, mut query_rx) = mpsc::channel(1);
         {
             let mut queries = self.queries.lock().await;
+            // ICE may have dropped a query future before its cleanup ran.
+            queries.retain(|q| !q.query_result_chan.is_closed());
             queries.push(Query {
-                name_with_suffix: name_with_suffix.clone(),
+                name_with_suffix,
                 query_result_chan: query_tx,
             });
         }
 
-        log::trace!("Sending query");
-        self.send_question(&name_with_suffix).await;
-
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(self.query_interval) => {
-                    log::trace!("Sending query");
-                    self.send_question(&name_with_suffix).await
-                },
-
-                _ = close_query_signal.recv() => {
-                    log::info!("Query close signal received.");
-                    return Err(Error::ErrConnectionClosed)
-                },
-
-                res_opt = query_rx.recv() =>{
-                    log::info!("Received query result");
-                    if let Some(res) = res_opt{
-                        return Ok((res.answer, res.addr));
-                    }
-                }
-            }
-        }
-    }
-
-    async fn send_question(&self, name: &str) {
-        let packed_name = match Name::new(name) {
-            Ok(pn) => pn,
-            Err(err) => {
-                log::warn!("Failed to construct mDNS packet: {}", err);
-                return;
-            }
+        // ICE may keep its own cancellation channel open after server
+        // shutdown. Stop even a blocked send or a long retry in either case.
+        let result = tokio::select! {
+            biased;
+            _ = self.close_server.closed() => Err(Error::ErrConnectionClosed),
+            _ = close_query_signal.recv() => Err(Error::ErrConnectionClosed),
+            answer = query_rx.recv() => answer
+                .map(|res| (res.answer, res.addr))
+                .ok_or(Error::ErrConnectionClosed),
+            _ = send::repeat(
+                self.query_interval,
+                || self.socket.send_to(&packet, self.dst_addr),
+                |err| log::error!("Failed to send mDNS packet {}, backing off", err),
+            ) => unreachable!(),
         };
-
-        let raw_query = {
-            let mut msg = Message {
-                header: Header::default(),
-                questions: vec![Question {
-                    typ: DnsType::A,
-                    class: DNSCLASS_INET,
-                    name: packed_name,
-                }],
-                ..Default::default()
-            };
-
-            match msg.pack() {
-                Ok(v) => v,
-                Err(err) => {
-                    log::error!("Failed to construct mDNS packet {}", err);
-                    return;
-                }
-            }
-        };
-
-        log::trace!("{:?} sending {:?}...", self.socket.local_addr(), raw_query);
-        if let Err(err) = self.socket.send_to(&raw_query, self.dst_addr).await {
-            log::error!("Failed to send mDNS packet {}", err);
-        }
+        drop(query_rx);
+        self.queries
+            .lock()
+            .await
+            .retain(|q| !q.query_result_chan.is_closed());
+        result
     }
 
     async fn start(
