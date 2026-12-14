@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/interceptor", "vendor/webrtc-util", "vendor/turn"]
+exclude = ["vendor/interceptor", "vendor/webrtc-util", "vendor/turn", "vendor/webrtc-mdns"]
 members = [
     "crates/myownmesh-core",
     "crates/myownmesh-signaling",
@@ -19,11 +19,12 @@ repository = "https://github.com/mrjeeves/MyOwnMesh"
 description = "Pure-Rust peer-to-peer mesh networking on webrtc-rs."
 
 # Share the server's TURN library with the WebRTC client in workspace builds.
-# The other patches cover NACK repair and the real UDP socket hook.
+# The other patches cover NACK repair, the UDP socket hook and mDNS receive errors.
 [patch.crates-io]
 turn = { path = "vendor/turn" }
 interceptor = { path = "vendor/interceptor" }
 webrtc-util = { path = "vendor/webrtc-util" }
+webrtc-mdns = { path = "vendor/webrtc-mdns" }
 
 [workspace.dependencies]
 # Internal crates
