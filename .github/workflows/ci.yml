@@ -19,7 +19,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Only the single bump created by "just release" defers to the tag.
+  # A push with other commits has a different before SHA and still runs CI.
   builders:
+    if: &run_ci >-
+      ${{ github.event_name != 'push' ||
+          !startsWith(github.event.head_commit.message, 'chore(release): ') ||
+          !contains(github.event.head_commit.message, format('MyOwnMesh-Release-Base: {0}', github.event.before)) }}
     uses: ./.github/workflows/choose-builders.yml
     permissions:
       actions: write
@@ -102,6 +108,7 @@ jobs:
   # NOTE: this job deliberately has no RUSTFLAGS env, so .cargo/config.toml's
   # per-target rustflags (+crt-static, -u getrandom) apply.
   daemon-cross:
+    if: *run_ci
     name: daemon cross-compile / ${{ matrix.target }}
     runs-on: ubuntu-22.04
     strategy:

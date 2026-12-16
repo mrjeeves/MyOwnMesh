@@ -9,9 +9,16 @@ just release 0.3.22
 ```
 
 The recipe synchronizes the daemon and GUI manifests and lockfiles, commits
-any version changes, and pushes the branch and version tag. The workflow
-verifies that the existing tag resolves to the checked-out commit and that the
-manifests match the tag.
+any version changes, and pushes the branch and version tag atomically.
+For a single generated version bump, CI skips its builder probe and all build
+jobs so the tag workflow gets first use of local runners. GitHub may still show
+a skipped CI run. The release verifies the tag against the checkout and all
+three manifests before building.
+
+The bump commit records its parent in the `MyOwnMesh-Release-Base` trailer.
+CI still runs if the push includes earlier unpushed commits, if the version
+files already had edits, or if the commit only has a release-style title.
+Pull requests and manual CI runs always keep their checks.
 
 To retry an existing draft manually, dispatch the workflow on the tag itself.
 

@@ -282,33 +282,28 @@ gui-check:
 [doc("Everything CI runs (fmt + clippy + test), plus the GUI typecheck/build.")]
 check: fmt-check lint test gui-check
 
-# Cut a release: bump every crate's version, commit, push, then push
-# the `v{{VERSION}}` tag to trigger the workflow. Mirrors MyOwnLLM's
-# flow — the user runs `just release 0.2.0` and the release.yml workflow
-# verifies manifests, builds per-platform bundles, and publishes the
-# GitHub release. Bash script — release flow runs from a Linux/macOS box.
-#
-# We trigger by pushing the tag (not `gh workflow run`) so the build is
-# deterministic. The tag is an immutable ref pinned to the bump commit, so
-# the workflow's `actions/checkout` lands exactly on the version we just
-# committed. The old `gh workflow run release.yml` used workflow_dispatch,
-# which resolves `main` at dispatch time and raced the preceding `git push`:
-# GitHub could still see the pre-bump HEAD, check that out, build the old
-# version, and fail the "Verify tag matches manifest versions" gate (this
-# bit AllMyStuff's v0.1.21 release). release.yml keeps its workflow_dispatch
-# trigger as a manual escape hatch for re-running an existing tag.
+# Push the branch and tag together so the release workflow builds the exact
+# commit, including when the version was already prepared in the merged PR.
 [unix]
-[doc("Cut a release: bump versions, commit, push, tag to trigger the workflow.")]
+[doc("Cut a release and push its branch and version tag atomically.")]
 release VERSION:
-    @./scripts/bump-version.sh {{VERSION}}
-    @if ! git diff --quiet Cargo.toml Cargo.lock gui/src-tauri/Cargo.toml gui/src-tauri/Cargo.lock gui/package.json; then \
-        git add Cargo.toml Cargo.lock crates/*/Cargo.toml gui/src-tauri/Cargo.toml gui/src-tauri/Cargo.lock gui/package.json; \
-        git commit -m "chore(release): {{VERSION}}"; \
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version={{quote(VERSION)}}
+    tag="v$version"
+    files=(Cargo.toml Cargo.lock gui/src-tauri/Cargo.toml gui/src-tauri/Cargo.lock gui/package.json)
+    message="chore(release): $version"
+
+    # Link the generated bump to its parent. Pre-existing manifest edits
+    # still get CI. A global skip directive would also suppress the tag build.
+    if git diff --quiet HEAD -- "${files[@]}"; then
+        message+=$'\n\n'"MyOwnMesh-Release-Base: $(git rev-parse HEAD)"
     fi
-    @git push
-    @git tag v{{VERSION}}
-    @git push origin v{{VERSION}}
-    @echo ""
-    @echo "✓ pushed tag v{{VERSION}} — the release workflow is building."
-    @echo "  watch it:   gh run watch"
-    @echo "  list runs:  gh run list --workflow=release.yml"
+    ./scripts/bump-version.sh "$version"
+    if ! git diff --quiet HEAD -- "${files[@]}"; then
+        git commit --only -m "$message" -- "${files[@]}"
+    fi
+
+    git tag "$tag"
+    git push --atomic origin HEAD "refs/tags/$tag"
+    echo "Pushed $tag. Follow the release with gh run list --workflow=release.yml"
