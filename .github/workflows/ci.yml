@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      hosted:
+        description: Use GitHub-hosted runners for every job
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,22 +19,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  builders:
+    uses: ./.github/workflows/choose-builders.yml
+    permissions:
+      actions: write
+    with:
+      hosted: ${{ inputs.hosted || false }}
+
   check:
+    needs: builders
     name: check / ${{ matrix.platform.name }}
-    runs-on: ${{ matrix.platform.os }}
+    runs-on: >-
+      ${{ matrix.platform.builder && contains(fromJSON(needs.builders.outputs.available || '[]'), matrix.platform.builder)
+          && matrix.platform.builder || matrix.platform.os }}
     # -D warnings is scoped to this job on purpose: setting RUSTFLAGS at the
     # workflow level would override (not merge with) the per-target rustflags in
     # .cargo/config.toml, dropping the appliance cross-builds' +crt-static and
     # -u getrandom guard. The daemon-cross job below must inherit those instead.
     env:
       RUSTFLAGS: "-D warnings"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
         platform:
-          - { name: linux-x86_64,   os: ubuntu-22.04 }
-          - { name: macos-aarch64,  os: macos-15 }
-          - { name: windows-x86_64, os: windows-latest }
+          - { name: linux-x86_64,   builder: mom-linux-x64, os: ubuntu-22.04 }
+          - { name: macos-aarch64,  builder: mom-mac-arm64, os: macos-15 }
+          - { name: macos-x86_64,   builder: mom-mac-arm64, os: macos-15-intel }
+          - { name: windows-x86_64, builder: mom-win-x64,   os: windows-latest }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -44,7 +62,17 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Build and run Intel tests on Apple Silicon
+        if: matrix.platform.name == 'macos-x86_64' && runner.arch == 'ARM64'
+        run: |
+          rustup target add x86_64-apple-darwin --toolchain 1.88.0
+          echo "CARGO_BUILD_TARGET=x86_64-apple-darwin" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/local-build-cache
+        if: runner.environment == 'self-hosted'
+
       - name: Cargo cache
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-bin: false

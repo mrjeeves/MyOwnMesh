@@ -1,0 +1,84 @@
+name: Choose builders
+
+on:
+  workflow_call:
+    inputs:
+      hosted:
+        type: boolean
+        default: false
+    outputs:
+      available:
+        description: JSON list of local labels that answered the probe
+        value: ${{ jobs.select.outputs.available }}
+  # Test routing without running the CI or release build.
+  workflow_dispatch:
+    inputs:
+      hosted:
+        description: Use GitHub-hosted runners for every job
+        type: boolean
+        default: false
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    # Only the hosted selector can dispatch and cancel probes. Do not
+    # check out a PR or execute any code from a branch in this job.
+    permissions:
+      actions: write
+    outputs:
+      available: ${{ steps.probe.outputs.available || '[]' }}
+    steps:
+      - name: Check local availability
+        id: probe
+        continue-on-error: true
+        if: >-
+          ${{ github.repository == 'mrjeeves/MyOwnMesh' &&
+              !inputs.hosted && vars.MOM_HOSTED_ONLY != 'true' &&
+              ((github.event_name == 'pull_request' &&
+                github.event.pull_request.head.repo.full_name == github.repository &&
+                github.event.pull_request.user.type == 'User' &&
+                contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) ||
+               github.event_name == 'workflow_dispatch' ||
+               (github.event_name == 'push' &&
+                (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api() {
+            timeout 10s gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+              "repos/$GITHUB_REPOSITORY/actions/$1" "${@:2}"
+          }
+
+          # GitHub's runner inventory requires admin access. Ask the actual
+          # builders for a short job instead, using only the workflow token.
+          if ! id=$(api workflows/probe-builders.yml/dispatches -X POST -f ref=main --jq .workflow_run_id) ||
+             [[ ! "$id" =~ ^[0-9]+$ ]]; then
+            echo "::warning::Could not start the probe. Using GitHub-hosted runners."
+            exit 0
+          fi
+          echo "Probe run $id"
+          cleanup() {
+            api "runs/$id/cancel" -X POST --silent || echo "::warning::Could not cancel probe $id."
+          }
+          trap cleanup EXIT
+          ready='[]'
+          deadline=$((SECONDS + 30))
+          while (( SECONDS < deadline )); do
+            sleep 2
+            if ! jobs=$(api "runs/$id/jobs"); then continue; fi
+            ready=$(jq -c '[.jobs[] | select(.conclusion == "success") | .name]' <<<"$jobs")
+            if jq -e '(.jobs | length) == 3 and all(.jobs[]; .status == "completed")' <<<"$jobs" >/dev/null; then
+              trap - EXIT
+              break
+            fi
+          done
+          echo "available=$ready" >> "$GITHUB_OUTPUT"
+      - name: Show routing decision
+        env:
+          READY: ${{ steps.probe.outputs.available || '[]' }}
+        run: |
+          echo "Local builders available $READY" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "All other jobs use GitHub-hosted runners." >> "$GITHUB_STEP_SUMMARY"

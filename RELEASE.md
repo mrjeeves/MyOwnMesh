@@ -33,6 +33,38 @@ and compares them with the verified builds before making the release public.
 See [Release verification](RELEASE-SIGNING.md) for how downstream projects
 verify these downloads.
 
+## Builder selection
+
+CI on main, trusted same-repository PRs, manual builds and releases prefer
+local builders. A hosted selector gives each platform about 30 seconds to
+respond. Busy or offline platforms use their GitHub-hosted matrix entry.
+Fork and bot-authored PRs stay hosted. Keep new PRs restricted to collaborators
+and require approval for external workflows while these runners are enabled.
+
+| Label | Work |
+|---|---|
+| `mom-mac-arm64` | Apple Silicon and Intel builds in sequence, with Rosetta for Intel tests |
+| `mom-win-x64` | Windows x86_64 |
+| `mom-linux-x64` | Ubuntu 22.04 x86_64 with preinstalled desktop dependencies |
+
+GitHub runs the ARM Linux desktop build, appliance cross-compiles and final
+verification and publication. Local builders keep Cargo targets separately for
+CI and releases and regenerate installer bundles. Local Linux builders need
+the packages listed in the hosted Linux install step and Python 3.9 or newer.
+
+Run **Choose builders** to check availability. Select **Use GitHub-hosted
+runners for every job** on manual runs, or set the repository variable
+`MOM_HOSTED_ONLY=true` to force hosted builds. If a runner drops offline
+after selection, cancel the queued run and dispatch again with hosted builds.
+
+To rehearse packaging, use the version from the selected ref's manifests.
+This builds that ref and validates all artifacts without changing tags or
+creating, uploading to or publishing a GitHub release.
+
+```
+gh workflow run release.yml --ref main -f tag=v0.4.1 -f dry_run=true
+```
+
 ## What's published, what isn't
 
 | Artifact | Where | Audience |

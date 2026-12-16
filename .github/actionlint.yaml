@@ -1,0 +1,2 @@
+self-hosted-runner:
+  labels: [mom-mac-arm64, mom-win-x64, mom-linux-x64]

@@ -1,0 +1,31 @@
+name: Probe builders
+
+# A standalone run lets the selector cancel unanswered probes without
+# cancelling CI. This workflow never checks out code or receives secrets.
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  ping:
+    if: github.repository == 'mrjeeves/MyOwnMesh' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [mom-mac-arm64, mom-win-x64, mom-linux-x64]
+    name: ${{ matrix.label }}
+    runs-on: [self-hosted, "${{ matrix.label }}"]
+    timeout-minutes: 1
+    steps:
+      - shell: bash
+        run: |
+          # Both Mac targets share this runner. Check translation before
+          # assigning Intel test executables to an Apple Silicon host.
+          if [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]; then
+            # The other repository has its own listener on this Mac.
+            if pgrep -f '/ams-runners/mac/bin/Runner[.]Worker' >/dev/null; then
+              echo 'Mac is building AllMyStuff'
+              exit 1
+            fi
+            /usr/bin/arch -x86_64 /usr/bin/true
+          fi
+          echo "$RUNNER_OS $RUNNER_ARCH ready"

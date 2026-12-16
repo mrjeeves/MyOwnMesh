@@ -22,7 +22,7 @@ def release_version(tag):
     return tag[1:]
 
 
-def verify_tag(tag):
+def verify_version(tag):
     import tomllib
 
     version = release_version(tag)
@@ -32,6 +32,10 @@ def verify_tag(tag):
         json.loads(Path("gui/package.json").read_text(encoding="utf-8"))["version"],
     }
     require(versions == {version}, f"manifest versions do not match {tag}: {sorted(versions)}")
+
+
+def verify_tag(tag):
+    verify_version(tag)
     commit = os.environ["GITHUB_SHA"]
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     require(head == commit, f"checkout {head} differs from workflow commit {commit}")
@@ -148,6 +152,7 @@ def verify_draft(tag, local, remote):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("verify-version")
     commands.add_parser("verify-tag")
     collect = commands.add_parser("collect-bundles")
     collect.add_argument("platform")
@@ -162,7 +167,9 @@ def main():
     args = parser.parse_args()
     try:
         tag = os.environ["TAG"]
-        if args.command == "verify-tag":
+        if args.command == "verify-version":
+            verify_version(tag)
+        elif args.command == "verify-tag":
             verify_tag(tag)
         elif args.command == "collect-bundles":
             collect_bundles(tag, args.platform, args.root, args.destination)

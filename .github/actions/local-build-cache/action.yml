@@ -1,0 +1,7 @@
+name: Local build cache
+description: Keep Cargo outputs and package downloads on one trusted builder
+runs:
+  using: node24
+  main: cache.cjs
+  post: cache.cjs
+  post-if: always()

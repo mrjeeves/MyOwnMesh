@@ -7,22 +7,38 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag (e.g. v0.3.22)"
+        description: "Release tag or version for a dry run (e.g. v0.3.22)"
         required: true
+      dry_run:
+        description: Build and validate this ref without creating or publishing a release
+        type: boolean
+        default: false
+      hosted:
+        description: Use GitHub-hosted runners for every job
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: ${{ inputs.dry_run && 'rehearsal' || 'release' }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  builders:
+    needs: preflight
+    uses: ./.github/workflows/choose-builders.yml
+    permissions:
+      actions: write
+    with:
+      hosted: ${{ inputs.hosted || false }}
+
   preflight:
-    name: Verify release tag
+    name: Verify release version and ref
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -31,11 +47,14 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13.17"
-      - run: python3 scripts/release-assets.py verify-tag
+      - if: inputs.dry_run
+        run: python3 scripts/release-assets.py verify-version
+      - if: ${{ !inputs.dry_run }}
+        run: python3 scripts/release-assets.py verify-tag
 
   bundles:
     name: Build (${{ matrix.platform.name }})
-    needs: preflight
+    needs: builders
     strategy:
       fail-fast: false
       matrix:
@@ -47,12 +66,14 @@ jobs:
           # and breaks anything older with "GLIBC_2.39 not found".
           # Matches MyOwnLLM's release.yml so users get the same
           # portability promise across both apps.
-          - { name: linux-x86_64,   os: ubuntu-22.04,     target: x86_64-unknown-linux-gnu }
-          - { name: linux-aarch64,  os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-          - { name: macos-aarch64,  os: macos-15,         target: aarch64-apple-darwin }
-          - { name: macos-x86_64,   os: macos-15,         target: x86_64-apple-darwin }
-          - { name: windows-x86_64, os: windows-latest,   target: x86_64-pc-windows-msvc }
-    runs-on: ${{ matrix.platform.os }}
+          - { name: linux-x86_64,   builder: mom-linux-x64, os: ubuntu-22.04,     target: x86_64-unknown-linux-gnu }
+          - { name: linux-aarch64,                         os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { name: macos-aarch64,  builder: mom-mac-arm64, os: macos-15,         target: aarch64-apple-darwin }
+          - { name: macos-x86_64,   builder: mom-mac-arm64, os: macos-15-intel,   target: x86_64-apple-darwin }
+          - { name: windows-x86_64, builder: mom-win-x64,   os: windows-latest,   target: x86_64-pc-windows-msvc }
+    runs-on: >-
+      ${{ matrix.platform.builder && contains(fromJSON(needs.builders.outputs.available || '[]'), matrix.platform.builder)
+          && matrix.platform.builder || matrix.platform.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -62,7 +83,7 @@ jobs:
       # headless daemon doesn't, but installing here covers both
       # build steps in one place.
       - name: Linux deps
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -77,14 +98,24 @@ jobs:
         with:
           targets: ${{ matrix.platform.target }}
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - if: runner.environment == 'github-hosted'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13.17"
+
+      - uses: ./.github/actions/local-build-cache
+        if: runner.environment == 'self-hosted'
+
+      - name: Clear previous installers before packaging
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: rm -rf "gui/src-tauri/target/${{ matrix.platform.target }}/release/bundle"
 
       # Two separate Cargo workspaces in this repo — the headless
       # daemon at the root, and the Tauri GUI under `gui/src-tauri`.
       # Each gets its own cache scope so they don't stomp each other.
       - name: Cache (daemon workspace)
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-bin: false
@@ -92,6 +123,7 @@ jobs:
           key: daemon-${{ matrix.platform.os }}
 
       - name: Cache (GUI workspace)
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-bin: false
@@ -112,12 +144,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24.23.0"
-          cache: pnpm
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
           cache-dependency-path: gui/pnpm-lock.yaml
 
       - name: Install GUI dependencies
         working-directory: gui
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --prefer-offline
 
       # Build the headless daemon first. The bundle step below will
       # ship it alongside the GUI installer so users get one
@@ -133,6 +165,22 @@ jobs:
         with:
           projectPath: gui
           args: --target ${{ matrix.platform.target }} -- --locked
+
+      - name: Verify macOS daemon, GUI and app architectures
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.platform.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch=x86_64
+          if [[ "$TARGET" == aarch64-apple-darwin ]]; then arch=arm64; fi
+          gui="gui/src-tauri/target/$TARGET/release"
+          for bin in "target/$TARGET/release/myownmesh" "$gui/myownmesh-gui" "$gui/bundle/macos/MyOwnMesh.app/Contents/MacOS/myownmesh-gui"; do
+            actual=$(lipo -archs "$bin")
+            echo "$bin ($actual)"
+            [[ "$actual" == "$arch" ]]
+          done
 
       - name: Collect desktop installers
         env:
@@ -272,6 +320,7 @@ jobs:
       - name: Validate complete build output
         run: python3 scripts/release-assets.py assemble build-artifacts staged
       - name: Upload and verify GitHub draft before publication
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

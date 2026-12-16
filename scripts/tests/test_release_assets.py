@@ -40,6 +40,14 @@ class ReleaseAssetsTests(unittest.TestCase):
         self.assertTrue((self.staged / "myownmesh-linux-armv7-musl.tar.gz.sha256").is_file())
         self.assertEqual(len(list(self.staged.iterdir())), 38)
 
+    def test_real_release_still_requires_matching_remote_commit(self):
+        with patch.object(release, "verify_version") as version, \
+                patch.dict("os.environ", {"GITHUB_SHA": "checkout"}), \
+                patch("subprocess.check_output", side_effect=["checkout", f"other refs/tags/{TAG}"]):
+            with self.assertRaisesRegex(ValueError, "remote tag"):
+                release.verify_tag(TAG)
+            version.assert_called_once_with(TAG)
+
     def test_missing_armv7_build_refuses_release(self):
         directory = self.artifacts / "release-linux-armv7-musl"
         for file in directory.iterdir():
