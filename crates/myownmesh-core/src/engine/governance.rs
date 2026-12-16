@@ -1079,7 +1079,7 @@ pub(super) struct RosterProjectionRepair {
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub roles_updated: Vec<String>,
-    pub governance_roles_updated: bool,
+    pub governance_updated: bool,
 }
 
 impl RosterProjectionRepair {
@@ -1161,7 +1161,9 @@ pub(super) fn reconcile_signed_projection(
         governance.roles = roles.clone();
     }
     let mut repair = mirror_roles_to_roster(&roles, roster, &removed, self_pubkey);
-    repair.governance_roles_updated = governance_roles_updated;
+    // Normalize old logs even if their projection already matches the roster.
+    let log_updated = governance.merge_members(&[]);
+    repair.governance_updated = governance_roles_updated || log_updated;
     Ok(repair)
 }
 
@@ -1253,13 +1255,8 @@ async fn adopt_transition_log(
             }
         }
 
-        if !incoming_members.is_empty() {
-            let merged = network_state::merge_member_logs(&gov.member_log, incoming_members);
-            // Union only ever grows; a longer result means new entries.
-            if merged.len() > gov.member_log.len() {
-                gov.member_log = merged;
-                changed = true;
-            }
+        if !incoming_members.is_empty() && gov.merge_members(incoming_members) {
+            changed = true;
         }
 
         let (projected, removed) = match verified_projection(&state.network_id, &gov) {
@@ -1612,28 +1609,16 @@ async fn try_ratify(state: &Arc<EngineState>, proposal_id: &str) -> Result<()> {
             }
             _ => false,
         };
-        if member_tier {
-            gov.member_log.push(transition.clone());
-            gov.roles = project_roles(&state.network_id, &gov.transitions, &gov.member_log);
-        } else {
+        if !member_tier {
             // Apply to the governance log (also advances `gov.roles`).
             let after = network_state::apply_transition(gov.clone(), &transition);
             *gov = after;
-            // Evicting a device promoted past plain member (an owner or manager)
-            // still leaves its *original* member-tier admit in the member log.
-            // On its own the governance-log evict removes the role but not that
-            // admit, so any peer that re-derives membership from the signed logs
-            // — the gossip-adoption path a co-owner runs after being offline for
-            // the kick — folds the stale admit back in and resurrects the evicted
-            // device as a plain member: it lingers in the roster, still
-            // authorised, and nobody but the evicting owner sees it gone. Record
-            // the evict in the union-merged member log too, so it tombstones that
-            // admit; the removal then converges network-wide and survives
-            // concurrent authors, exactly like a plain-member evict.
-            if matches!(&transition.variant, TransitionVariant::Evict { .. }) {
-                gov.member_log.push(transition.clone());
-                gov.roles = project_roles(&state.network_id, &gov.transitions, &gov.member_log);
-            }
+        }
+        // An evicted owner or manager may still have a plain-member grant.
+        // Tombstone it in the member tier even for a governance-tier evict.
+        if member_tier || matches!(&transition.variant, TransitionVariant::Evict { .. }) {
+            gov.merge_members(std::slice::from_ref(&transition));
+            gov.roles = project_roles(&state.network_id, &gov.transitions, &gov.member_log);
         }
         gov.pending.retain(|p| p.id != proposal_id);
         network_state::save(&gov)?;
@@ -1851,6 +1836,99 @@ mod tests {
             !second.roster_changed(),
             "a converged projection must not write or gossip again"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_persists_deduplication_even_when_roles_are_current() {
+        let name = "deduplicate-stored-members";
+        let state = crate::engine::build_test_state(name);
+        let member = crate::identity::Identity::ephemeral();
+        for variant in [
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            TransitionVariant::RoleGrant {
+                target: member.public_id().to_owned(),
+                role: Role::Member,
+            },
+        ] {
+            propose(&state, variant, None).await.unwrap();
+        }
+        let mut stored = state.governance_state.read().clone();
+        let grant = stored.member_log[0].clone();
+        assert!(!stored.merge_members(std::slice::from_ref(&grant)));
+        stored.member_log.push(grant.clone());
+        network_state::save(&stored).unwrap();
+        drop(state);
+
+        let restarted = crate::engine::build_test_state(name);
+        assert!(restarted.is_rostered(member.public_id()));
+        let repaired = network_state::load(&restarted.network_id).unwrap();
+        assert_eq!(repaired.member_log, vec![grant]);
+        assert_eq!(repaired.roles, stored.roles);
+        assert_eq!(repaired.transitions, stored.transitions);
+        assert_eq!(
+            restarted.governance_state.read().member_log,
+            repaired.member_log
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_cannot_mask_a_missing_grant_or_eviction() {
+        let state = crate::engine::build_test_state("duplicate-member-union");
+        let first = crate::identity::Identity::ephemeral();
+        let second = crate::identity::Identity::ephemeral();
+        let grant = |id: &str| TransitionVariant::RoleGrant {
+            target: id.to_owned(),
+            role: Role::Member,
+        };
+        for variant in [
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            grant(first.public_id()),
+        ] {
+            propose(&state, variant, None).await.unwrap();
+        }
+
+        for (change, admitted) in [
+            (grant(second.public_id()), true),
+            (
+                TransitionVariant::Evict {
+                    target: second.public_id().to_owned(),
+                },
+                false,
+            ),
+        ] {
+            // Start both histories at the same signed prefix. One copy has
+            // a repeated event where the other has a new signed decision.
+            let mut stale = state.governance_state.read().clone();
+            let roster = state.roster.read().clone();
+            stale.member_log.push(stale.member_log[0].clone());
+            propose(&state, change, None).await.unwrap();
+            let remote = state.governance_state.read().clone();
+            assert_eq!(stale.member_log.len(), remote.member_log.len());
+            *state.governance_state.write() = stale;
+            *state.roster.write() = roster;
+            assert_ne!(state.is_rostered(second.public_id()), admitted);
+
+            adopt_transition_log(&state, "co-owner", &remote.transitions, &remote.member_log).await;
+            assert_eq!(state.is_rostered(second.public_id()), admitted);
+            assert!(state.is_rostered(first.public_id()));
+            let persisted = network_state::load(&state.network_id).unwrap();
+            assert_eq!(persisted.roles.contains_key(second.public_id()), admitted);
+            assert_eq!(
+                persisted.member_log,
+                network_state::merge_member_logs(&remote.member_log, &[])
+            );
+            assert_eq!(
+                crate::roster::is_authorized(
+                    &crate::roster::load(&state.network_id).unwrap(),
+                    second.public_id()
+                ),
+                admitted
+            );
+        }
     }
 
     #[tokio::test]

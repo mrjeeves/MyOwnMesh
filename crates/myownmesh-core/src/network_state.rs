@@ -383,6 +383,18 @@ impl NetworkState {
         }
     }
 
+    /// Keep the member tier in the same canonical order on local writes,
+    /// restore and gossip. A repeated event can mask a new grant or eviction
+    /// when comparing lengths, so compare the signed entries themselves.
+    pub(crate) fn merge_members(&mut self, incoming: &[Transition]) -> bool {
+        let merged = merge_member_logs(&self.member_log, incoming);
+        if merged == self.member_log {
+            return false;
+        }
+        self.member_log = merged;
+        true
+    }
+
     /// Role for a peer in this network. Returns [`Role::Member`]
     /// when the peer is not in the `roles` map (the default for
     /// open networks and for un-promoted members on closed ones).
