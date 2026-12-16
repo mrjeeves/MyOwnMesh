@@ -727,11 +727,11 @@ impl NetworkState {
                 identity.public_id(),
             ) {
                 Ok(repair) => {
-                    if repair.governance_roles_updated {
+                    if repair.governance_updated {
                         if let Err(e) = crate::network_state::save(&governance_state) {
                             tracing::warn!(
                                 network = %config.network_id,
-                                "persist repaired governance-role projection failed: {e}"
+                                "persist repaired governance state failed: {e}"
                             );
                         }
                     }
