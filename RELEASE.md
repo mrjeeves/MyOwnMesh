@@ -47,6 +47,11 @@ and require approval for external workflows while these runners are enabled.
 | `mom-win-x64` | Windows x86_64 |
 | `mom-linux-x64` | Ubuntu 22.04 x86_64 with preinstalled desktop dependencies |
 
+FRANK6 builds both Windows executables, the portable archives and the NSIS
+installer. A hosted Windows job verifies the GUI archive and packages that
+executable as an MSI with WiX validation. When Windows falls back to GitHub,
+the matrix job creates both installers directly.
+
 GitHub runs the ARM Linux desktop build, appliance cross-compiles and final
 verification and publication. Local builders keep Cargo targets separately for
 CI and releases and regenerate installer bundles. Local Linux builders need

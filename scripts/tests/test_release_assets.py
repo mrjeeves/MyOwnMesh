@@ -48,6 +48,24 @@ class ReleaseAssetsTests(unittest.TestCase):
                 release.verify_tag(TAG)
             version.assert_called_once_with(TAG)
 
+    def test_local_windows_stage_requires_nsis_and_final_release_requires_msi(self):
+        platform = "windows-x86_64"
+        root = self.root / "bundle"
+        root.mkdir()
+        exe = root / "MyOwnMesh_0.3.22_x64-setup.exe"
+        exe.write_bytes(b"installer")
+        with patch.dict("os.environ", {"TAURI_ARTIFACT_PATHS": json.dumps([str(exe)])}):
+            with self.assertRaisesRegex(ValueError, "missing.*msi"):
+                release.collect_bundles(TAG, platform, root, self.staged)
+            release.collect_bundles(TAG, platform, root, self.staged, nsis_only=True)
+            self.assertEqual((self.staged / exe.name).read_bytes(), b"installer")
+        with patch.dict("os.environ", {"TAURI_ARTIFACT_PATHS": "[]"}):
+            with self.assertRaisesRegex(ValueError, "missing.*setup.exe"):
+                release.collect_bundles(TAG, platform, root, self.staged, nsis_only=True)
+        (self.artifacts / f"release-{platform}" / "MyOwnMesh_0.3.22_x64_en-US.msi").unlink()
+        with self.assertRaisesRegex(ValueError, "missing.*msi"):
+            release.assemble(TAG, self.artifacts, self.root / "incomplete")
+
     def test_missing_armv7_build_refuses_release(self):
         directory = self.artifacts / "release-linux-armv7-musl"
         for file in directory.iterdir():

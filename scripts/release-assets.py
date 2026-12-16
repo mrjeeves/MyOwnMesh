@@ -57,8 +57,12 @@ def bundles(version):
     }
 
 
-def collect_bundles(tag, platform, root, destination):
+def collect_bundles(tag, platform, root, destination, *, nsis_only=False):
     allowed = bundles(release_version(tag))[platform]
+    if nsis_only:
+        require(platform == "windows-x86_64", "NSIS requires Windows")
+        # The hosted MSI job completes this set before assemble checks it.
+        allowed = {name for name in allowed if name.endswith("-setup.exe")}
     root = root.resolve()
     sources = set()
     for raw_path in json.loads(os.environ["TAURI_ARTIFACT_PATHS"]):
@@ -155,6 +159,7 @@ def main():
     commands.add_parser("verify-version")
     commands.add_parser("verify-tag")
     collect = commands.add_parser("collect-bundles")
+    collect.add_argument("--nsis-only", action="store_true")
     collect.add_argument("platform")
     collect.add_argument("root", type=Path)
     collect.add_argument("destination", type=Path)
@@ -172,7 +177,7 @@ def main():
         elif args.command == "verify-tag":
             verify_tag(tag)
         elif args.command == "collect-bundles":
-            collect_bundles(tag, args.platform, args.root, args.destination)
+            collect_bundles(tag, args.platform, args.root, args.destination, nsis_only=args.nsis_only)
         elif args.command == "assemble":
             assemble(tag, args.artifacts, args.destination)
         else:

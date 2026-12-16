@@ -161,10 +161,16 @@ jobs:
       # can write to GitHub Releases.
       - name: Build desktop installers
         id: tauri
+        env:
+          # The action otherwise launches Finder through AppleScript on CI.
+          TAURI_BUNDLER_DMG_IGNORE_CI: "false"
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         with:
           projectPath: gui
-          args: --target ${{ matrix.platform.target }} -- --locked
+          args: >-
+            --target ${{ matrix.platform.target }}
+            ${{ runner.os == 'Windows' && runner.environment == 'self-hosted' && '--bundles nsis' || '' }}
+            -- --locked
 
       - name: Verify macOS daemon, GUI and app architectures
         if: runner.os == 'macOS'
@@ -188,7 +194,9 @@ jobs:
           PLATFORM: ${{ matrix.platform.name }}
           TARGET: ${{ matrix.platform.target }}
         shell: bash
-        run: python scripts/release-assets.py collect-bundles "$PLATFORM" "gui/src-tauri/target/$TARGET/release/bundle" dist-bin
+        run: >-
+          python scripts/release-assets.py collect-bundles "$PLATFORM" "gui/src-tauri/target/$TARGET/release/bundle" dist-bin
+          ${{ runner.os == 'Windows' && runner.environment == 'self-hosted' && '--nsis-only' || '' }}
 
       # Package the portable daemon binary as a tarball / zip so
       # users who don't want the GUI installer can `curl | tar` it.
@@ -253,6 +261,58 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # Windows Installer denies ICE validation to the restricted batch account.
+  # Run only WiX on GitHub using the compiled GUI from this run.
+  windows-msi:
+    name: Package and validate Windows MSI
+    needs: [builders, bundles]
+    if: contains(fromJSON(needs.builders.outputs.available || '[]'), 'mom-win-x64')
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-windows-x86_64
+          path: dist-bin
+      - name: Verify and extract the portable GUI
+        shell: bash
+        run: |
+          set -euo pipefail
+          gui="gui/src-tauri/target/$TARGET/release"
+          mkdir -p "$gui"
+          archive=myownmesh-gui-windows-x86_64.zip
+          (cd dist-bin && sha256sum -c "$archive.sha256")
+          7z e "dist-bin/$archive" myownmesh-gui.exe "-o$gui"
+          test -s "$gui/myownmesh-gui.exe"
+      - uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88.0
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: gui/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.23.0"
+          cache: pnpm
+          cache-dependency-path: gui/pnpm-lock.yaml
+      - name: Bundle the existing Windows executable
+        working-directory: gui
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm tauri bundle --verbose --target "$TARGET" --bundles msi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-msi
+          path: gui/src-tauri/target/${{ env.TARGET }}/release/bundle/msi/*.msi
+          if-no-files-found: error
+          overwrite: true
+
   appliance:
     name: Build (${{ matrix.platform.name }})
     needs: preflight
@@ -302,7 +362,11 @@ jobs:
 
   publish:
     name: Verify and publish the draft
-    needs: [bundles, appliance]
+    needs: [bundles, appliance, windows-msi]
+    # Hosted Windows already built both installers in the original matrix.
+    if: >-
+      ${{ !cancelled() && needs.bundles.result == 'success' && needs.appliance.result == 'success' &&
+          (needs.windows-msi.result == 'success' || needs.windows-msi.result == 'skipped') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -317,6 +381,11 @@ jobs:
         with:
           path: build-artifacts
           pattern: release-*
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.windows-msi.result == 'success'
+        with:
+          name: windows-msi
+          path: build-artifacts/release-windows-x86_64
       - name: Validate complete build output
         run: python3 scripts/release-assets.py assemble build-artifacts staged
       - name: Upload and verify GitHub draft before publication
