@@ -478,6 +478,17 @@ async fn evict_converges_and_drops_the_member_on_a_gossip_peer() {
         !rostered(&bob_state, carol_id.public_id()),
         "an evicted member must be dropped from a gossip peer's roster"
     );
+    // Each proposal has a single identity on both peers, even when a
+    // rapid eviction needs a timestamp beyond the current wall clock.
+    // Roster removal alone can be transient if gossip later merges a
+    // second copy of the grant with a different timestamp.
+    let authored = alice_state.governance_state.read().member_log.clone();
+    let received = bob_state.governance_state.read().member_log.clone();
+    assert_eq!(authored.len(), 2, "expected one admission and one eviction");
+    assert_eq!(
+        received, authored,
+        "both peers must agree on member history"
+    );
     // The owner is still authorised on Bob (the prune keeps genuine members).
     assert!(
         rostered(&bob_state, alice_id.public_id()),
