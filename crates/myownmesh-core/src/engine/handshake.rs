@@ -53,9 +53,7 @@ fn fresh_nonce() -> String {
     data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase()
 }
 
-fn hybrid_offer_payload(classical: &[u8]) -> Vec<u8> {
-    [b"myownmesh-hybrid-tls-v1:".as_slice(), classical].concat()
-}
+use myownmesh_protocol::exchange::{response, verify_response};
 
 /// Kick off the handshake — called once the data channel opens.
 /// Sends the first hello and schedules the timeout watchdog.
@@ -273,21 +271,8 @@ pub async fn on_hello(state: &Arc<NetworkState>, device_id: &str, hello: HelloMe
         signing::pubkey_part(device_id),
         &channel_binding,
     );
-    let signature = signing::sign_with(state.identity.signing_key(), &payload);
-    let hybrid_signature = signing::sign_with(
-        state.identity.signing_key(),
-        &hybrid_offer_payload(&payload),
-    );
-    if let Err(e) = send_to_peer(
-        state,
-        device_id,
-        &MeshMessage::AuthResponse(AuthResponseMessage {
-            signature,
-            hybrid_signature: Some(hybrid_signature),
-        }),
-    )
-    .await
-    {
+    let response = response(state.identity.signing_key(), &payload);
+    if let Err(e) = send_to_peer(state, device_id, &MeshMessage::AuthResponse(response)).await {
         state.log_diag_with(
             crate::events::DiagLevel::Error,
             "handshake",
@@ -353,29 +338,10 @@ pub async fn on_auth_response(
         state.identity.public_id(),
         &channel_binding,
     );
-    let ok = match signing::verify(device_id, &payload, &resp.signature) {
-        Ok(v) => v,
+    let hybrid = match verify_response(device_id, &payload, &resp) {
+        Ok(hybrid) => hybrid,
         Err(e) => {
-            warn!(peer = %device_id, "verify failed: {e}");
-            false
-        }
-    };
-    if !ok {
-        warn!(peer = %device_id, "auth_response signature did not verify");
-        super::drop_peer(state, device_id, DropReason::AuthFailed).await;
-        return;
-    }
-
-    let hybrid = match resp.hybrid_signature.as_deref() {
-        None => false,
-        Some(signature)
-            if signing::verify(device_id, &hybrid_offer_payload(&payload), signature)
-                .unwrap_or(false) =>
-        {
-            true
-        }
-        _ => {
-            warn!(peer = %device_id, "hybrid capability proof did not verify");
+            warn!(peer = %device_id, "device authentication proof failed: {e}");
             super::drop_peer(state, device_id, DropReason::AuthFailed).await;
             return;
         }
@@ -383,34 +349,8 @@ pub async fn on_auth_response(
     advance_authentication(state, device_id, Exchange::Verified { hybrid }).await;
 }
 
-pub(super) enum Exchange {
-    TlsEstablished,
-    Responded,
-    Verified { hybrid: bool },
-}
-
-// Both halves of the signed exchange must be on the ordered channel before
-// TLS can start. Duplicate Hellos are harmless, including during retries.
-fn next_handshake(
-    current: Handshake,
-    event: Exchange,
-    require_hybrid: bool,
-) -> Result<Handshake, ()> {
-    use Handshake::*;
-    let hybrid = match (current, event) {
-        (NegotiatingHybrid, Exchange::TlsEstablished) => return Ok(Hybrid),
-        (Waiting, Exchange::Responded) => return Ok(ResponseSent),
-        (Waiting, Exchange::Verified { hybrid }) => return Ok(ProofVerified { hybrid }),
-        (ResponseSent, Exchange::Verified { hybrid })
-        | (ProofVerified { hybrid }, Exchange::Responded) => hybrid,
-        _ => return Ok(current),
-    };
-    match (hybrid, require_hybrid) {
-        (true, _) => Ok(NegotiatingHybrid),
-        (false, false) => Ok(Classical),
-        (false, true) => Err(()),
-    }
-}
+use myownmesh_protocol::exchange::next_handshake;
+pub(super) use myownmesh_protocol::exchange::Exchange;
 
 pub(super) async fn advance_authentication(
     state: &Arc<NetworkState>,
@@ -440,7 +380,7 @@ pub(super) async fn advance_authentication(
         (next, session, peer.epoch)
     };
     match next {
-        Err(()) => {
+        Err(_) => {
             warn!(peer = %device_id, "required hybrid proof missing");
             super::drop_peer(state, device_id, DropReason::AuthFailed).await;
             return;
@@ -722,7 +662,7 @@ mod tests {
             for strict in [true, false] {
                 let expected = match (hybrid, strict) {
                     (true, _) => Ok(NegotiatingHybrid),
-                    (false, true) => Err(()),
+                    (false, true) => Err(myownmesh_protocol::exchange::HybridRequired),
                     _ => Ok(Classical),
                 };
                 let proof = next_handshake(Waiting, Verified { hybrid }, strict).unwrap();

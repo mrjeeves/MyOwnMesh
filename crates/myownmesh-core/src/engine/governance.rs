@@ -169,7 +169,10 @@ pub async fn propose(
     // A member change is identified in part by its timestamp. Send exactly
     // what we persist, even when the clock advances during the save or the
     // preceding change forced the next timestamp past the wall clock.
-    let created_at = member_tier_timestamp(state, &variant);
+    let created_at = {
+        let gov = state.governance_state.read();
+        network_state::proposal_timestamp(now_unix(), &variant, &gov.roles, &gov.member_log)?
+    };
     let proposal = Proposal {
         id: id.clone(),
         created_at,
@@ -1482,58 +1485,6 @@ fn canonicalize_signers(
         .into_iter()
         .map(|(s, g)| (s.clone(), g.clone()))
         .unzip()
-}
-
-/// The pubkey a member-tier transition acts on, if it is one.
-fn member_entry_target(t: &Transition) -> Option<&str> {
-    match &t.variant {
-        TransitionVariant::RoleGrant { target, .. }
-        | TransitionVariant::RoleRevoke { target }
-        | TransitionVariant::Evict { target } => Some(target.as_str()),
-        _ => None,
-    }
-}
-
-/// Timestamp to stamp on a newly-authored transition. Member-tier entries
-/// (member admit/remove) converge by last-writer-wins on `at`
-/// ([`network_state::verify_member_log`]), so a re-admit that follows an evict
-/// of the same device must carry a **strictly-later** `at` — otherwise the
-/// evict tombstone keeps winning and the re-admit silently no-ops. We stamp one
-/// past the newest existing member-log entry for that target (across every
-/// author, since the member log is union-merged), never earlier than the wall
-/// clock. Governance-tier transitions order by log position, not `at`, so they
-/// just take the wall clock.
-fn member_tier_timestamp(state: &Arc<EngineState>, variant: &TransitionVariant) -> u64 {
-    let now = now_unix();
-    let gov = state.governance_state.read();
-    let target = match variant {
-        TransitionVariant::RoleGrant {
-            target,
-            role: Role::Member,
-        } => target.as_str(),
-        // A revoke rides the member log (and needs the monotonic stamp) only when
-        // it targets a plain member; a revoke of an owner/manager stays governance
-        // tier and just demotes, so it takes the wall clock below.
-        TransitionVariant::RoleRevoke { target } if gov.role_of(target) == Role::Member => {
-            target.as_str()
-        }
-        // An evict is tombstoned in the member log at *either* tier (see
-        // `try_ratify`) — to suppress the target's member-tier admit — so it must
-        // ALWAYS be stamped strictly past the target's newest member-log entry.
-        // Otherwise a same-second admit wins the last-writer-wins tie and the
-        // evicted device survives: a promoted owner/manager keeps the plain-member
-        // admit it was given before promotion, and re-appears fleet-wide.
-        TransitionVariant::Evict { target } => target.as_str(),
-        _ => return now,
-    };
-    let newest = gov
-        .member_log
-        .iter()
-        .filter(|t| member_entry_target(t) == Some(target))
-        .map(|t| t.at)
-        .max()
-        .unwrap_or(0);
-    now.max(newest.saturating_add(1))
 }
 
 /// Whether two transitions carry the same signer *set*, order-independent.

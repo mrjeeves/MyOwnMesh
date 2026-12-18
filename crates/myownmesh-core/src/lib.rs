@@ -98,18 +98,18 @@ pub mod config;
 pub mod custody;
 pub mod dirs;
 pub mod engine;
-pub mod error;
+pub use myownmesh_protocol::error;
 pub mod events;
 pub mod handle;
 pub mod identity;
 pub mod network_state;
 pub(crate) mod persist;
-pub mod protocol;
+pub use myownmesh_protocol::protocol;
 pub mod roster;
 pub mod rpc;
 pub mod services;
 pub mod signing;
-pub mod topology;
+pub use myownmesh_protocol::topology;
 pub mod transport;
 pub mod verification;
 
@@ -139,22 +139,4 @@ pub use services::{
 };
 pub use topology::Topology;
 
-/// Domain-separation tag prefixed to every signed handshake payload.
-/// A signature obtained for one protocol step cannot be replayed in
-/// another (e.g. a different version of MyOwnMesh, or any other product
-/// that signs ed25519 challenges).
-pub const SIGN_DOMAIN_TAG: &str = "myownmesh-mesh-auth-v1:";
-
-/// App-id used to derive the Trystero room handle. Two MyOwnMesh peers
-/// with the same `network_id` and the same app-id meet in the same
-/// signaling room; peers with mismatching app-ids never see each
-/// other. Overridable via the `MYOWNMESH_TRYSTERO_APP_ID` env var so
-/// downstream forks can isolate their fleet.
-pub const TRYSTERO_APP_ID: &str = "myownmesh-cloud-mesh-v1";
-
-/// Wire-protocol version. Stays at 1 across additive changes (new
-/// optional fields, new message kinds); a v1 receiver getting an
-/// unknown message kind silently drops it. Bump only when an existing
-/// message's wire shape changes incompatibly — finer-grained
-/// capability negotiation happens in [`protocol::features`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub use myownmesh_protocol::{PROTOCOL_VERSION, SIGN_DOMAIN_TAG, TRYSTERO_APP_ID};

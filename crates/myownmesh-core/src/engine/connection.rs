@@ -11,7 +11,6 @@ use std::time::Instant;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
-use crate::handle::DataProtection;
 use crate::protocol::CapabilityAdvert;
 use crate::transport::{
     IceCandidateKind, IceCandidateStats, LocalIceCandidate, PeerDiag, PeerSession,
@@ -45,43 +44,7 @@ pub enum PeerStatus {
     Error,
 }
 
-/// One progression per WebRTC session. Either half of the signed exchange
-/// may arrive first. Only the two established states can reach approval.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Handshake {
-    #[default]
-    Waiting,
-    ResponseSent,
-    ProofVerified {
-        hybrid: bool,
-    },
-    NegotiatingHybrid,
-    Classical,
-    Hybrid,
-    Closing,
-}
-
-impl Handshake {
-    pub fn protection(self) -> Option<DataProtection> {
-        match self {
-            Self::Classical => Some(DataProtection::ClassicalDtls),
-            Self::Hybrid => Some(DataProtection::HybridTls),
-            Self::NegotiatingHybrid => Some(DataProtection::NegotiatingHybrid),
-            _ => None,
-        }
-    }
-
-    pub fn authenticated(self) -> bool {
-        matches!(self, Self::Classical | Self::Hybrid)
-    }
-
-    pub fn exchanging(self) -> bool {
-        matches!(
-            self,
-            Self::Waiting | Self::ResponseSent | Self::ProofVerified { .. }
-        )
-    }
-}
+pub(crate) use myownmesh_protocol::exchange::Handshake;
 
 #[derive(Debug, Clone)]
 pub struct PeerStateData {

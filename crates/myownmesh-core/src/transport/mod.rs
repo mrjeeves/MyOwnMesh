@@ -15,7 +15,7 @@
 //!   races on per-peer state.
 
 pub mod diag;
-pub(crate) mod hybrid;
+pub(crate) use myownmesh_protocol::hybrid;
 pub mod ice;
 #[cfg(test)]
 mod nack_history_tests;

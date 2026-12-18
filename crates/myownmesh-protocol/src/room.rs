@@ -4,7 +4,7 @@
 //! MyOwnMesh agree on the same handle for the same `(app_id,
 //! network_id)` pair.
 //!
-//! Default `app_id` is [`myownmesh_core::TRYSTERO_APP_ID`]. Forks
+//! Default `app_id` is `crate::TRYSTERO_APP_ID`. Forks
 //! that want isolation choose their own app-id and the derived
 //! handles diverge automatically — no per-fork denylist needed.
 
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 /// Derive the 64-char hex room-handle for a `(app_id, network_id)`
 /// pair. Inputs are NUL-free strings; no normalization beyond the
 /// caller's own (the engine calls
-/// [`myownmesh_core::normalize_network_id`] first).
+/// `crate::identity::normalize_network_id` first).
 pub fn derive_room_handle(app_id: &str, network_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(app_id.as_bytes());

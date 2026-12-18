@@ -2,6 +2,7 @@
 resolver = "2"
 exclude = ["vendor/interceptor", "vendor/webrtc-util", "vendor/turn", "vendor/webrtc-mdns"]
 members = [
+    "crates/myownmesh-protocol",
     "crates/myownmesh-core",
     "crates/myownmesh-signaling",
     "crates/myownmesh-services",
@@ -28,6 +29,7 @@ webrtc-mdns = { path = "vendor/webrtc-mdns" }
 
 [workspace.dependencies]
 # Internal crates
+myownmesh-protocol = { path = "crates/myownmesh-protocol", version = "0.4.3" }
 myownmesh-core = { path = "crates/myownmesh-core", version = "0.4.3" }
 myownmesh-signaling = { path = "crates/myownmesh-signaling", version = "0.4.3" }
 myownmesh-services = { path = "crates/myownmesh-services", version = "0.4.3" }
