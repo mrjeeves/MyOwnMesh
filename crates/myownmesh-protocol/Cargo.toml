@@ -1,0 +1,29 @@
+[package]
+name = "myownmesh-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable MyOwnMesh wire protocol, governance and peer state"
+
+[features]
+nostr = ["dep:secp256k1", "dep:hex", "dep:getrandom"]
+native-tls = ["dep:rustls", "rustls/aws_lc_rs"]
+browser-tls = ["dep:rustls", "dep:rustls-pq-addon", "dep:ring", "dep:rustls-pki-types"]
+
+[dependencies]
+hex = { workspace = true, optional = true }
+secp256k1 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true, features = ["js"] }
+bytes.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+rustls = { workspace = true, optional = true }
+ring = { version = "0.17.14", features = ["wasm32_unknown_unknown_js"], optional = true }
+rustls-pq-addon = { version = "=0.0.2", default-features = false, features = ["x25519"], optional = true }
+rustls-pki-types = { version = "1", features = ["web"], optional = true }

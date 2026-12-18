@@ -262,6 +262,19 @@ fn dedup_key(msg: &SignalingInbound) -> Option<u64> {
     Some(h.finish())
 }
 
+fn translate_nostr(inbound: NostrInbound) -> Option<SignalingInbound> {
+    match inbound {
+        NostrInbound::PeerAnnounced { device_id } => canonical_wire_device_id(device_id)
+            .map(|device_id| SignalingInbound::PeerAnnounced { device_id }),
+        // A relay synthesizes the very same event on socket loss
+        // as a voluntary leave. It cannot speak for an authenticated
+        // WebRTC session. The data channel and heartbeat own liveness.
+        NostrInbound::PeerLeft { device_id } => canonical_wire_device_id(device_id)
+            .map(|device_id| SignalingInbound::DiscoveryLost { device_id }),
+        NostrInbound::Message { from, msg } => translate_message(from, msg),
+    }
+}
+
 /// Translate one driver-level directed message into the engine's
 /// inbound shape — shared by every driver pump so the transports
 /// can't drift.
@@ -463,17 +476,7 @@ fn attach_nostr_with(
     // the shared gate (cross-driver dedup when mDNS is also attached).
     tokio::spawn(async move {
         while let Some(inbound) = in_rx.recv().await {
-            let translated = match inbound {
-                NostrInbound::PeerAnnounced { device_id } => canonical_wire_device_id(device_id)
-                    .map(|device_id| SignalingInbound::PeerAnnounced { device_id }),
-                // An intelligent relay told us the peer's signaling socket
-                // dropped — tear the peer down now rather than waiting for
-                // the heartbeat timeout.
-                NostrInbound::PeerLeft { device_id } => canonical_wire_device_id(device_id)
-                    .map(|device_id| SignalingInbound::PeerLeft { device_id }),
-                NostrInbound::Message { from, msg } => translate_message(from, msg),
-            };
-            let Some(translated) = translated else {
+            let Some(translated) = translate_nostr(inbound) else {
                 continue;
             };
             if !gate.deliver(translated) {
@@ -830,6 +833,18 @@ fn spawn_fanout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_departure_only_invalidates_discovery() {
+        let id = crate::identity::Identity::ephemeral()
+            .public_id()
+            .to_owned();
+        let message = NostrInbound::PeerLeft {
+            device_id: id.clone(),
+        };
+        assert!(matches!(translate_nostr(message),
+            Some(SignalingInbound::DiscoveryLost { device_id }) if device_id == id));
+    }
 
     fn gate_with_rx() -> (Arc<InboundGate>, mpsc::UnboundedReceiver<SignalingInbound>) {
         let (tx, rx) = mpsc::unbounded_channel();

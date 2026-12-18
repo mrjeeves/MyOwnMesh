@@ -958,8 +958,11 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             state.log_diag_with(
                 crate::events::DiagLevel::Debug,
                 "signaling",
-                format!("mDNS discovery lost; transport unchanged: {}", short_peer(&device_id)),
-                serde_json::json!({ "peer": device_id, "driver": "mdns", "action": "discovery_only" }),
+                format!(
+                    "discovery lost; transport unchanged: {}",
+                    short_peer(&device_id)
+                ),
+                serde_json::json!({ "peer": device_id, "action": "discovery_only" }),
             );
         }
         SignalingInbound::PeerLeft { device_id } => {

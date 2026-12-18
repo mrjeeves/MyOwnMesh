@@ -16,6 +16,7 @@ name = "myownmesh_core"
 path = "src/lib.rs"
 
 [dependencies]
+myownmesh-protocol = { workspace = true, features = ["native-tls"] }
 myownmesh-signaling = { workspace = true }
 
 tokio = { workspace = true }

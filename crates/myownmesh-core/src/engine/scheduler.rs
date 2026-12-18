@@ -3,29 +3,7 @@
 //! rationale on each one. Do not relax without understanding the
 //! field-discovered behavior the value defends.
 
-/// Time-to-live on the hello → auth_response watchdog. If the
-/// peer doesn't reply in this window the connection is torn down
-/// and rebuilt from scratch.
-pub const HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
-
-/// Delays between hello retries inside a single handshake.
-/// Three attempts: first at +5 s, second at +7 s, third at +10 s.
-/// Not exponential — the second attempt is fast (before the user
-/// gets impatient) and the third backs off so we don't fill the
-/// data channel with retries when the other side is genuinely
-/// not coming back.
-pub const HANDSHAKE_HELLO_RETRY_SCHEDULE_MS: &[u64] = &[5_000, 7_000, 10_000];
-
-/// Heartbeat ping cadence on active connections.
-pub const HEARTBEAT_INTERVAL_MS: u64 = 30_000;
-
-/// Peer silent past this (no inbound ping or app frame) triggers a
-/// drop + rebuild — the link is treated as dead and re-established
-/// from scratch rather than restarted in place.
-pub const HEARTBEAT_TIMEOUT_MS: u64 = 30_000;
-
-/// Tick gap above this counts as a wake event (~ resume from sleep).
-pub const WAKE_DETECTION_THRESHOLD_MS: u64 = HEARTBEAT_INTERVAL_MS * 2;
+pub use myownmesh_protocol::liveness::*;
 
 /// Coalesce wake events fired within this window — multiple
 /// sources may detect the same wake.

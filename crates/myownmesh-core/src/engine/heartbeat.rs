@@ -12,7 +12,7 @@ use crate::protocol::keepalive::{PingMessage, PongMessage};
 use crate::protocol::MeshMessage;
 
 use super::connection::PeerStatus;
-use super::scheduler::{HEARTBEAT_TIMEOUT_MS, WAKE_DETECTION_THRESHOLD_MS};
+use super::scheduler::peer_timed_out;
 use super::state::NetworkState;
 
 /// Periodic engine tick — fired by the driver every
@@ -43,7 +43,6 @@ pub async fn tick(state: &Arc<NetworkState>) {
     // any that exceed the (timeout + wake threshold) combined window —
     // the wake-threshold buffer prevents a long-paused tokio runtime
     // from immediately tearing down every peer the moment it resumes.
-    let stale_cutoff_ms = HEARTBEAT_TIMEOUT_MS + WAKE_DETECTION_THRESHOLD_MS;
     let stale: Vec<(String, u64)> = state
         .peers
         .iter()
@@ -56,7 +55,7 @@ pub async fn tick(state: &Arc<NetworkState>) {
                 .last_recv_at
                 .map(|t| now.duration_since(t).as_millis() as u64);
             match elapsed {
-                Some(ms) if ms > stale_cutoff_ms => Some((e.key().clone(), e.value().epoch)),
+                Some(ms) if peer_timed_out(ms) => Some((e.key().clone(), e.value().epoch)),
                 _ => None,
             }
         })

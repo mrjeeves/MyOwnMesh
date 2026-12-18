@@ -52,7 +52,7 @@ impl Feature {
 
 /// The set of features this build advertises to peers. Embedders
 /// that subset MyOwnMesh's API (e.g. headless-only, no RPC) can
-/// override at the [`crate::handle::Mesh::open`] boundary.
+/// override at the `Mesh::open` boundary.
 pub const ADVERTISED_FEATURES: &[&str] = &[
     Feature::HYBRID_TLS_V1,
     Feature::RING_TOPOLOGY,

@@ -22,11 +22,11 @@ use crate::error::{Error, Result};
 
 // Each ordered RTC message carries a slice of the same TLS stream.
 // Application frame lengths travel inside TLS, independent of SCTP boundaries.
-pub(crate) const PREFIX: &[u8] = b"\0MOMTLS\x01";
+pub const PREFIX: &[u8] = b"\0MOMTLS\x01";
 const ALPN: &[u8] = b"myownmesh-framed-data-v1";
-pub(crate) const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 // webrtc 0.13 receives into a u16::MAX buffer. Include the prefix in the budget.
-pub(crate) const MAX_PACKET: usize = u16::MAX as usize;
+pub const MAX_PACKET: usize = u16::MAX as usize;
 
 fn error(error: impl std::fmt::Display) -> Error {
     Error::Verification(format!("hybrid TLS: {error}"))
@@ -35,10 +35,23 @@ fn error(error: impl std::fmt::Display) -> Error {
 fn provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     PROVIDER.get_or_init(|| {
+        // Ring supplies the other primitives. Replace its default key
+        // exchange list in full before constructing either TLS config.
+        #[allow(deprecated)]
         let mut provider = rustls::crypto::ring::default_provider();
         // There is a separate, explicit legacy path. This TLS connection
         // has exactly one acceptable group and cannot negotiate classical.
-        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        #[cfg(feature = "native-tls")]
+        {
+            provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        }
+        #[cfg(not(feature = "native-tls"))]
+        {
+            static GROUP: OnceLock<rustls_pq_addon::X25519MlKem768> = OnceLock::new();
+            provider.kx_groups =
+                vec![GROUP
+                    .get_or_init(|| rustls_pq_addon::X25519MlKem768::new(provider.secure_random))];
+        }
         Arc::new(provider)
     })
 }
@@ -175,12 +188,12 @@ impl ClientCertVerifier for PeerKey {
     }
 }
 
-pub(crate) struct HybridChannel {
+pub struct HybridChannel {
     tls: Connection,
     pending: Vec<u8>,
 }
 
-pub(crate) struct Received {
+pub struct Received {
     pub reply: Option<Bytes>,
     pub payload: Option<Bytes>,
     pub completed: bool,
@@ -310,6 +323,19 @@ impl HybridChannel {
     }
 }
 
+/// Split one prefixed flight into SCTP messages. Most flights fit in
+/// one message and never need another allocation.
+pub fn packets(mut wire: Bytes) -> impl Iterator<Item = Bytes> {
+    let first = wire.split_to(wire.len().min(MAX_PACKET));
+    std::iter::once(first).chain(std::iter::from_fn(move || {
+        if wire.is_empty() {
+            return None;
+        }
+        let fragment = wire.split_to(wire.len().min(MAX_PACKET - PREFIX.len()));
+        Some(Bytes::from([PREFIX, &fragment].concat()))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,11 +362,15 @@ mod tests {
         let payload = vec![b'x'; 256 * 1024];
         let records = client.seal(&payload).unwrap();
         assert!(!records.windows(128).any(|window| window == [b'x'; 128]));
-        let ciphertext = &records[PREFIX.len()..];
         let mut received = None;
-        for fragment in ciphertext.chunks(MAX_PACKET - PREFIX.len()) {
+        let ciphertext = &records[PREFIX.len()..];
+        for packet in packets(records.clone()) {
             assert!(received.is_none());
-            received = server.receive(fragment).unwrap().payload;
+            assert!(packet.len() <= MAX_PACKET);
+            received = server
+                .receive(packet.strip_prefix(PREFIX).unwrap())
+                .unwrap()
+                .payload;
         }
         assert_eq!(received.as_deref(), Some(payload.as_slice()));
         assert!(server.receive(&ciphertext[..1024 * 20]).is_err());

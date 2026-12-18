@@ -19,5 +19,5 @@ pub mod defaults;
 pub mod denylist;
 pub mod driver;
 pub mod event;
-pub mod handle;
+pub use myownmesh_protocol::room as handle;
 pub mod shuffle;

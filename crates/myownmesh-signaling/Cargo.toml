@@ -25,6 +25,7 @@ path = "src/lib.rs"
 system-dnssd = []
 
 [dependencies]
+myownmesh-protocol = { workspace = true, features = ["nostr"] }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-tungstenite = { workspace = true }
@@ -40,7 +41,6 @@ data-encoding = { workspace = true }
 hex = { workspace = true }
 bytes = { workspace = true }
 rand = { workspace = true }
-secp256k1 = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

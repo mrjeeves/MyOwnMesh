@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info, trace, warn};
 
 use super::event::{
-    make_event, now_secs, NostrEvent, NostrIdentity, SIGNALING_EPHEMERAL_KIND, SIGNALING_EVENT_KIND,
+    now_secs, NostrEvent, NostrIdentity, SIGNALING_EPHEMERAL_KIND, SIGNALING_EVENT_KIND,
 };
 use super::handle::derive_room_handle;
 use super::shuffle::select_top_n;
@@ -74,9 +74,8 @@ pub struct NostrDriverConfig {
 pub enum NostrInbound {
     /// A peer announced their presence in the room.
     PeerAnnounced { device_id: String },
-    /// A peer's signaling connection dropped — an intelligent relay told
-    /// us the instant the peer's socket closed, so the engine can tear
-    /// the peer down promptly instead of waiting for a heartbeat timeout.
+    /// A departure from discovery. A relay may synthesize this on
+    /// WebSocket loss while the authenticated peer remains healthy.
     PeerLeft { device_id: String },
     /// A peer addressed us directly with a signaling message.
     Message { from: String, msg: SignalingMessage },
@@ -439,28 +438,7 @@ fn build_req(shared: &DriverShared, sub_id: &str, compat: bool) -> String {
     Value::Array(arr).to_string()
 }
 
-/// Deterministic ±15% jitter on a timer, seeded from the device id and a
-/// per-use salt, so co-restarted nodes (a site-wide power blip, a relay
-/// outage ending) don't fire their timers in lockstep forever. Pure —
-/// same inputs, same wait — which keeps tests exact.
-fn jittered_ms(base_ms: u64, seed: &str, salt: u64) -> u64 {
-    use sha2::{Digest, Sha256};
-    if base_ms == 0 {
-        return 0;
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(seed.as_bytes());
-    hasher.update(salt.to_le_bytes());
-    let digest = hasher.finalize();
-    let raw = u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
-    // Map to [-15%, +15%] of base.
-    let span = base_ms * 30 / 100;
-    if span == 0 {
-        return base_ms;
-    }
-    let offset = raw % (span + 1);
-    base_ms - (base_ms * 15 / 100) + offset
-}
+use myownmesh_protocol::liveness::{jittered_ms, RelayRetryState, RELAY_STABLE_SESSION_MS};
 
 /// Window size of `seen_event_ids` — re-exported from
 /// [`crate::upstream`] which catalogues the rationale alongside the
@@ -473,50 +451,6 @@ use crate::upstream::SEEN_EVENT_CAPACITY;
 struct RelayHandle {
     url: String,
     connected: bool,
-}
-
-/// A WebSocket upgrade is not proof that a Nostr relay admitted the
-/// session. Public relays commonly upgrade first, then send a NOTICE and
-/// close over policy/capacity. Only an EOSE for our room subscription proves
-/// the session is usable; it must then remain up long enough to reset retry
-/// history, or a fast-closing relay can trap us in a two-second flap forever.
-const RELAY_STABLE_SESSION_MS: u64 = 10_000;
-
-#[derive(Debug, Default)]
-struct RelayRetryState {
-    backoff_attempt: u32,
-    failed_attempts: u32,
-    ever_admitted: bool,
-}
-
-impl RelayRetryState {
-    fn note_failure(&mut self) -> u32 {
-        self.failed_attempts = self.failed_attempts.saturating_add(1);
-        self.failed_attempts
-    }
-
-    fn note_admitted(&mut self) -> bool {
-        let first = !self.ever_admitted;
-        self.ever_admitted = true;
-        first
-    }
-
-    fn note_stable(&mut self) -> u32 {
-        let recovered_after = self.failed_attempts;
-        self.failed_attempts = 0;
-        self.backoff_attempt = 0;
-        recovered_after
-    }
-
-    fn reset_forced_reconnect(&mut self) {
-        self.backoff_attempt = 0;
-    }
-
-    fn next_wait_ms(&mut self, seed: &str) -> u64 {
-        self.backoff_attempt = (self.backoff_attempt + 1).min(6);
-        let base_ms = (1u64 << self.backoff_attempt).min(60) * 1_000;
-        jittered_ms(base_ms, seed, self.backoff_attempt as u64)
-    }
 }
 
 fn record_relay_failure(state: &mut RelayRetryState, url: &str, reason: &str) {
@@ -1146,23 +1080,8 @@ fn handle_inbound_frame(
             // is always explicitly addressed. Accepting an undirected Offer or
             // an embedded peer_id from another device creates ambiguous peer-map
             // keys and lets one event mutate another peer's session.
-            if envelope.msg.peer_id() != envelope.from {
-                trace!(
-                    relay = %short(url),
-                    envelope_from = %envelope.from,
-                    claimed_peer = %envelope.msg.peer_id(),
-                    "nostr signaling sender mismatch dropped"
-                );
-                return Ok(());
-            }
-            let broadcast = matches!(
-                &envelope.msg,
-                SignalingMessage::Announce { .. } | SignalingMessage::Leave { .. }
-            );
-            if (broadcast && envelope.to.is_some())
-                || (!broadcast && envelope.to.as_deref() != Some(shared.device_id.as_str()))
-            {
-                trace!(relay = %short(url), "nostr signaling recipient shape dropped");
+            if !envelope.addressed_to(&shared.device_id) {
+                trace!(relay = %short(url), "invalid signaling sender or recipient dropped");
                 return Ok(());
             }
 
@@ -1252,15 +1171,7 @@ fn handle_inbound_frame(
     Ok(())
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct SignalingEnvelope {
-    from: String,
-    /// Recipient device id, or None for a broadcast (announce).
-    #[serde(default)]
-    to: Option<String>,
-    #[serde(flatten)]
-    msg: SignalingMessage,
-}
+use myownmesh_protocol::{event::sign_envelope, signaling::SignalingEnvelope};
 
 /// The one announce builder — the periodic ticker, the per-session
 /// open-announce, and the engine-driven reactive announce all publish
@@ -1275,13 +1186,7 @@ fn build_announce_event(shared: &DriverShared) -> NostrEvent {
             caps: vec![SIG_CAP_PTAG.to_string()],
         },
     };
-    make_event(
-        &shared.identity,
-        SIGNALING_EVENT_KIND,
-        vec![vec!["r".into(), shared.room_handle.clone()]],
-        serde_json::to_string(&envelope).expect("serialize ok"),
-        now_secs(),
-    )
+    sign_envelope(&shared.identity, &shared.room_handle, &envelope, now_secs())
 }
 
 /// Cap on the outbound replay buffer — see [`DriverShared::outbound_replay`].
@@ -1357,20 +1262,8 @@ async fn run_outbound_pump(shared: Arc<DriverShared>, cancel: Arc<std::sync::ato
                         peer_id: shared.device_id.clone(),
                     },
                 };
-                // Broadcast ephemerals are "addressed to the room": the
-                // `["p", room_handle]` tag is what keeps a departure
-                // visible to peers whose subscription has narrowed to
-                // recipient-tagged events only (see `desired_filters`).
-                let event = make_event(
-                    &shared.identity,
-                    SIGNALING_EPHEMERAL_KIND,
-                    vec![
-                        vec!["r".into(), shared.room_handle.clone()],
-                        vec!["p".into(), shared.room_handle.clone()],
-                    ],
-                    serde_json::to_string(&envelope).expect("serialize ok"),
-                    now_secs(),
-                );
+                let event =
+                    sign_envelope(&shared.identity, &shared.room_handle, &envelope, now_secs());
                 (Arc::new(event), SIGNALING_EPHEMERAL_KIND)
             }
             // Directed negotiation carries its recipient both in the
@@ -1384,16 +1277,8 @@ async fn run_outbound_pump(shared: Arc<DriverShared>, cancel: Arc<std::sync::ato
                     to: Some(to.clone()),
                     msg,
                 };
-                let event = make_event(
-                    &shared.identity,
-                    SIGNALING_EPHEMERAL_KIND,
-                    vec![
-                        vec!["r".into(), shared.room_handle.clone()],
-                        vec!["p".into(), to],
-                    ],
-                    serde_json::to_string(&envelope).expect("serialize ok"),
-                    now_secs(),
-                );
+                let event =
+                    sign_envelope(&shared.identity, &shared.room_handle, &envelope, now_secs());
                 (Arc::new(event), SIGNALING_EPHEMERAL_KIND)
             }
         };
@@ -2023,7 +1908,7 @@ mod tests {
         assert!(second >= 3_400, "second retry grows to around four seconds");
 
         assert_eq!(retry.note_stable(), 2);
-        assert_eq!(retry.failed_attempts, 0);
+        assert_eq!(retry.note_stable(), 0);
         let reset = retry.next_wait_ms("device:room:relay");
         assert_eq!(reset, first, "a stable session resets the retry curve");
     }

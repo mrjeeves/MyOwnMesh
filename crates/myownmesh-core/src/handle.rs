@@ -627,13 +627,7 @@ impl JoinedNetwork {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DataProtection {
-    NegotiatingHybrid,
-    ClassicalDtls,
-    HybridTls,
-}
+pub use myownmesh_protocol::exchange::DataProtection;
 
 /// User-facing snapshot of a peer's current view in the engine.
 /// All fields are immutable copies; re-fetch for fresh data.

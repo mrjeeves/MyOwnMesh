@@ -94,6 +94,20 @@ The daemon also uses [signaling](crates/myownmesh-signaling/) for discovery,
 [updater](crates/myownmesh-updater/) for release feeds. You can embed the
 core without the desktop UI or updater.
 
+### Sharing the protocol with a browser
+
+[myownmesh-protocol](crates/myownmesh-protocol/) contains the wire types, device
+authentication, signed membership state, topology, heartbeat and relay retry
+rules. The native engine uses it through `myownmesh-core`. A WebAssembly host
+can select `nostr` and `browser-tls` for the signaling codec and the hybrid TLS
+channel. The host supplies WebSockets, WebRTC, clocks and storage. Native
+builds select `native-tls` for the native TLS provider.
+
+A venue introduces peers and carries connection negotiation. Losing a relay
+subscription leaves an authenticated data channel running. The transport
+and heartbeat detect an actual disconnect. A new connection still needs
+a working discovery and negotiation path.
+
 ## Get started
 
 Pick the persona that matches what you're doing — none of them

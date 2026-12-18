@@ -24,7 +24,7 @@
 //!   - `rpc_request` / `rpc_response` / `rpc_stream_chunk` /
 //!     `rpc_stream_end` for embedder-defined request/response calls
 //!   - Application data over typed user-defined channels (see
-//!     [`crate::events`])
+//!     `events`)
 //!
 //! Forward compat: a receiver getting an unknown `kind` silently
 //! drops the frame. Peers gate optional traffic per-peer via

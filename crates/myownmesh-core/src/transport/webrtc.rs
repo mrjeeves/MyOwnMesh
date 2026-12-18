@@ -1909,14 +1909,10 @@ impl PeerSession {
         Ok(n)
     }
 
-    async fn send_records(&self, mut wire: Bytes) -> Result<usize> {
-        use super::hybrid::{MAX_PACKET, PREFIX};
-        // The common single-packet case reuses the buffer from rustls.
+    async fn send_records(&self, wire: Bytes) -> Result<usize> {
         // The TLS lock spans all fragments so concurrent writers cannot interleave.
-        let first = wire.split_to(wire.len().min(MAX_PACKET));
-        let mut sent = self.send_bootstrap(first).await?;
-        for fragment in wire.chunks(MAX_PACKET - PREFIX.len()) {
-            let packet = Bytes::from([PREFIX, fragment].concat());
+        let mut sent = 0;
+        for packet in super::hybrid::packets(wire) {
             sent += self.send_bootstrap(packet).await?;
         }
         Ok(sent)

@@ -57,7 +57,7 @@ pub enum Error {
 
     /// Per-device custody MFA: enrollment, verification, or a gate
     /// refusal (a custody-affecting governance change attempted without
-    /// a valid second factor). See [`crate::custody`].
+    /// a valid second factor). See `custody`.
     #[error("custody: {0}")]
     Custody(String),
 
