@@ -32,8 +32,11 @@ use webrtc_util::Conn;
 
 use myownmesh_core::config::{TurnCredential, TurnServiceConfig};
 
-use crate::turn_stream::TurnTcpBridge;
+use crate::turn_stream::{TurnTcpBridge, MAX_TCP_CLIENTS};
+use crate::turn_tls::TurnTls;
 use crate::{Error, Result};
+use myownmesh_core::config::TurnTlsConfig;
+use tokio::sync::Semaphore;
 
 /// Smallest burst the per-connection bandwidth cap always allows, so a
 /// single full-size UDP datagram never deadlocks a tiny cap. The average
@@ -286,6 +289,9 @@ pub struct TurnServer;
 pub struct TurnServerHandle {
     server: Server,
     tcp: Option<TurnTcpBridge>,
+    tls: Option<TurnTls>,
+    capacity: Arc<Semaphore>,
+    udp_target: SocketAddr,
     local_addr: SocketAddr,
     relay_ip: IpAddr,
 }
@@ -302,8 +308,27 @@ impl TurnServerHandle {
         self.relay_ip
     }
 
+    pub fn tls_status(&self) -> Option<crate::TurnTlsStatus> {
+        self.tls.as_ref().map(TurnTls::status)
+    }
+
+    /// Hand off TLS without tearing down the UDP engine or clear TCP sessions.
+    pub async fn set_tls(&mut self, tls: Option<TurnTlsConfig>) {
+        if let Some(old) = self.tls.take() {
+            old.stop().await;
+        }
+        if let Some(config) = tls {
+            let bind = SocketAddr::new(self.local_addr.ip(), config.port);
+            self.tls =
+                Some(TurnTls::start(config, bind, self.udp_target, self.capacity.clone()).await);
+        }
+    }
+
     /// Stop the server, closing allocations and the listener.
     pub async fn stop(self) -> Result<()> {
+        if let Some(tls) = self.tls {
+            tls.stop().await;
+        }
         if let Some(tcp) = self.tcp {
             tcp.stop().await;
         }
@@ -464,26 +489,21 @@ impl TurnServer {
         .await
         .map_err(|e| Error::Turn(e.to_string()))?;
 
-        let tcp = if let Some(listener) = tcp_listener {
-            let udp_target = SocketAddr::new(
-                if local_addr.ip().is_unspecified() {
-                    if local_addr.is_ipv4() {
-                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                    } else {
-                        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-                    }
-                } else {
-                    local_addr.ip()
-                },
-                local_addr.port(),
-            );
-            Some(
-                TurnTcpBridge::start(listener, udp_target)
-                    .map_err(|e| Error::Bind(local_addr.to_string(), e))?,
-            )
-        } else {
-            None
-        };
+        let mut udp_target = local_addr;
+        if local_addr.ip().is_unspecified() {
+            udp_target.set_ip(if local_addr.is_ipv4() {
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            });
+        }
+        let capacity = Arc::new(Semaphore::new(MAX_TCP_CLIENTS));
+        let tcp = tcp_listener
+            .map(|listener| {
+                TurnTcpBridge::start(listener, udp_target, capacity.clone(), None)
+                    .map_err(|e| Error::Bind(local_addr.to_string(), e))
+            })
+            .transpose()?;
 
         let relay_ports = if relay_port_min == 0 {
             "OS ephemeral range".to_string()
@@ -499,12 +519,17 @@ impl TurnServer {
             "TURN listening — open UDP {} (control) and the relay ports ({}) at the firewall AND your cloud/provider security group",
             local_addr.port(), relay_ports
         );
-        Ok(TurnServerHandle {
+        let mut handle = TurnServerHandle {
             server,
             tcp,
+            tls: None,
+            capacity,
+            udp_target,
             local_addr,
             relay_ip,
-        })
+        };
+        handle.set_tls(config.tls.clone()).await;
+        Ok(handle)
     }
 }
 
@@ -536,29 +561,29 @@ mod tests {
 
     mod allocation;
 
-    struct TcpTurnConn {
-        reader: AsyncMutex<tokio::net::tcp::OwnedReadHalf>,
-        writer: AsyncMutex<tokio::net::tcp::OwnedWriteHalf>,
+    struct TcpTurnConn<S> {
+        reader: AsyncMutex<tokio::io::ReadHalf<S>>,
+        writer: AsyncMutex<tokio::io::WriteHalf<S>>,
         local: SocketAddr,
         remote: SocketAddr,
     }
 
-    impl TcpTurnConn {
-        async fn connect_to(remote: SocketAddr) -> std::io::Result<Self> {
-            let stream = tokio::net::TcpStream::connect(remote).await?;
-            let local = stream.local_addr()?;
-            let (reader, writer) = stream.into_split();
-            Ok(Self {
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite> TcpTurnConn<S> {
+        fn new(stream: S, local: SocketAddr, remote: SocketAddr) -> Self {
+            let (reader, writer) = tokio::io::split(stream);
+            Self {
                 reader: AsyncMutex::new(reader),
                 writer: AsyncMutex::new(writer),
                 local,
                 remote,
-            })
+            }
         }
     }
 
     #[async_trait]
-    impl Conn for TcpTurnConn {
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Conn
+        for TcpTurnConn<S>
+    {
         async fn connect(&self, _addr: SocketAddr) -> std::result::Result<(), webrtc_util::Error> {
             Ok(())
         }
@@ -628,6 +653,7 @@ mod tests {
         TurnServiceConfig {
             enabled: true,
             tcp_enabled: false,
+            tls: None,
             bind: "127.0.0.1".into(),
             port: 0,
             public_ip: "127.0.0.1".into(),
@@ -654,6 +680,7 @@ mod tests {
         let cfg = TurnServiceConfig {
             enabled: true,
             tcp_enabled: false,
+            tls: None,
             bind: "0.0.0.0".into(),
             port: 0,
             public_ip: "".into(),
@@ -915,15 +942,124 @@ mod tests {
 
     #[tokio::test]
     async fn allocates_and_relays_data_through_tcp_listener() {
-        use turn::client::{Client, ClientConfig};
-
         let mut cfg = loopback_config();
         cfg.tcp_enabled = true;
         let server = TurnServer::start(&cfg).await.unwrap();
-        let transport = Arc::new(TcpTurnConn::connect_to(server.local_addr()).await.unwrap());
+        let remote = server.local_addr();
+        let stream = tokio::net::TcpStream::connect(remote).await.unwrap();
+        let local = stream.local_addr().unwrap();
+        relay_roundtrip(remote, Arc::new(TcpTurnConn::new(stream, local, remote))).await;
+        server.stop().await.unwrap();
+    }
+
+    use crate::turn_tls::tests::{caddy_config, issue, DOMAIN};
+
+    fn tls_addr(handle: &TurnServerHandle) -> SocketAddr {
+        match handle.tls_status() {
+            Some(crate::TurnTlsStatus::Listening(addr)) => addr,
+            other => panic!("not listening: {other:?}"),
+        }
+    }
+
+    async fn connect_tls(
+        connector: &tokio_rustls::TlsConnector,
+        addr: SocketAddr,
+        name: &'static str,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        let stream = tokio::net::TcpStream::connect(addr).await?;
+        connector.connect(name.try_into().unwrap(), stream).await
+    }
+
+    #[tokio::test]
+    async fn authenticated_tls_allocation_relays_both_directions() {
+        let root = tempfile::tempdir().unwrap();
+        let connector = issue(&root.path().join("certificates/issuer").join(DOMAIN));
+        let mut cfg = loopback_config();
+        cfg.tls = Some(caddy_config(root.path()));
+        let server = TurnServer::start(&cfg).await.unwrap();
+        let remote = tls_addr(&server);
+        assert!(connect_tls(&connector, remote, "other.example.test")
+            .await
+            .is_err());
+        let tls = connect_tls(&connector, remote, DOMAIN).await.unwrap();
+        let local = tls.get_ref().0.local_addr().unwrap();
+        let transport = Arc::new(TcpTurnConn::new(tls, local, remote));
+        relay_roundtrip(remote, transport).await;
+        server.stop().await.unwrap();
+        assert!(tokio::net::TcpStream::connect(remote).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn live_handoff_retries_occupied_port_without_disrupting_tcp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = tempfile::tempdir().unwrap();
+        let connector = issue(root.path());
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = loopback_config();
+        cfg.tcp_enabled = true;
+        let mut server = TurnServer::start(&cfg).await.unwrap();
+        assert_eq!(server.tls_status(), None);
+        let mut tcp = tokio::net::TcpStream::connect(server.local_addr())
+            .await
+            .unwrap();
+        let request = [
+            0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        ];
+        tcp.write_all(&request).await.unwrap();
+        let response = crate::turn_stream::read_turn_stream_frame(&mut tcp)
+            .await
+            .unwrap();
+        let tls = TurnTlsConfig {
+            domain: DOMAIN.into(),
+            port: proxy.local_addr().unwrap().port(),
+            cert_file: Some(root.path().join(format!("{DOMAIN}.crt"))),
+            key_file: Some(root.path().join(format!("{DOMAIN}.key"))),
+            ..Default::default()
+        };
+        server.set_tls(Some(tls)).await;
+        assert_eq!(
+            server.tls_status(),
+            Some(crate::TurnTlsStatus::WaitingForPort)
+        );
+        drop(proxy);
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !matches!(
+                server.tls_status(),
+                Some(crate::TurnTlsStatus::Listening(_))
+            ) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let addr = tls_addr(&server);
+            let mut clear = tokio::net::TcpStream::connect(addr).await.unwrap();
+            clear.write_all(&request).await.unwrap();
+            let mut header = [0; 2];
+            assert!(clear.read_exact(&mut header).await.is_err() || header != [1, 1]);
+            let mut stream = connect_tls(&connector, addr, DOMAIN).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            let frame = crate::turn_stream::read_turn_stream_frame(&mut stream)
+                .await
+                .unwrap();
+            assert_eq!(&frame[..20], &response[..20]);
+            server.set_tls(None).await;
+            assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+            tcp.write_all(&request).await.unwrap();
+            assert_eq!(
+                crate::turn_stream::read_turn_stream_frame(&mut tcp)
+                    .await
+                    .unwrap(),
+                response
+            );
+        })
+        .await
+        .expect("TLS handoff stalled");
+        server.stop().await.unwrap();
+    }
+
+    async fn relay_roundtrip(remote: SocketAddr, transport: Arc<dyn Conn + Send + Sync>) {
+        use turn::client::{Client, ClientConfig};
         let client = Client::new(ClientConfig {
-            stun_serv_addr: server.local_addr().to_string(),
-            turn_serv_addr: server.local_addr().to_string(),
+            stun_serv_addr: remote.to_string(),
+            turn_serv_addr: remote.to_string(),
             username: "alice".into(),
             password: "s3cret".into(),
             realm: "myownmesh".into(),
@@ -962,6 +1098,5 @@ mod tests {
         assert_eq!(&packet[..received], b"back-through-turn-tcp");
 
         client.close().await.unwrap();
-        server.stop().await.unwrap();
     }
 }

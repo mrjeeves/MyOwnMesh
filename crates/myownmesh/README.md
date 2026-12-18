@@ -41,7 +41,7 @@ myownmesh update status    # version, channel, policy, staged update
 myownmesh update check     # check the feed now and stage if permitted
 myownmesh config path      # print ~/.myownmesh/config.json
 myownmesh config edit      # open in $EDITOR
-myownmesh install caddy <domain>    # signaling WSS + TURN TCP/TLS + firewall setup
+myownmesh install caddy <domain>    # stock Caddy for WSS + native TURN TLS + firewall setup
 myownmesh caddy path       # print the Caddyfile location to edit
 ```
 
