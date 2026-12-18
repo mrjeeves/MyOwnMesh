@@ -351,6 +351,22 @@
         </label>
         <span class="status {turnState.cls}">{turnState.text}</span>
       </div>
+      {#if report?.turn_tls?.enabled}
+        <div class="svc-hint">
+          TURN TLS
+          <span class="status {report.turn_tls.running ? 'on' : 'warn'}">
+            {#if report.turn_tls.running}
+              running · {report.turn_tls.listen}
+            {:else if !report.turn.running}
+              waiting for TURN
+            {:else if report.turn_tls.certificate_ready}
+              waiting for the TLS port
+            {:else}
+              waiting for a valid certificate and key
+            {/if}
+          </span>
+        </div>
+      {/if}
       <p class="svc-hint">
         Relays media / data for peers behind symmetric NAT. Needs a public
         IP to advertise and at least one credential — mirror a credential

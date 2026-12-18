@@ -55,6 +55,17 @@ pub struct ServicesReport {
     pub signaling: EndpointReport,
     pub stun: EndpointReport,
     pub turn: EndpointReport,
+    /// Separate from UDP/TCP readiness. Installers use this field to
+    /// distinguish a native-capable daemon from a legacy one.
+    pub turn_tls: TurnTlsReport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TurnTlsReport {
+    pub enabled: bool,
+    pub certificate_ready: bool,
+    pub running: bool,
+    pub listen: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,7 +164,10 @@ impl ServiceManager {
         }
 
         // ---- TURN ----
-        if g.turn.is_some() != desired.turn.enabled || g.config.turn != desired.turn {
+        let mut previous = g.config.turn.clone();
+        let tls_changed = previous.tls != desired.turn.tls;
+        previous.tls = desired.turn.tls.clone();
+        if g.turn.is_some() != desired.turn.enabled || previous != desired.turn {
             if let Some(h) = g.turn.take() {
                 let _ = h.stop().await;
             }
@@ -162,6 +176,10 @@ impl ServiceManager {
                     Ok(h) => g.turn = Some(h),
                     Err(e) => warn!("TURN service failed to start: {e}"),
                 }
+            }
+        } else if tls_changed {
+            if let Some(turn) = g.turn.as_mut() {
+                turn.set_tls(desired.turn.tls.clone()).await;
             }
         }
 
@@ -319,6 +337,19 @@ impl ManagerState {
                                 .flatten()
                         }),
                     activity: None,
+                }
+            },
+            turn_tls: {
+                use myownmesh_services::TurnTlsStatus::*;
+                let status = self.turn.as_ref().and_then(TurnServerHandle::tls_status);
+                TurnTlsReport {
+                    enabled: self.config.turn.enabled && self.config.turn.tls.is_some(),
+                    certificate_ready: matches!(status, Some(WaitingForPort | Listening(_))),
+                    running: matches!(status, Some(Listening(_))),
+                    listen: match status {
+                        Some(Listening(addr)) => Some(addr.to_string()),
+                        _ => None,
+                    },
                 }
             },
             turn: EndpointReport {

@@ -29,6 +29,8 @@
 pub mod stun;
 pub mod turn;
 mod turn_stream;
+mod turn_tls;
+pub use turn_tls::TurnTlsStatus;
 
 pub use stun::{StunServer, StunServerHandle};
 pub use turn::{TurnServer, TurnServerHandle};

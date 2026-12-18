@@ -8,32 +8,36 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 // Every accepted stream owns a UDP socket and a pair of frame buffers.
 // Bound even unauthenticated clients without queueing behind a slow reader.
-const MAX_TCP_CLIENTS: usize = 256;
+pub(crate) const MAX_TCP_CLIENTS: usize = 256;
 const MAX_TURN_FRAME: usize = 65_556;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) struct TurnTcpBridge {
     cancel: CancellationToken,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl TurnTcpBridge {
-    pub(crate) fn start(listener: TcpListener, udp_target: SocketAddr) -> io::Result<Self> {
-        Self::with_limit(listener, udp_target, MAX_TCP_CLIENTS)
-    }
-
-    fn with_limit(listener: TcpListener, udp_target: SocketAddr, limit: usize) -> io::Result<Self> {
+    pub(crate) fn start(
+        listener: TcpListener,
+        udp_target: SocketAddr,
+        capacity: Arc<Semaphore>,
+        tls: Option<watch::Receiver<TlsAcceptor>>,
+    ) -> io::Result<Self> {
+        let secure = tls.is_some();
         let local_addr = listener.local_addr()?;
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
@@ -50,13 +54,16 @@ impl TurnTcpBridge {
                     }
                     accepted = listener.accept() => match accepted {
                         Ok((stream, peer)) => {
-                            if clients.len() >= limit {
-                                debug!(%peer, "TURN TCP client limit reached");
+                            // One budget across TCP and TLS, including handshakes.
+                            let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                                debug!(%peer, "TURN stream client limit reached");
                                 continue;
-                            }
+                            };
+                            let acceptor = tls.as_ref().map(|rx| rx.borrow().clone());
                             clients.spawn(async move {
-                                if let Err(error) = bridge_connection(stream, udp_target).await {
-                                    debug!(%peer, %error, "TURN TCP client closed");
+                                let _permit = permit;
+                                if let Err(error) = serve_stream(stream, udp_target, acceptor).await {
+                                    debug!(%peer, %error, "TURN stream client closed");
                                 }
                             });
                         }
@@ -70,25 +77,58 @@ impl TurnTcpBridge {
             // Also interrupts a blocked socket write before stop returns.
             clients.shutdown().await;
         });
-        info!(%local_addr, %udp_target, "TURN TCP listening");
-        Ok(Self { cancel, task })
+        info!(%local_addr, %udp_target, secure, "TURN stream listening");
+        Ok(Self {
+            cancel,
+            task: Some(task),
+        })
     }
 
-    pub(crate) async fn stop(self) {
+    pub(crate) fn finished(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub(crate) async fn stop(mut self) {
         self.cancel.cancel();
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
 }
 
-async fn bridge_connection(stream: TcpStream, udp_target: SocketAddr) -> io::Result<()> {
+impl Drop for TurnTcpBridge {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+async fn serve_stream(
+    stream: TcpStream,
+    udp_target: SocketAddr,
+    acceptor: Option<TlsAcceptor>,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    if let Some(acceptor) = acceptor {
+        let secure = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        bridge_connection(secure, udp_target).await
+    } else {
+        bridge_connection(stream, udp_target).await
+    }
+}
+
+async fn bridge_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    udp_target: SocketAddr,
+) -> io::Result<()> {
     let udp_bind = match udp_target.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
     };
     let udp = UdpSocket::bind(udp_bind).await?;
     udp.connect(udp_target).await?;
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     // read_exact is not cancellation-safe. Keep both copies alive for
     // the whole connection so a relay reply cannot discard a partial frame.
     let activity = Notify::new();
@@ -179,8 +219,13 @@ mod tests {
             let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let server =
-                TurnTcpBridge::with_limit(listener, backend.local_addr().unwrap(), 1).unwrap();
+            let server = TurnTcpBridge::start(
+                listener,
+                backend.local_addr().unwrap(),
+                Arc::new(Semaphore::new(1)),
+                None,
+            )
+            .unwrap();
             let mut client = TcpStream::connect(addr).await.unwrap();
             let frame = [0x40, 1, 0, 4, 1, 2, 3, 4];
             let mut buf = [0; 8];

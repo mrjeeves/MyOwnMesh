@@ -494,6 +494,7 @@ async fn set_service(service: &str, enabled: bool) -> Result<()> {
         Some((
             services.turn.port,
             services.turn.tcp_enabled,
+            services.turn.tls.as_ref().map(|tls| tls.port),
             services.turn.relay_port_min,
             services.turn.relay_port_max,
             services.turn.public_ip.clone(),
@@ -505,8 +506,15 @@ async fn set_service(service: &str, enabled: bool) -> Result<()> {
     let ok = response.ok;
     print_response(response)?;
     if ok {
-        if let Some((port, tcp_enabled, relay_min, relay_max, public_ip)) = turn_help {
-            print_turn_firewall_help(port, tcp_enabled, relay_min, relay_max, &public_ip);
+        if let Some((port, tcp_enabled, tls_port, relay_min, relay_max, public_ip)) = turn_help {
+            print_turn_firewall_help(
+                port,
+                tcp_enabled,
+                tls_port,
+                relay_min,
+                relay_max,
+                &public_ip,
+            );
         }
     }
     Ok(())
@@ -520,6 +528,7 @@ async fn set_service(service: &str, enabled: bool) -> Result<()> {
 fn print_turn_firewall_help(
     port: u16,
     tcp_enabled: bool,
+    tls_port: Option<u16>,
     relay_min: u16,
     relay_max: u16,
     public_ip: &str,
@@ -531,7 +540,9 @@ fn print_turn_firewall_help(
     println!("  • udp {port}  — STUN/TURN control");
     if tcp_enabled {
         println!("  • tcp {port}  — TURN control fallback");
-        println!("  • tcp 5349    — TURN TLS when installed with `myownmesh install caddy`");
+    }
+    if let Some(port) = tls_port {
+        println!("  • tcp {port}  — native TURN TLS");
     }
     if relay_min == 0 {
         // Unbounded (default): relay sockets come from the OS ephemeral
@@ -542,7 +553,9 @@ fn print_turn_firewall_help(
         println!("  sudo ufw allow {port}/udp");
         if tcp_enabled {
             println!("  sudo ufw allow {port}/tcp");
-            println!("  sudo ufw allow 5349/tcp");
+        }
+        if let Some(port) = tls_port {
+            println!("  sudo ufw allow {port}/tcp");
         }
         println!("  sudo ufw allow 32768:60999/udp");
         println!("(Want a smaller firewall rule? Pin services.turn.relay_port_min/max.)");
@@ -552,7 +565,9 @@ fn print_turn_firewall_help(
         println!("  sudo ufw allow {port}/udp");
         if tcp_enabled {
             println!("  sudo ufw allow {port}/tcp");
-            println!("  sudo ufw allow 5349/tcp");
+        }
+        if let Some(port) = tls_port {
+            println!("  sudo ufw allow {port}/tcp");
         }
         println!("  sudo ufw allow {relay_min}:{relay_max}/udp");
     }
@@ -565,15 +580,37 @@ fn print_turn_firewall_help(
     println!("And point your stun./turn. DNS records at this box.");
 }
 
-/// Apply a complete hosted-services configuration to a running daemon. The
-/// Caddy installer persists the same values first, so repeated installs
-/// converge both disk and live state without requiring a restart.
-pub(crate) async fn apply_services(services: ServicesConfig) -> Result<bool> {
-    let response = match roundtrip(&Request::ServicesSet { services }).await {
-        Ok(response) => response,
-        Err(_) => return Ok(false),
-    };
-    Ok(response.ok)
+/// Never send a TLS config to a legacy daemon. It would deserialize away
+/// the new fields, then persist the stripped configuration.
+pub(crate) async fn hosted_status() -> Result<Option<Value>> {
+    match roundtrip(&Request::ServicesStatus).await {
+        Ok(response) if response.ok => {
+            let data = response.data.context("missing services status")?;
+            anyhow::ensure!(data.pointer("/status/turn_tls").is_some(),
+                "the running daemon predates native TURN TLS. Upgrade and restart MyOwnMesh before installing");
+            Ok(Some(data))
+        }
+        Ok(response) => bail!("{}", response.error.unwrap_or_default()),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                )
+            }) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) async fn apply_services(services: ServicesConfig) -> Result<Value> {
+    let response = roundtrip(&Request::ServicesSet { services }).await?;
+    if !response.ok {
+        bail!("services rejected: {}", response.error.unwrap_or_default());
+    }
+    response.data.context("missing services status")
 }
 
 async fn roundtrip(request: &Request) -> Result<Response> {

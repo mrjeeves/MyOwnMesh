@@ -458,8 +458,12 @@ pub struct TurnServiceConfig {
     pub enabled: bool,
     /// Accept RFC 8656 TURN stream framing on TCP at the same bind/port as
     /// UDP. Kept opt-in for existing self-hosts; `install caddy` enables it
-    /// while installing the matching firewall and TLS proxy configuration.
+    /// alongside the separate native TLS listener.
     pub tcp_enabled: bool,
+    /// Native TURN over TLS. Absent on legacy installs, including those
+    /// where a reverse proxy still owns the secure listener.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TurnTlsConfig>,
     pub bind: String,
     pub port: u16,
     /// Public IP the server hands out in relay allocations. TURN can't
@@ -497,6 +501,7 @@ impl Default for TurnServiceConfig {
         Self {
             enabled: false,
             tcp_enabled: false,
+            tls: None,
             bind: "0.0.0.0".to_string(),
             port: DEFAULT_STUN_TURN_PORT,
             public_ip: String::new(),
@@ -519,6 +524,35 @@ impl Default for TurnServiceConfig {
             // firewall surface pin relay_port_min/max to a fixed window.
             relay_port_min: 0,
             relay_port_max: 0,
+        }
+    }
+}
+
+/// Certificate paths are resolved by the server account. Never serialize
+/// key material into the config or control protocol.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TurnTlsConfig {
+    pub domain: String,
+    pub port: u16,
+    /// Caddy data directory containing certificates/<issuer>/<domain>/.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caddy_storage: Option<PathBuf>,
+    /// Alternative to Caddy storage, e.g. a managed fullchain and key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+}
+
+impl Default for TurnTlsConfig {
+    fn default() -> Self {
+        Self {
+            domain: String::new(),
+            port: 5349,
+            caddy_storage: None,
+            cert_file: None,
+            key_file: None,
         }
     }
 }
@@ -937,6 +971,22 @@ mod tests {
         assert!(back.services.signaling.enabled);
         assert_eq!(back.services.turn.credentials.len(), 1);
         assert_eq!(back.services.turn.credentials[0].username, "alice");
+    }
+
+    #[test]
+    fn legacy_turn_configs_leave_tls_to_the_existing_proxy() {
+        let cfg: TurnServiceConfig =
+            serde_json::from_str(r#"{"enabled":true,"tcp_enabled":true,"port":3478}"#).unwrap();
+        assert!(cfg.tls.is_none());
+        assert!(serde_json::to_value(&cfg).unwrap().get("tls").is_none());
+        let with_tls: TurnServiceConfig = serde_json::from_str(
+            r#"{"tls":{"domain":"turn.example.com","caddy_storage":"/var/lib/caddy"}}"#,
+        )
+        .unwrap();
+        assert_eq!(with_tls.tls.as_ref().unwrap().port, 5349);
+        let back: TurnServiceConfig =
+            serde_json::from_value(serde_json::to_value(&with_tls).unwrap()).unwrap();
+        assert_eq!(back, with_tls);
     }
 
     #[test]

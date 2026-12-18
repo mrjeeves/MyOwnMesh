@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-protocol"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -1529,23 +1529,28 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-services"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "myownmesh-core",
+ "rcgen",
+ "rustls",
  "stun",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "turn",
  "webrtc-util",
  "windows-sys 0.61.2",
+ "x509-parser",
 ]
 
 [[package]]
 name = "myownmesh-signaling"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1572,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-updater"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "hex",
  "minisign-verify",
