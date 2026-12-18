@@ -166,9 +166,13 @@ pub async fn propose(
     let signature =
         network_state::sign_transition(&state.network_id, &variant, state.identity.signing_key());
     let id = new_proposal_id();
+    // A member change is identified in part by its timestamp. Send exactly
+    // what we persist, even when the clock advances during the save or the
+    // preceding change forced the next timestamp past the wall clock.
+    let created_at = member_tier_timestamp(state, &variant);
     let proposal = Proposal {
         id: id.clone(),
-        created_at: member_tier_timestamp(state, &variant),
+        created_at,
         proposer: self_pubkey.clone(),
         variant: variant.clone(),
         signers: vec![self_pubkey.clone()],
@@ -187,7 +191,7 @@ pub async fn propose(
         proposal_id: id.clone(),
         variant,
         proposer: self_pubkey,
-        created_at: now_unix(),
+        created_at,
         signature,
     });
     broadcast(state, msg).await;
