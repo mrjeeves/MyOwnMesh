@@ -21,12 +21,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::{SinkExt, StreamExt};
+use super::socket::Subscription;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::sleep;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info, trace, warn};
 
 use super::event::{
@@ -147,7 +146,7 @@ pub fn start(
 
     // Fan-out channel for outbound events. Capacity is generous
     // so a slow relay can't backpressure the publish side.
-    let (publish_tx, _) = broadcast::channel::<Arc<NostrEvent>>(64);
+    let (publish_tx, _) = broadcast::channel::<Arc<NostrEvent>>(OUTBOUND_REPLAY_CAP);
     // Force-reconnect signal. A bumped generation tells every relay
     // task to drop its current socket and redial *now*, skipping the
     // backoff wait — see `run_relay` / `run_relay_session`. The engine
@@ -474,7 +473,6 @@ async fn run_relay(
     // current generation as seen so a stale value from before this
     // task started can't fire a spurious immediate reconnect.
     let mut force_rx = shared.force_reconnect.subscribe();
-    let tls = tokio_tungstenite::Connector::Rustls(crate::relay_tls_config());
     force_rx.borrow_and_update();
     // Include the room in the jitter seed. One process may have several
     // networks on the same relay; device-only jitter gives every one of them
@@ -484,10 +482,8 @@ async fn run_relay(
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        match tokio_tungstenite::connect_async_tls_with_config(&url, None, false, Some(tls.clone()))
-            .await
-        {
-            Ok((stream, _)) => {
+        match Subscription::open(&url, &shared.device_id, &shared.room_handle).await {
+            Ok(stream) => {
                 let report = run_relay_session(
                     &url,
                     stream,
@@ -716,17 +712,13 @@ const RELAY_CANCEL_POLL_MS: u64 = 250;
 
 async fn run_relay_session(
     url: &str,
-    stream: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    mut stream: Subscription,
     shared: &Arc<DriverShared>,
     inbound_tx: &mpsc::UnboundedSender<NostrInbound>,
     cancel: &Arc<std::sync::atomic::AtomicBool>,
     force_rx: &mut watch::Receiver<u64>,
     lifecycle: RelaySessionLifecycle<'_>,
 ) -> RelaySessionReport {
-    let (mut write, mut read) = stream.split();
-
     // Open the room subscription — one REQ, several filters (see
     // `desired_filters`):
     //   - presence on the stored kind, with a `since` window that
@@ -738,7 +730,7 @@ async fn run_relay_session(
     // Ephemeral events are never stored, so `since` governs presence
     // replay only — negotiation always arrives live (see
     // `event::SIGNALING_EPHEMERAL_KIND`).
-    let sub_id = "mom-sig-1";
+    let sub_id = stream.id.as_str();
     // Watch the subscription-shape signal; `borrow_and_update` seeds the
     // shape this session subscribes with and marks it seen, so only a
     // *later* flip re-issues the REQ.
@@ -746,7 +738,7 @@ async fn run_relay_session(
     let mut compat = *compat_rx.borrow_and_update();
     let req_text = build_req(shared, sub_id, compat);
 
-    if let Err(e) = write.send(WsMessage::Text(req_text)).await {
+    if let Err(e) = stream.request(req_text).await {
         return RelaySessionReport::early(RelaySessionOutcome::Error(format!("send REQ: {e}")));
     }
 
@@ -789,13 +781,15 @@ async fn run_relay_session(
     if shared.announce {
         let event = build_announce_event(shared);
         let frame = serde_json::json!(["EVENT", event]).to_string();
-        if let Err(e) = write.send(WsMessage::Text(frame)).await {
+        if let Err(e) = stream.publish(frame).await {
             return RelaySessionReport::early(RelaySessionOutcome::Error(format!(
                 "send open-announce: {e}"
             )));
         }
     }
 
+    let admission = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(admission);
     let mut admitted_at: Option<Instant> = None;
     let mut stable = false;
     let outcome = loop {
@@ -814,26 +808,14 @@ async fn run_relay_session(
             }
         }
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-            // Best-effort clean close so the relay sees our departure
-            // immediately (a Close frame, falling back to the TCP FIN
-            // from dropping the stream). Bounded so a wedged socket
-            // can't hang teardown.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), write.close()).await;
             break RelaySessionOutcome::Cancelled;
         }
         tokio::select! {
-            msg = read.next() => {
-                let Some(msg) = msg else { break RelaySessionOutcome::SocketClosed };
-                let frame = match msg {
-                    Ok(WsMessage::Text(t)) => t,
-                    Ok(WsMessage::Binary(b)) => match std::str::from_utf8(&b) {
-                        Ok(s) => s.to_string(),
-                        Err(_) => continue,
-                    },
-                    Ok(WsMessage::Close(_)) => break RelaySessionOutcome::SocketClosed,
-                    Ok(_) => continue,
-                    Err(e) => break RelaySessionOutcome::Error(format!("ws read: {e}")),
-                };
+            _ = &mut admission, if admitted_at.is_none() => {
+                break RelaySessionOutcome::Error("subscription acknowledgement timed out".into());
+            }
+            msg = stream.rx.recv() => {
+                let Some(frame) = msg else { break RelaySessionOutcome::SocketClosed };
                 match relay_control_frame(&frame) {
                     RelayControlFrame::Rejected(reason) => {
                         break RelaySessionOutcome::Rejected(reason);
@@ -866,7 +848,7 @@ async fn run_relay_session(
                 match publish {
                     Ok(event) => {
                         let frame = serde_json::json!(["EVENT", &*event]).to_string();
-                        if let Err(e) = write.send(WsMessage::Text(frame)).await {
+                        if let Err(e) = stream.publish(frame).await {
                             break RelaySessionOutcome::Error(format!("send publish: {e}"));
                         }
                     }
@@ -886,6 +868,7 @@ async fn run_relay_session(
             // a second trying to close it gracefully would defeat the
             // "reconnect now" intent.
             _ = force_rx.changed() => {
+                stream.retire();
                 break RelaySessionOutcome::ForcedReconnect;
             }
             // The room's directed-subscription shape changed (a legacy
@@ -899,7 +882,7 @@ async fn run_relay_session(
                         compat = now_compat;
                         let req_text = build_req(shared, sub_id, compat);
                         debug!(relay = %short(url), compat, "re-issuing room REQ (subscription shape changed)");
-                        if let Err(e) = write.send(WsMessage::Text(req_text)).await {
+                        if let Err(e) = stream.request(req_text).await {
                             break RelaySessionOutcome::Error(format!("send REQ: {e}"));
                         }
                     }
@@ -947,9 +930,12 @@ fn relay_control_frame(frame: &str) -> RelayControlFrame {
     };
     match arr.first().and_then(Value::as_str) {
         Some("EOSE") => RelayControlFrame::Eose,
+        Some("CLOSED") => RelayControlFrame::Rejected("subscription closed".into()),
         Some("NOTICE") => {
             let body = arr.get(1).and_then(Value::as_str).unwrap_or("");
-            if body.to_ascii_lowercase().contains("too many connections") {
+            if body.to_ascii_lowercase().contains("too many connections")
+                || body.starts_with("rate limit exceeded")
+            {
                 RelayControlFrame::Rejected(body.to_string())
             } else {
                 RelayControlFrame::Other
@@ -1200,7 +1186,7 @@ const OUTBOUND_REPLAY_CAP: usize = 256;
 /// replayed. Comfortably longer than a relay reconnect (sub-second to
 /// ~2 s), shorter than the engine's checking-timeout, so a replay always
 /// lands inside the attempt it was meant for.
-const OUTBOUND_REPLAY_TTL_MS: u64 = 10_000;
+pub(super) const OUTBOUND_REPLAY_TTL_MS: u64 = 10_000;
 
 /// Push an outbound event onto the replay buffer, evicting the oldest if
 /// it would exceed [`OUTBOUND_REPLAY_CAP`].

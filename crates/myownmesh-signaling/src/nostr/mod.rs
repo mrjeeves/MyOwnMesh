@@ -21,3 +21,4 @@ pub mod driver;
 pub mod event;
 pub use myownmesh_protocol::room as handle;
 pub mod shuffle;
+mod socket;

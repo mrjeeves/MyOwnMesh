@@ -84,7 +84,7 @@ const STRIKE_LIMIT: u32 = 50;
 #[serde(default)]
 pub struct Limits {
     /// Max `EVENT` publishes per second per connection (token bucket,
-    /// 1-second burst).
+    /// up to four seconds of credit for simultaneous ICE gathering).
     pub max_event_rate: u32,
     /// Max `REQ` subscriptions per second per connection.
     pub max_req_rate: u32,
@@ -127,6 +127,15 @@ pub struct RelayStatsSnapshot {
     pub rooms: u64,
     /// `EVENT`s the relay has accepted and fanned out since startup.
     pub events_relayed: u64,
+    /// Connections denied at the per-address limit since startup.
+    #[serde(default)]
+    pub admissions_refused: u64,
+    /// EVENT frames over the configured rate since startup.
+    #[serde(default)]
+    pub events_throttled: u64,
+    /// Sockets closed after repeated quota violations since startup.
+    #[serde(default)]
+    pub limit_disconnects: u64,
 }
 
 /// A running signaling relay. Constructed via [`SignalingServer::start`].
@@ -206,6 +215,9 @@ async fn stats_heartbeat(hub: Hub) {
             connections = s.connections,
             rooms = s.rooms,
             events_relayed = s.events_relayed,
+            admissions_refused = s.admissions_refused,
+            events_throttled = s.events_throttled,
+            limit_disconnects = s.limit_disconnects,
             "signaling: relay activity"
         );
     }
@@ -273,7 +285,7 @@ async fn handle_conn(stream: TcpStream, peer: SocketAddr, hub: Hub) -> Result<()
 
     // Writer task: drains the per-connection outbound queue to the
     // socket. The hub pushes frames onto `out_tx` from any thread.
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if write.send(msg).await.is_err() {
                 break;
@@ -302,7 +314,14 @@ async fn handle_conn(stream: TcpStream, peer: SocketAddr, hub: Hub) -> Result<()
     }
 
     hub.unregister(conn_id);
-    writer.abort();
+    // A final NOTICE must not be lost to an immediate writer abort.
+    drop(out_tx);
+    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
     Ok(())
 }
 
@@ -348,8 +367,7 @@ struct HubInner {
     identity: NostrIdentity,
     /// Activity counters surfaced via [`Hub::snapshot`] (live connection
     /// count + room count are read directly from the maps).
-    connections_total: u64,
-    events_relayed: u64,
+    totals: RelayStatsSnapshot,
 }
 
 struct ConnEntry {
@@ -388,8 +406,7 @@ impl Hub {
                 ip_counts: HashMap::new(),
                 limits,
                 identity: NostrIdentity::generate(),
-                connections_total: 0,
-                events_relayed: 0,
+                totals: RelayStatsSnapshot::default(),
             })),
         }
     }
@@ -410,9 +427,8 @@ impl Hub {
         let g = self.inner.lock();
         RelayStatsSnapshot {
             connections: g.conns.len() as u64,
-            connections_total: g.connections_total,
             rooms: g.presence.len() as u64,
-            events_relayed: g.events_relayed,
+            ..g.totals
         }
     }
 }
@@ -422,6 +438,7 @@ impl HubInner {
         if self.limits.max_connections_per_ip > 0 {
             let n = self.ip_counts.get(&ip).copied().unwrap_or(0);
             if n >= self.limits.max_connections_per_ip {
+                self.totals.admissions_refused += 1;
                 return None;
             }
         }
@@ -435,12 +452,12 @@ impl HubInner {
                 subs: HashMap::new(),
                 ip,
                 present: Vec::new(),
-                event_bucket: TokenBucket::new(self.limits.max_event_rate),
+                event_bucket: TokenBucket::events(self.limits.max_event_rate),
                 req_bucket: TokenBucket::new(self.limits.max_req_rate),
                 strikes: 0,
             },
         );
-        self.connections_total += 1;
+        self.totals.connections_total += 1;
         // Per-connection churn, not a daemon event: on a relay holding 20+
         // clients this fires constantly, and every reconnect writes a pair of
         // lines forever. The running total is what a healthy log wants, and
@@ -463,34 +480,38 @@ impl HubInner {
         // Emit a departure for each device this connection was the live
         // owner of (skip any that a newer connection has since taken
         // over — presence holds only the latest owner per device).
-        for (room, device) in &entry.present {
-            let is_owner = self
-                .presence
-                .get(room)
-                .and_then(|m| m.get(device))
-                .map(|p| p.conn_id == id)
-                .unwrap_or(false);
-            if !is_owner {
-                continue;
-            }
-            if let Some(m) = self.presence.get_mut(room) {
-                m.remove(device);
-                if m.is_empty() {
-                    self.presence.remove(room);
-                }
-            }
-            // Drop the departed peer's stored announces so a new
-            // subscriber doesn't discover a ghost.
-            self.stored.retain(|s| {
-                presence_of(&s.event)
-                    .map(|(r, d)| !(r == *room && d == *device))
-                    .unwrap_or(true)
-            });
-            let leave = build_leave_event(&self.identity, room, device);
-            let leave_value = serde_json::to_value(&leave).unwrap_or(Value::Null);
-            fanout(&self.conns, &leave_value, &leave, None);
-            trace!(%device, %room, "signaling: emitted leave");
+        for (room, device) in entry.present {
+            self.depart(id, &room, &device);
         }
+    }
+
+    fn depart(&mut self, id: u64, room: &str, device: &str) {
+        let is_owner = self
+            .presence
+            .get(room)
+            .and_then(|m| m.get(device))
+            .map(|p| p.conn_id == id)
+            .unwrap_or(false);
+        if !is_owner {
+            return;
+        }
+        if let Some(m) = self.presence.get_mut(room) {
+            m.remove(device);
+            if m.is_empty() {
+                self.presence.remove(room);
+            }
+        }
+        // Drop the departed peer's stored announces so a new
+        // subscriber doesn't discover a ghost.
+        self.stored.retain(|s| {
+            presence_of(&s.event)
+                .map(|(r, d)| !(r == room && d == device))
+                .unwrap_or(true)
+        });
+        let leave = build_leave_event(&self.identity, room, device);
+        let leave_value = serde_json::to_value(&leave).unwrap_or(Value::Null);
+        fanout(&self.conns, &leave_value, &leave, None);
+        trace!(%device, %room, "signaling: emitted leave");
     }
 
     /// Returns false when the connection should be dropped.
@@ -518,6 +539,7 @@ impl HubInner {
             }
             "EVENT" => {
                 if !self.take_token(conn_id, false) {
+                    self.totals.events_throttled += 1;
                     return self.strike(conn_id);
                 }
                 self.handle_event(conn_id, &arr);
@@ -552,6 +574,7 @@ impl HubInner {
         if let Some(conn) = self.conns.get_mut(&conn_id) {
             conn.strikes += 1;
             if conn.strikes > STRIKE_LIMIT {
+                self.totals.limit_disconnects += 1;
                 let _ = conn.out.send(WsMessage::Text(
                     json!(["NOTICE", "rate limit exceeded — closing"]).to_string(),
                 ));
@@ -625,7 +648,17 @@ impl HubInner {
                 json!(["EVENT", subid, ev_value]).to_string(),
             ));
         }
-        let _ = out.send(WsMessage::Text(json!(["EOSE", subid]).to_string()));
+        // Only new clients request scoped CLOSE. Keep legacy EOSE frames exact.
+        // A socket carries at most eight rooms (two subscriptions per web room).
+        let pooled = subid.starts_with("mom/")
+            && (self.limits.max_subscriptions == 0 || self.limits.max_subscriptions >= 16)
+            && (self.limits.max_req_rate == 0 || self.limits.max_req_rate >= 16);
+        let eose = if pooled {
+            json!(["EOSE", subid, "mom-room-v1"])
+        } else {
+            json!(["EOSE", subid])
+        };
+        let _ = out.send(WsMessage::Text(eose.to_string()));
         trace!(%subid, replayed, "signaling REQ");
     }
 
@@ -659,7 +692,7 @@ impl HubInner {
             }
             return;
         }
-        self.events_relayed = self.events_relayed.saturating_add(1);
+        self.totals.events_relayed = self.totals.events_relayed.saturating_add(1);
 
         // Live presence: an announce makes this connection the owner of
         // (room, device). Best-effort — only well-formed mesh announces
@@ -701,8 +734,36 @@ impl HubInner {
         let Some(subid) = arr.get(1).and_then(|v| v.as_str()) else {
             return;
         };
-        if let Some(conn) = self.conns.get_mut(&conn_id) {
-            conn.subs.remove(subid);
+        let Some(conn) = self.conns.get_mut(&conn_id) else {
+            return;
+        };
+        let Some(filters) = conn.subs.remove(subid) else {
+            return;
+        };
+        if !subid.starts_with("mom/") {
+            return;
+        }
+
+        // A pooled connection outlives its rooms. Only retire a room on
+        // its last subscription, and only this socket's own presence.
+        let covers = |filters: &[Value], room: &str| {
+            filters.iter().any(|f| {
+                f.get("#r")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tags| tags.iter().any(|tag| tag == room))
+            })
+        };
+        let mut departed = Vec::new();
+        conn.present.retain(|(room, device)| {
+            if covers(&filters, room) && !conn.subs.values().any(|f| covers(f, room)) {
+                departed.push((room.clone(), device.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (room, device) in departed {
+            self.depart(conn_id, &room, &device);
         }
     }
 }
@@ -791,6 +852,15 @@ impl TokenBucket {
             refill_per_sec: rate as f64,
             last: Instant::now(),
         }
+    }
+
+    // A join can gather dozens of candidates per peer at once. Permit a
+    // bounded startup burst while keeping the configured sustained rate.
+    fn events(rate: u32) -> Self {
+        let mut bucket = Self::new(rate);
+        bucket.capacity += (rate.min(50) * 3) as f64;
+        bucket.tokens = bucket.capacity;
+        bucket
     }
 
     fn allow(&mut self) -> bool {
@@ -925,6 +995,52 @@ mod tests {
         assert!(!is_stored_kind(20000));
         assert!(!is_stored_kind(29999));
         assert!(is_stored_kind(30000));
+    }
+
+    #[test]
+    fn limits_separate_admission_from_event_pressure_and_read_legacy_stats() {
+        let old: RelayStatsSnapshot = serde_json::from_value(json!({
+            "connections":2,"connections_total":4,"events_relayed":25,"rooms":1
+        }))
+        .unwrap();
+        assert_eq!(old.events_throttled, 0);
+        let hub = Hub::new(Limits {
+            max_connections_per_ip: 1,
+            max_event_rate: 1,
+            ..Limits::default()
+        });
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let id = hub.register(out.clone(), ip).unwrap();
+        assert!(hub.register(out, ip).is_none());
+        for _ in 0..(4 + STRIKE_LIMIT) {
+            assert!(hub.on_client_message(id, r#"["EVENT",{}]"#));
+        }
+        assert!(!hub.on_client_message(id, r#"["EVENT",{}]"#));
+        assert!(rx
+            .try_recv()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .contains("rate limit exceeded"));
+        let stats = hub.snapshot();
+        assert_eq!(stats.admissions_refused, 1);
+        assert_eq!(stats.events_throttled, 51);
+        assert_eq!(stats.limit_disconnects, 1);
+    }
+
+    #[test]
+    fn ice_burst_has_bounded_credit_and_unchanged_refill() {
+        let mut events = TokenBucket::events(50);
+        assert_eq!(events.refill_per_sec, 50.0);
+        assert_eq!(events.capacity, 200.0);
+        for _ in 0..150 {
+            assert!(events.allow());
+        }
+        assert!(!(0..100).all(|_| events.allow()));
+        assert_eq!(TokenBucket::new(20).capacity, 20.0);
+        assert_eq!(TokenBucket::events(5000).capacity, 5150.0);
+        assert!((0..1000).all(|_| TokenBucket::events(0).allow()));
     }
 
     #[test]

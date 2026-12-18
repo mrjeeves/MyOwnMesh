@@ -114,7 +114,10 @@ is rate-limited and the relay sheds abuse. All limits are tunable
 | `max_message_bytes` | 65536 | giant frames |
 | `max_connections_per_ip` | 64 | connection storms |
 
-Rates use a token bucket (1-second burst); a connection that keeps
+Subscriptions have one second of burst credit. To absorb ICE candidates
+from simultaneous peer negotiations, event publishers have one second plus
+three more seconds at up to 50 events/s (200 events at the default rate).
+The refill rate stays at the configured value. A connection that keeps
 violating limits accrues strikes and is disconnected with a `NOTICE`.
 When the relay is reached through the supported loopback reverse proxy,
 `max_connections_per_ip` uses the right-most valid `X-Forwarded-For`
@@ -122,6 +125,24 @@ address supplied by that proxy. Forwarded headers are ignored on direct,
 non-loopback connections so a public client cannot spoof its way around the
 cap. This keeps the per-client limit per-client instead of accidentally
 turning it into one global limit for every connection passing through Caddy.
+
+#### Sharing a signaling socket
+
+Updated clients can use one socket for up to eight meshes of the same
+device at the same relay URL. Each mesh still owns its signing identity,
+filters and retry state. A client requests a scoped subscription with a
+unique ID beginning with `mom/`. The relay appends
+`"mom-room-v1"` to that subscription's EOSE if it supports
+scoped departure and has room for the subscription budget. A plain EOSE
+keeps rooms on separate sockets. Older clients receive their original
+two-element EOSE. Closing the last scoped subscription for a room removes
+only that room's presence on this socket.
+
+The signaling activity in `myownmesh ctl services status` includes
+cumulative counts for refused connections (`admissions_refused`),
+dropped event publishes (`events_throttled`) and quota closures
+(`limit_disconnects`). Compare changes over the same interval to
+distinguish a crowded address from a burst on one socket.
 
 ### STUN
 

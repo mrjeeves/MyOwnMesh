@@ -455,3 +455,128 @@ async fn driver_gets_peer_left_when_peer_disconnects() {
     drop(out_tx_b);
     server.stop();
 }
+
+// Real WebSockets, signed traffic, independent device identities, two meshes.
+// A scoped departure must not tear down the other room or leak presence.
+#[tokio::test]
+async fn multiplexed_rooms_depart_and_rejoin_independently() {
+    use myownmesh_signaling::nostr::driver::{
+        start, NostrDriverConfig, NostrInbound, NostrOutbound,
+    };
+    use tokio::sync::mpsc;
+    let server = SignalingServer::start("127.0.0.1", 0, Limits::default())
+        .await
+        .unwrap();
+    let open = |network: &str, device: &str| {
+        let (to, rx) = mpsc::unbounded_channel::<NostrOutbound>();
+        let (tx, from) = mpsc::unbounded_channel::<NostrInbound>();
+        let handle = start(
+            NostrDriverConfig {
+                app_id: "pool-test".into(),
+                network_id: network.into(),
+                device_id: device.into(),
+                servers: vec![format!("ws://{}", server.local_addr())],
+                denylist: vec![],
+                redundancy: 1,
+                public_fallback: false,
+                announce: true,
+            },
+            rx,
+            tx,
+        );
+        (handle, to, from)
+    };
+    let a = open("first", "common");
+    let b = open("second", "common");
+    let mut observer = open("first", "watcher");
+    let mut other = open("second", "different");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for stream in [&mut observer.2, &mut other.2] {
+            loop {
+                if let NostrInbound::PeerAnnounced { device_id } = stream.recv().await.unwrap() {
+                    assert_eq!(device_id, "common");
+                    break;
+                }
+            }
+        }
+        assert_eq!(server.stats().connections, 3);
+        assert_eq!(server.stats().rooms, 2);
+        drop(a);
+        loop {
+            if let NostrInbound::PeerLeft { device_id } = observer.2.recv().await.unwrap() {
+                assert_eq!(device_id, "common");
+                break;
+            }
+        }
+        assert_eq!(server.stats().connections, 3);
+        assert_eq!(server.stats().connections_total, 3);
+        let _a = open("first", "common");
+        loop {
+            if let NostrInbound::PeerAnnounced { device_id } = observer.2.recv().await.unwrap() {
+                assert_eq!(device_id, "common");
+                break;
+            }
+        }
+        assert_eq!(server.stats().connections_total, 3);
+        drop(b);
+        loop {
+            if let NostrInbound::PeerLeft { device_id } = other.2.recv().await.unwrap() {
+                assert_eq!(device_id, "common");
+                break;
+            }
+        }
+        assert_eq!(server.stats().connections, 3);
+    })
+    .await
+    .expect("shared connection lifecycle");
+}
+
+#[tokio::test]
+async fn legacy_relay_without_scoped_close_keeps_one_socket_per_room() {
+    use myownmesh_signaling::nostr::driver::{start, NostrDriverConfig};
+    use tokio::sync::mpsc;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut handles = Vec::new();
+    for room in ["one", "two"] {
+        let (to, rx) = mpsc::unbounded_channel();
+        let (tx, from) = mpsc::unbounded_channel();
+        handles.push((
+            start(
+                NostrDriverConfig {
+                    app_id: "legacy".into(),
+                    network_id: room.into(),
+                    device_id: "one-device".into(),
+                    servers: vec![format!("ws://{addr}")],
+                    denylist: vec![],
+                    redundancy: 1,
+                    public_fallback: false,
+                    announce: true,
+                },
+                rx,
+                tx,
+            ),
+            to,
+            from,
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut sockets = vec![];
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let req = parse(ws.next().await.unwrap().unwrap().to_text().unwrap());
+            assert_eq!(req[0], "REQ");
+            ws.send(Message::Text(json!(["EOSE", req[1]]).to_string()))
+                .await
+                .unwrap();
+            sockets.push(ws);
+        }
+        for (h, _, _) in &handles {
+            let mut signal = h.connected_signal().subscribe();
+            signal.wait_for(|g| *g > 0).await.unwrap();
+        }
+    })
+    .await
+    .expect("an older NIP-01 relay remains usable");
+}
