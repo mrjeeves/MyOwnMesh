@@ -7,7 +7,10 @@ Adapted from Nathan Fraske's MyOwnMesh #135 change f663c7e. Check the
 allocation creator on authenticated Refresh, CreatePermission and ChannelBind
 requests, including deletion. Scope expiry, socket failure and deletion to
 the same allocation. Only the MyOwnMesh server enables the optional
-allocation limits. The server processes requests serially per listener.
+allocation limits. The single-listener server can also attach framed TCP
+and TLS connections to its allocation manager. UDP and stream requests
+serialize quota checks with allocation creation. A stream owns its exact
+transport and retires only that allocation when the connection ends.
 
 Keep these changes together when upgrading webrtc-rs. Run the loopback
 tests in myownmesh-services against any replacement before dropping the patch.

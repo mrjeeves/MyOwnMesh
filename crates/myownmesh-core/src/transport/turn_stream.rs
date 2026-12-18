@@ -15,10 +15,11 @@ use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, Mutex};
-use tokio::task::JoinHandle;
-use tokio::time::{timeout, Duration, Instant};
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinSet;
+use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::config::TurnServer;
@@ -37,18 +38,24 @@ struct StreamEndpoint {
     tls: bool,
 }
 
-struct LocalBridge {
-    addr: SocketAddr,
-    _task: JoinHandle<()>,
-}
-
 #[derive(Default)]
 pub(crate) struct TurnStreamBridges {
-    bridges: Mutex<HashMap<StreamEndpoint, Arc<LocalBridge>>>,
+    bridges: HashMap<StreamEndpoint, SocketAddr>,
+    stop: CancellationToken,
+}
+
+impl Drop for TurnStreamBridges {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl TurnStreamBridges {
-    pub(crate) async fn rewrite(&self, servers: &[TurnServer]) -> Vec<TurnServer> {
+    pub(crate) fn stop(&self) {
+        self.stop.cancel();
+    }
+
+    pub(crate) async fn rewrite(&mut self, servers: &[TurnServer]) -> Vec<TurnServer> {
         let mut rewritten = Vec::with_capacity(servers.len());
         for server in servers {
             let mut urls = Vec::with_capacity(server.urls.len());
@@ -73,20 +80,19 @@ impl TurnStreamBridges {
         rewritten
     }
 
-    async fn ensure(&self, endpoint: StreamEndpoint) -> io::Result<SocketAddr> {
-        let mut bridges = self.bridges.lock().await;
-        if let Some(existing) = bridges.get(&endpoint) {
-            return Ok(existing.addr);
+    async fn ensure(&mut self, endpoint: StreamEndpoint) -> io::Result<SocketAddr> {
+        if let Some(&addr) = self.bridges.get(&endpoint) {
+            return Ok(addr);
         }
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let addr = socket.local_addr()?;
-        let task_endpoint = endpoint.clone();
-        let task = tokio::spawn(async move {
-            if let Err(error) = run_local_bridge(socket, task_endpoint.clone()).await {
-                warn!(host = %task_endpoint.host, port = task_endpoint.port, %error, "TURN stream bridge stopped");
+        self.bridges.insert(endpoint.clone(), addr);
+        let stop = self.stop.clone();
+        tokio::spawn(async move {
+            if let Err(error) = run_local_bridge(socket, &endpoint, stop).await {
+                warn!(host = %endpoint.host, port = endpoint.port, %error, "TURN stream bridge stopped");
             }
         });
-        bridges.insert(endpoint, Arc::new(LocalBridge { addr, _task: task }));
         Ok(addr)
     }
 }
@@ -126,80 +132,55 @@ fn parse_stream_url(url: &str) -> Option<StreamEndpoint> {
     (!host.is_empty()).then_some(StreamEndpoint { host, port, tls })
 }
 
-async fn run_local_bridge(socket: Arc<UdpSocket>, endpoint: StreamEndpoint) -> io::Result<()> {
-    let clients: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+async fn run_local_bridge(
+    socket: Arc<UdpSocket>,
+    endpoint: &StreamEndpoint,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    let mut clients: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut tasks = JoinSet::new();
     let mut datagram = vec![0u8; MAX_TURN_FRAME];
     loop {
-        let (n, client) = socket.recv_from(&mut datagram).await?;
-        let packet = datagram[..n].to_vec();
-        let mut clients_guard = clients.lock().await;
-        if let Some(tx) = clients_guard.get(&client) {
+        let (n, client) = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = tasks.join_next(), if !tasks.is_empty() => {
+                clients.retain(|_, tx| !tx.is_closed());
+                continue;
+            }
+            received = socket.recv_from(&mut datagram) => received?,
+        };
+        let mut packet = datagram[..n].to_vec();
+        if let Some(tx) = clients.get(&client) {
             match tx.try_send(packet) {
                 Ok(()) => continue,
-                // Congestion should drop a datagram, like ordinary UDP,
-                // rather than replacing a live stream and orphaning it.
                 Err(TrySendError::Full(_)) => {
                     warn!(%client, "TURN stream bridge queue full; dropping datagram");
                     continue;
                 }
-                Err(TrySendError::Closed(packet)) => {
-                    clients_guard.remove(&client);
-                    let (tx, rx) = mpsc::channel(128);
-                    tx.try_send(packet)
-                        .map_err(|_| io::Error::other("TURN stream bridge queue closed"))?;
-                    let cleanup_tx = tx.clone();
-                    clients_guard.insert(client, tx);
-                    drop(clients_guard);
-                    spawn_client_bridge(
-                        socket.clone(),
-                        clients.clone(),
-                        client,
-                        endpoint.clone(),
-                        rx,
-                        cleanup_tx,
-                    );
-                    continue;
-                }
+                Err(TrySendError::Closed(p)) => packet = p,
             }
         }
         let (tx, rx) = mpsc::channel(128);
         tx.try_send(packet)
             .map_err(|_| io::Error::other("TURN stream bridge queue closed"))?;
-        let cleanup_tx = tx.clone();
-        clients_guard.insert(client, tx);
-        drop(clients_guard);
-        spawn_client_bridge(
-            socket.clone(),
-            clients.clone(),
-            client,
-            endpoint.clone(),
-            rx,
-            cleanup_tx,
-        );
+        clients.insert(client, tx);
+        let udp = socket.clone();
+        let target = endpoint.clone();
+        tasks.spawn(async move {
+            if let Err(error) = bridge_client(udp, client, target, rx).await {
+                debug!(%client, %error, "TURN stream connection ended");
+            }
+        });
     }
-}
-
-fn spawn_client_bridge(
-    socket: Arc<UdpSocket>,
-    clients: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
-    client: SocketAddr,
-    endpoint: StreamEndpoint,
-    rx: mpsc::Receiver<Vec<u8>>,
-    cleanup_tx: mpsc::Sender<Vec<u8>>,
-) {
-    tokio::spawn(async move {
-        if let Err(error) = bridge_client(socket, client, endpoint, rx).await {
-            debug!(%client, %error, "TURN stream connection ended");
-        }
-        let mut clients = clients.lock().await;
-        if clients
-            .get(&client)
-            .is_some_and(|current| current.same_channel(&cleanup_tx))
-        {
-            clients.remove(&client);
-        }
-    });
+    // Allow a queued zero-lifetime Refresh to leave, but never leave a
+    // stalled connect, TLS handshake or write detached from the peer.
+    drop(clients);
+    let _ = timeout(Duration::from_secs(1), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
 }
 
 async fn bridge_client(
@@ -231,23 +212,37 @@ async fn bridge_client(
         Box::new(tcp)
     };
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let idle = tokio::time::sleep(CLIENT_IDLE_TIMEOUT);
-    tokio::pin!(idle);
-    loop {
-        tokio::select! {
-            packet = packets.recv() => match packet {
-                Some(packet) => write_frame(&mut writer, &packet).await?,
-                None => return Ok(()),
-            },
-            result = read_frame(&mut reader) => {
-                let frame = result?;
-                udp.send_to(&frame, client).await?;
-            },
-            _ = &mut idle => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "TURN stream idle timeout"));
-            }
+    // Keep both pumps alive. Cancelling a partially completed read_exact
+    // whenever ICE sends a packet would desynchronize the stream.
+    let activity = Notify::new();
+    let upstream = async {
+        while let Some(packet) = packets.recv().await {
+            write_frame(&mut writer, &packet).await?;
+            activity.notify_one();
         }
-        idle.as_mut().reset(Instant::now() + CLIENT_IDLE_TIMEOUT);
+        writer.shutdown().await
+    };
+    let downstream = async {
+        loop {
+            let frame = read_frame(&mut reader).await?;
+            udp.send_to(&frame, client).await?;
+            activity.notify_one();
+        }
+    };
+    let idle = async {
+        while timeout(CLIENT_IDLE_TIMEOUT, activity.notified())
+            .await
+            .is_ok()
+        {}
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TURN stream idle timeout",
+        ))
+    };
+    tokio::select! {
+        result = upstream => result,
+        result = downstream => result,
+        result = idle => result,
     }
 }
 
@@ -317,13 +312,19 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let remote = listener.local_addr().unwrap();
+        let (split, ready) = tokio::sync::oneshot::channel();
         let responder = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let frame = read_frame(&mut stream).await.unwrap();
-            write_frame(&mut stream, &frame).await.unwrap();
+            stream.write_all(&frame[..6]).await.unwrap();
+            split.send(()).unwrap();
+            assert_eq!(read_frame(&mut stream).await.unwrap(), frame);
+            stream.write_all(&frame[6..]).await.unwrap();
+            // No remote FIN and no idle timeout. The peer owns teardown.
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         });
 
-        let bridges = TurnStreamBridges::default();
+        let mut bridges = TurnStreamBridges::default();
         let rewritten = bridges
             .rewrite(&[TurnServer {
                 urls: vec![format!("turn:{remote}?transport=tcp")],
@@ -341,16 +342,22 @@ mod tests {
             0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
         ];
         client.send_to(&request, local).await.unwrap();
+        timeout(Duration::from_secs(2), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        // Traffic in the other direction must not cancel a partial read.
+        client.send_to(&request, local).await.unwrap();
         let mut response = [0u8; 64];
         let (received, _) = timeout(Duration::from_secs(2), client.recv_from(&mut response))
             .await
             .expect("local TURN stream bridge timed out")
             .unwrap();
         assert_eq!(&response[..received], &request);
-        responder.await.unwrap();
-
-        for bridge in bridges.bridges.lock().await.values() {
-            bridge._task.abort();
-        }
+        drop(bridges);
+        timeout(Duration::from_secs(3), responder)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

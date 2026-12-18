@@ -383,7 +383,6 @@ impl LocalIceCandidate {
 #[derive(Clone)]
 pub struct Transport {
     api: Arc<webrtc::api::API>,
-    turn_stream_bridges: Arc<TurnStreamBridges>,
     relay_only: bool,
     /// Media lanes provisioned per peer connection (see [`resolve_media_lanes`]).
     media_lanes: usize,
@@ -496,7 +495,6 @@ impl Transport {
         );
         Ok(Self {
             api: Arc::new(api),
-            turn_stream_bridges: Arc::new(TurnStreamBridges::default()),
             relay_only: std::env::var("MYOWNMESH_ICE_RELAY_ONLY").as_deref() == Ok("1"),
             media_lanes,
         })
@@ -512,13 +510,18 @@ impl Transport {
         stun: &[crate::config::StunServer],
         turn: &[crate::config::TurnServer],
     ) -> Result<(PeerSession, mpsc::UnboundedReceiver<TransportEvent>)> {
-        let turn = self.turn_stream_bridges.rewrite(turn).await;
+        // Each ICE agent owns its TURN transports. A replacement peer must
+        // never inherit the sockets or tasks of the previous generation.
+        let mut bridges = TurnStreamBridges::default();
+        let turn = bridges.rewrite(turn).await;
         let mut config = build_rtc_configuration(stun, &turn);
         if self.relay_only {
             config.ice_transport_policy =
                 webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy::Relay;
         }
-        self.open_peer_with_config(role, config).await
+        let (mut session, events) = self.open_peer_with_config(role, config).await?;
+        session.turn_stream_bridges = bridges;
+        Ok((session, events))
     }
 
     /// Lower-level entry point that takes an explicit
@@ -580,6 +583,7 @@ impl Transport {
 
         Ok((
             PeerSession {
+                turn_stream_bridges: TurnStreamBridges::default(),
                 pc,
                 data_channel,
                 local_ufrag: parking_lot::Mutex::new(None),
@@ -1558,6 +1562,7 @@ pub(crate) fn candidate_matches_ufrags(
 }
 
 pub struct PeerSession {
+    turn_stream_bridges: TurnStreamBridges,
     pc: Arc<RTCPeerConnection>,
     data_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     // webrtc-rs omits username_fragment from trickled candidates. Keep
@@ -2407,10 +2412,9 @@ impl PeerSession {
         for (_, drain) in self.rtcp_receivers.lock().drain() {
             drain.abort();
         }
-        self.pc
-            .close()
-            .await
-            .map_err(|e| Error::Transport(format!("close: {e}")))?;
+        let closed = self.pc.close().await;
+        self.turn_stream_bridges.stop();
+        closed.map_err(|e| Error::Transport(format!("close: {e}")))?;
         // Signal upstream so any pending engine select! finishes.
         let _ = self.events_tx.send(TransportEvent::DataChannelClosed);
         Ok(())

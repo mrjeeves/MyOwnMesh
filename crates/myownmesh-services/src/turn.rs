@@ -287,11 +287,10 @@ pub struct TurnServer;
 /// it also tears the listener task down, but `stop` is preferred so
 /// in-flight allocations get a clean close.
 pub struct TurnServerHandle {
-    server: Server,
+    pub(crate) server: Arc<Server>,
     tcp: Option<TurnTcpBridge>,
     tls: Option<TurnTls>,
     capacity: Arc<Semaphore>,
-    udp_target: SocketAddr,
     local_addr: SocketAddr,
     relay_ip: IpAddr,
 }
@@ -319,8 +318,9 @@ impl TurnServerHandle {
         }
         if let Some(config) = tls {
             let bind = SocketAddr::new(self.local_addr.ip(), config.port);
-            self.tls =
-                Some(TurnTls::start(config, bind, self.udp_target, self.capacity.clone()).await);
+            self.tls = Some(
+                TurnTls::start(config, bind, self.server.clone(), self.capacity.clone()).await,
+            );
         }
     }
 
@@ -489,18 +489,11 @@ impl TurnServer {
         .await
         .map_err(|e| Error::Turn(e.to_string()))?;
 
-        let mut udp_target = local_addr;
-        if local_addr.ip().is_unspecified() {
-            udp_target.set_ip(if local_addr.is_ipv4() {
-                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-            } else {
-                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-            });
-        }
+        let server = Arc::new(server);
         let capacity = Arc::new(Semaphore::new(MAX_TCP_CLIENTS));
         let tcp = tcp_listener
             .map(|listener| {
-                TurnTcpBridge::start(listener, udp_target, capacity.clone(), None)
+                TurnTcpBridge::start(listener, server.clone(), capacity.clone(), None)
                     .map_err(|e| Error::Bind(local_addr.to_string(), e))
             })
             .transpose()?;
@@ -524,7 +517,6 @@ impl TurnServer {
             tcp,
             tls: None,
             capacity,
-            udp_target,
             local_addr,
             relay_ip,
         };
@@ -556,7 +548,7 @@ fn resolve_relay_ip(config: &TurnServiceConfig) -> Result<IpAddr> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     mod allocation;
@@ -649,7 +641,7 @@ mod tests {
         }
     }
 
-    fn loopback_config() -> TurnServiceConfig {
+    pub(crate) fn loopback_config() -> TurnServiceConfig {
         TurnServiceConfig {
             enabled: true,
             tcp_enabled: false,
@@ -905,7 +897,7 @@ mod tests {
 
     // Exercises the real TCP listener and its stream framing all the way
     // through the same TURN engine used by UDP. A parser-only test would not
-    // catch a broken bind, five-tuple adapter, or response framing path.
+    // catch a broken bind, transport dispatch, or response framing path.
     #[tokio::test]
     async fn answers_binding_request_through_tcp_listener() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

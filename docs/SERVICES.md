@@ -178,7 +178,7 @@ TURN services on one host. (So `stun:` and `turn:` URLs can point at the
 same host:3478.)
 
 **Capacity and ownership.** A listener admits up to 1,024 live TURN
-allocations across UDP and bridged TCP. With multiple usernames, each
+allocations across UDP, TCP and TLS. With multiple usernames, each
 username can hold up to 512. A single shared credential can use the full
 listener capacity. A smaller configured relay port range can fill sooner.
 At quota the server returns TURN error 486 on new allocations. Existing
@@ -186,10 +186,19 @@ allocations can still refresh or close. Refresh, permission and channel
 binding requests must authenticate as the allocation creator. A different
 valid username receives TURN error 441.
 
-The TCP bridge admits up to 256 concurrent streams, including clients
-that have yet to authenticate. Extra sockets close immediately. This
-limit is independent of native UDP. Stopping the bridge retires its
-client tasks before the listener reports shutdown.
+TCP and TLS share a ceiling of 1,024 concurrent connections, including
+handshakes. A client has 30 seconds after transport setup to establish
+an allocation. Authenticated allocations follow their negotiated lifetime
+and can refresh as usual. Disconnecting retires the allocation. Deleting
+or expiring an allocation releases the connection. UDP remains available
+when stream slots fill.
+
+For a busy public relay, budget one file descriptor per accepted stream
+and one per allocation, plus signaling and other service sockets. Check
+the daemon's open-file limit before increasing traffic. A soft limit of
+4,096 leaves room for both pools and signaling on a dedicated Linux relay.
+If accepting a connection temporarily fails, the listener retries while
+existing connections continue to run.
 
 **Bandwidth cap (QoS).** `max_bps_per_connection` shapes each
 allocation's relayed throughput to a byte/sec ceiling, applied

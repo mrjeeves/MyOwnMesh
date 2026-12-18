@@ -125,7 +125,7 @@ impl TurnTls {
     pub(crate) async fn start(
         config: TurnTlsConfig,
         bind: SocketAddr,
-        udp_target: SocketAddr,
+        server: Arc<turn::server::Server>,
         capacity: Arc<Semaphore>,
     ) -> Self {
         let (tx, mut status) = watch::channel(TurnTlsStatus::WaitingForCertificate);
@@ -147,8 +147,12 @@ impl TurnTls {
                         let listener = TcpListener::bind(bind).await?;
                         let addr = listener.local_addr()?;
                         let (acceptor, rx) = watch::channel(identity.acceptor);
-                        let bridge =
-                            TurnTcpBridge::start(listener, udp_target, capacity.clone(), Some(rx))?;
+                        let bridge = TurnTcpBridge::start(
+                            listener,
+                            server.clone(),
+                            capacity.clone(),
+                            Some(rx),
+                        )?;
                         running = Some(Running {
                             bridge,
                             acceptor,
@@ -269,7 +273,16 @@ pub(crate) mod tests {
         let dir = root.path().join("certificates/issuer").join(DOMAIN);
         let cfg = caddy_config(root.path());
         let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let mut tls = TurnTls::start(cfg.clone(), bind, bind, Arc::new(Semaphore::new(4))).await;
+        let engine = crate::turn::TurnServer::start(&crate::turn::tests::loopback_config())
+            .await
+            .unwrap();
+        let mut tls = TurnTls::start(
+            cfg.clone(),
+            bind,
+            engine.server.clone(),
+            Arc::new(Semaphore::new(4)),
+        )
+        .await;
         assert_eq!(tls.status(), TurnTlsStatus::WaitingForCertificate);
         let first = issue(&dir);
         refresh(&mut tls).await;
@@ -291,5 +304,6 @@ pub(crate) mod tests {
         assert!(first.connect(name.clone(), connect().await).await.is_err());
         second.connect(name, connect().await).await.unwrap();
         tls.stop().await;
+        engine.stop().await.unwrap();
     }
 }
