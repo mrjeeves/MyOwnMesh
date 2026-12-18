@@ -20,6 +20,9 @@ pub struct ManagerConfig {
 
 /// `Manager` is used to hold active allocations.
 pub struct Manager {
+    // UDP and stream requests share one allocation budget. Only the
+    // check-and-create path needs serialization across transports.
+    pub(crate) admission: Mutex<()>,
     allocations: Arc<Mutex<AllocationMap>>,
     reservations: Arc<Mutex<HashMap<String, u16>>>,
     relay_addr_generator: Box<dyn RelayAddressGenerator + Send + Sync>,
@@ -30,6 +33,7 @@ impl Manager {
     /// Creates a new [`Manager`].
     pub fn new(config: ManagerConfig) -> Self {
         Manager {
+            admission: Mutex::new(()),
             allocations: Arc::new(Mutex::new(HashMap::new())),
             reservations: Arc::new(Mutex::new(HashMap::new())),
             relay_addr_generator: config.relay_addr_generator,

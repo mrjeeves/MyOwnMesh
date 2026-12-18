@@ -26,6 +26,7 @@ const INBOUND_MTU: usize = 1500;
 
 /// Server is an instance of the TURN Server
 pub struct Server {
+    stream_manager: Option<std::sync::Weak<Manager>>,
     auth_handler: Arc<dyn AuthHandler + Send + Sync>,
     realm: String,
     channel_bind_timeout: Duration,
@@ -39,7 +40,9 @@ impl Server {
         config.validate()?;
 
         let (command_tx, _) = broadcast::channel(16);
+        let single_listener = config.conn_configs.len() == 1;
         let mut s = Server {
+            stream_manager: None,
             auth_handler: config.auth_handler,
             realm: config.realm,
             channel_bind_timeout: config.channel_bind_timeout,
@@ -63,6 +66,9 @@ impl Server {
                 alloc_close_notify: config.alloc_close_notify.clone(),
             }));
 
+            if single_listener {
+                s.stream_manager = Some(Arc::downgrade(&allocation_manager));
+            }
             tokio::spawn(Server::read_loop(
                 conn,
                 allocation_manager,
@@ -75,6 +81,27 @@ impl Server {
         }
 
         Ok(s)
+    }
+
+    /// Attach an accepted, framed TCP or TLS transport to the single
+    /// listener's existing allocation engine and authentication policy.
+    pub fn stream_request(&self, conn: Arc<dyn Conn + Send + Sync>) -> Result<Request> {
+        let manager = self
+            .stream_manager
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(Error::ErrClosed)?;
+        Ok(Request {
+            src_addr: conn.remote_addr().ok_or(Error::ErrClosed)?,
+            protocol: crate::proto::PROTO_TCP,
+            conn,
+            buff: Vec::new(),
+            allocation_manager: manager,
+            nonces: self.nonces.clone(),
+            auth_handler: self.auth_handler.clone(),
+            realm: self.realm.clone(),
+            channel_bind_timeout: self.channel_bind_timeout,
+        })
     }
 
     /// Deletes all existing [`Allocation`][`Allocation`]s by the provided `username`.
@@ -201,6 +228,7 @@ impl Server {
             let mut r = Request {
                 conn: Arc::clone(&conn),
                 src_addr: addr,
+                protocol: crate::proto::PROTO_UDP,
                 buff: buf[..n].to_vec(),
                 allocation_manager: Arc::clone(&allocation_manager),
                 nonces: Arc::clone(&nonces),

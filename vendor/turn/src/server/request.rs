@@ -51,6 +51,7 @@ pub struct Request {
     // Current Request State
     pub conn: Arc<dyn Conn + Send + Sync>,
     pub src_addr: SocketAddr,
+    pub(crate) protocol: Protocol,
     pub buff: Vec<u8>,
 
     // Server State
@@ -73,6 +74,7 @@ impl Request {
         Request {
             conn,
             src_addr,
+            protocol: PROTO_UDP,
             buff: vec![],
             allocation_manager,
             nonces: Arc::new(Mutex::new(HashMap::new())),
@@ -82,7 +84,40 @@ impl Request {
         }
     }
 
-    /// Processes the give [`Request`]
+    fn five_tuple(&self) -> Result<FiveTuple> {
+        Ok(FiveTuple {
+            src_addr: self.src_addr,
+            dst_addr: self.conn.local_addr()?,
+            protocol: self.protocol,
+        })
+    }
+
+    // A stream that reuses an old address pair must never inherit that
+    // allocation, even while the original connection is being retired.
+    async fn allocation(&self) -> Result<Option<Arc<crate::allocation::Allocation>>> {
+        let a = self
+            .allocation_manager
+            .get_allocation(&self.five_tuple()?)
+            .await;
+        if self.protocol == PROTO_TCP && a.as_ref().is_some_and(|a| !a.uses_transport(&self.conn)) {
+            return Err(Error::ErrDupeFiveTuple);
+        }
+        Ok(a)
+    }
+
+    pub async fn stream_allocated(&self) -> Result<bool> {
+        Ok(self.allocation().await?.is_some())
+    }
+
+    pub async fn retire_stream(&self) {
+        if self.protocol == PROTO_TCP {
+            if let Ok(Some(a)) = self.allocation().await {
+                a.retire().await;
+            }
+        }
+    }
+
+    /// Processes the given [`Request`]
     pub async fn handle_request(&mut self) -> Result<()> {
         /*log::debug!(
             "received {} bytes of udp from {} on {}",
@@ -295,11 +330,7 @@ impl Request {
                 return Ok(());
             };
 
-        let five_tuple = FiveTuple {
-            src_addr: self.src_addr,
-            dst_addr: self.conn.local_addr()?,
-            protocol: PROTO_UDP,
-        };
+        let five_tuple = self.five_tuple()?;
         let mut requested_port = 0;
         let mut reservation_token = "".to_owned();
         let mut use_ipv4 = true;
@@ -527,6 +558,7 @@ impl Request {
         //    the request, and not on the client's transport address.
 
         // Each listener owns one Manager and handles Allocate serially.
+        let admission = self.allocation_manager.admission.lock().await;
         // Check live allocations before reserving a relay socket. Refresh
         // and teardown must continue to work even at capacity.
         if let Some((total, per_user)) = self.auth_handler.allocation_limits() {
@@ -535,6 +567,7 @@ impl Request {
                 .at_capacity(&username, total, per_user)
                 .await
             {
+                drop(admission);
                 return self
                     .authenticated_error(m, CODE_ALLOC_QUOTA_REACHED, message_integrity)
                     .await;
@@ -560,6 +593,7 @@ impl Request {
         {
             Ok(a) => a,
             Err(err) => {
+                drop(admission);
                 let insufficient_capacity_msg = build_msg(
                     m.transaction_id,
                     MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE),
@@ -589,6 +623,7 @@ impl Request {
         //   * An XOR-MAPPED-ADDRESS attribute containing the client's IP address
         //     and port (from the 5-tuple).
 
+        drop(admission);
         let (src_ip, src_port) = (self.src_addr.ip(), self.src_addr.port());
         let relay_ip = a.relay_addr.ip();
         let relay_port = a.relay_addr.port();
@@ -663,13 +698,7 @@ impl Request {
             };
 
         let lifetime_duration = allocation_lifetime(m);
-        let five_tuple = FiveTuple {
-            src_addr: self.src_addr,
-            dst_addr: self.conn.local_addr()?,
-            protocol: PROTO_UDP,
-        };
-
-        let Some(a) = self.allocation_manager.get_allocation(&five_tuple).await else {
+        let Some(a) = self.allocation().await? else {
             return self
                 .authenticated_error(m, CODE_ALLOC_MISMATCH, message_integrity)
                 .await;
@@ -725,14 +754,7 @@ impl Request {
     pub(crate) async fn handle_create_permission_request(&mut self, m: &Message) -> Result<()> {
         log::debug!("received CreatePermission from {}", self.src_addr);
 
-        let a = self
-            .allocation_manager
-            .get_allocation(&FiveTuple {
-                src_addr: self.src_addr,
-                dst_addr: self.conn.local_addr()?,
-                protocol: PROTO_UDP,
-            })
-            .await;
+        let a = self.allocation().await?;
 
         if let Some(a) = a {
             let (username, message_integrity) = if let Some(mi) = self
@@ -822,14 +844,7 @@ impl Request {
     pub(crate) async fn handle_send_indication(&mut self, m: &Message) -> Result<()> {
         log::debug!("received SendIndication from {}", self.src_addr);
 
-        let a = self
-            .allocation_manager
-            .get_allocation(&FiveTuple {
-                src_addr: self.src_addr,
-                dst_addr: self.conn.local_addr()?,
-                protocol: PROTO_UDP,
-            })
-            .await;
+        let a = self.allocation().await?;
 
         if let Some(a) = a {
             let mut data_attr = Data::default();
@@ -863,14 +878,7 @@ impl Request {
     pub(crate) async fn handle_channel_bind_request(&mut self, m: &Message) -> Result<()> {
         log::debug!("received ChannelBindRequest from {}", self.src_addr);
 
-        let a = self
-            .allocation_manager
-            .get_allocation(&FiveTuple {
-                src_addr: self.src_addr,
-                dst_addr: self.conn.local_addr()?,
-                protocol: PROTO_UDP,
-            })
-            .await;
+        let a = self.allocation().await?;
 
         if let Some(a) = a {
             let bad_request_msg = build_msg(
@@ -970,14 +978,7 @@ impl Request {
     pub(crate) async fn handle_channel_data(&mut self, c: &ChannelData) -> Result<()> {
         log::debug!("received ChannelData from {}", self.src_addr);
 
-        let a = self
-            .allocation_manager
-            .get_allocation(&FiveTuple {
-                src_addr: self.src_addr,
-                dst_addr: self.conn.local_addr()?,
-                protocol: PROTO_UDP,
-            })
-            .await;
+        let a = self.allocation().await?;
 
         if let Some(a) = a {
             let channel = a.get_channel_addr(&c.number).await;

@@ -96,6 +96,10 @@ fn addr2ipfingerprint(addr: &SocketAddr) -> String {
 }
 
 impl Allocation {
+    pub(crate) fn uses_transport(&self, conn: &Arc<dyn Conn + Send + Sync>) -> bool {
+        Arc::ptr_eq(&self.turn_socket, conn)
+    }
+
     pub(crate) fn owned_by(&self, user: &Username) -> bool {
         self.username.text == user.text
     }
