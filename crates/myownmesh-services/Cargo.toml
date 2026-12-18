@@ -13,6 +13,9 @@ myownmesh-core = { workspace = true }
 
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+x509-parser = "0.16"
 async-trait = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
@@ -25,4 +28,6 @@ webrtc-util = { workspace = true }
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [dev-dependencies]
+rcgen = "0.13"
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

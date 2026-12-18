@@ -193,6 +193,14 @@ export interface TurnServiceConfig {
   enabled: boolean;
   /** Accept TURN stream framing over TCP on the same port as UDP. */
   tcp_enabled: boolean;
+  /** No native listener on older hosts or externally terminated installs. */
+  tls?: {
+    domain: string;
+    port: number;
+    caddy_storage?: string;
+    cert_file?: string;
+    key_file?: string;
+  };
   bind: string;
   port: number;
   public_ip: string;
@@ -253,6 +261,7 @@ export interface ServicesReport {
   signaling: EndpointReport;
   stun: EndpointReport;
   turn: EndpointReport;
+  turn_tls?: EndpointReport & { certificate_ready: boolean };
 }
 
 /** Daemon response to `ServicesStatus`: the live runtime status plus the

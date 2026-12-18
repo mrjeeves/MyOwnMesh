@@ -133,10 +133,11 @@ allocations. Peers add `stun:your-host:3478` to a network's STUN servers.
 
 A full TURN server for peers behind symmetric NAT, where a direct path
 can't be punched. It accepts the normal UDP control transport and can
-also accept RFC 8656 stream framing over TCP. The Caddy installer adds
-TLS termination on `turns:` port 5349. MyOwnMesh clients try the three
-paths in order—UDP, TCP, then TLS—without changing the relay allocation
-engine or the resulting ICE candidate.
+also accept RFC 8656 stream framing over TCP and native TURN over TLS.
+The three transports share the same allocation engine, authentication,
+permissions and bandwidth limits. Existing clients keep their UDP, TCP
+and TLS URLs. TLS is opt-in so an upgrade leaves existing proxy listeners
+alone.
 
 TURN needs three things that STUN/signaling don't:
 
@@ -163,7 +164,7 @@ TURN needs three things that STUN/signaling don't:
   `0 srflx · 0 relay` candidates on every client. To shrink the firewall
   surface, pin a fixed window via `relay_port_min` / `relay_port_max`
   (e.g. `49152`–`65535`) and open only that. When `tcp_enabled` is true,
-  also open TCP 3478; when Caddy provides TURN TLS, open TCP 5349.
+  also open TCP 3478. For TURN TLS, open TCP 5349 by default.
   `myownmesh ctl services enable turn` prints the right checklist either
   way.
 
@@ -343,14 +344,12 @@ restrictive firewalls that block oddball ports — so a public endpoint
 wants a TLS-terminating reverse proxy on **443** that forwards the
 WebSocket upgrade to the relay on loopback.
 
-One command does the lot for signaling **and TURN**: installs Caddy if
-it is missing, idempotently adds the pinned `caddy-l4` module, writes
-only MyOwnMesh-managed blocks, enables signaling plus UDP/TCP TURN,
-pins an unbounded relay range to 49152–65535, configures UFW or firewalld
-when either is active, validates the complete Caddyfile, and reloads the
-service:
+The installer uses stock Caddy for WSS and certificate renewal. MyOwnMesh
+terminates TURN TLS directly. Run the command with the same configuration
+and control socket as the daemon. For an existing Layer 4 setup,
+[read the migration steps first](#migrating-a-relay-that-uses-caddy-layer-4).
 
-```
+```sh
 sudo myownmesh install caddy relay.example.com \
   --turn-domain turn.example.com \
   --public-ip 203.0.113.7
@@ -358,10 +357,11 @@ sudo myownmesh install caddy relay.example.com \
 
 `--turn-domain` defaults to `turn.<signaling-domain>`. `--public-ip` may
 be omitted after that TURN hostname has a working IPv4 A record. The
-command is safe to re-run: it checks the installed Caddy modules, updates
-fenced managed blocks in place, preserves custom relay ranges, and backs
-up the Caddyfile before changing it. A failed validation restores the
-previous file and never applies the bad configuration.
+installer updates only fenced managed blocks, preserves custom relay
+ranges and backs up the Caddyfile before changing it. It enables signaling
+and all three TURN transports, sets an unbounded relay range to
+49152–65535, configures active UFW or firewalld rules, validates the
+complete Caddyfile and reloads the service.
 
 It generates a Caddy site that proxies **only** WebSocket upgrades to the
 relay and answers everything else (browsers, scanners, health checks)
@@ -410,7 +410,7 @@ provider/cloud firewall** must allow this exact ingress plan:
 | TCP | 443 | signaling over WSS and TURN hostname certificate management |
 | UDP | 3478 | STUN and preferred TURN control transport |
 | TCP | 3478 | TURN-over-TCP fallback |
-| TCP | 5349 | TURN-over-TLS fallback terminated by Caddy |
+| TCP | 5349 | Native TURN over TLS served by MyOwnMesh |
 | UDP | 49152–65535 | relayed peer traffic (or your custom bounded range) |
 
 For UFW, the installer converges these rules when UFW is active:
@@ -438,6 +438,75 @@ and add the TCP and UDP rows from the table above; IONOS accepts a range
 such as `49152-65535` in the Ports field. Only one policy can be active
 per IP, so confirm the edited policy is assigned to the relay. See the
 [IONOS firewall policy instructions](https://www.ionos.com/help/server-cloud-infrastructure/firewall-policies/editing-a-firewall-policy/).
+
+#### Migrating a relay that uses Caddy Layer 4
+
+**Upgrade the daemon first.** Installing the new MyOwnMesh binary by itself
+leaves the existing proxy in charge of 5349. Client URLs, credentials and
+the UDP relay range stay the same. Older clients can keep using `turn:`
+and `turns:` with the same DNS name and ports.
+
+1. Start the updated daemon with its existing data directory. Run
+   `myownmesh ctl services status` as the daemon account and check for
+   `status.turn_tls`. Keep the current Caddy build and its config available
+   until you verify the handoff.
+2. Re-run the install command above against **that same daemon**. If using
+   sudo, ensure it resolves the same `MYOWNMESH_HOME` and control socket.
+   The daemon reads the TURN certificate and key before the installer
+   removes the fenced `myownmesh-turn-layer4` route. An older or unreachable
+   daemon, unreadable key or edited route stops the migration. The installer
+   checks that MyOwnMesh binds the TLS port after the Caddy reload. On
+   failure it attempts to restore both the previous services and Caddyfile.
+   Schedule a quiet window for the handoff. Existing proxied sessions may
+   need to reconnect.
+3. Verify `status.turn_tls.running` and test the endpoint from another host.
+   Check that the reported certificate matches the TURN hostname.
+
+   ```sh
+   openssl s_client -connect turn.example.com:5349 -servername turn.example.com \
+     -verify_hostname turn.example.com -verify_return_error </dev/null
+   ```
+
+4. Validate the resulting Caddyfile with the **stock** binary before
+   switching packages. For a [Debian/Ubuntu custom build](https://caddyserver.com/docs/build)
+   with a diversion, use `/usr/bin/caddy.default validate --config /etc/caddy/Caddyfile`
+   and select `/usr/bin/caddy.default` with `sudo update-alternatives --config caddy`.
+   Restart Caddy and recheck WSS and TURN TLS. The installer leaves package
+   selection, diversions and any unrelated plugins under operator control.
+   For a downgrade, restore the plugin-capable Caddy binary and the saved
+   Caddyfile, and disable the native listener before Caddy reclaims 5349.
+
+##### Certificate access and renewal
+
+Caddy serves both HTTPS hostnames and renews their certificates. On a
+standard Linux systemd installation MyOwnMesh looks under
+`/var/lib/caddy/.local/share/caddy/certificates/<issuer>/<turn-domain>/`.
+Use `--caddy-storage /absolute/path/to/data` to select a different
+[Caddy data directory](https://caddyserver.com/docs/conventions#data-directory).
+The daemon account needs read access to the TURN chain and key, including
+after renewal. Keep keys private. For separate service accounts, use a
+restricted certificate deployment hook and point the daemon at the
+dedicated PEM files instead of granting access to every Caddy key.
+
+To use external certificates, put this object in `services.turn.tls`.
+Use either the two file paths or `caddy_storage`. Omit `tls` to keep
+TLS termination external.
+
+```json
+{
+  "domain": "turn.example.com",
+  "port": 5349,
+  "cert_file": "/etc/myownmesh/turn/fullchain.pem",
+  "key_file": "/etc/myownmesh/turn/privkey.pem"
+}
+```
+
+On first issuance the listener waits for a valid pair and retries
+automatically. The running daemon checks for renewal every minute.
+A partially replaced pair leaves the previous valid pair in use.
+Check `status.turn_tls.certificate_ready`, `status.turn_tls.running`
+and the daemon log to distinguish missing certificates from a busy
+port. The Services screen shows this separately from ordinary TURN.
 
 ### 2. Give it its own hostname
 
