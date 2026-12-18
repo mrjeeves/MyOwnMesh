@@ -852,6 +852,54 @@ fn is_member_tier(variant: &TransitionVariant, target_role: Role) -> bool {
     }
 }
 
+/// The pubkey a member-tier transition acts on, if it is one.
+fn member_entry_target(t: &Transition) -> Option<&str> {
+    match &t.variant {
+        TransitionVariant::RoleGrant { target, .. }
+        | TransitionVariant::RoleRevoke { target }
+        | TransitionVariant::Evict { target } => Some(target.as_str()),
+        _ => None,
+    }
+}
+
+/// Choose a proposal's timestamp once, before saving or sending it. Member
+/// log entries merge across all authors. A removal or re-admission must
+/// therefore sort strictly after that device's last change, even if the
+/// clock stands still or moves backwards. Governance uses log position.
+pub fn proposal_timestamp(
+    now: u64,
+    variant: &TransitionVariant,
+    roles: &std::collections::BTreeMap<String, Role>,
+    member_log: &[Transition],
+) -> Result<u64> {
+    let target = match variant {
+        TransitionVariant::RoleGrant {
+            target,
+            role: Role::Member,
+        } => target,
+        // Revoking an elevated role is a demotion in the governance log.
+        TransitionVariant::RoleRevoke { target }
+            if roles.get(target).copied().unwrap_or(Role::Member) == Role::Member =>
+        {
+            target
+        }
+        // Eviction must also supersede the original admission of a device
+        // that has since been promoted to manager or owner.
+        TransitionVariant::Evict { target } => target,
+        _ => return Ok(now),
+    };
+    let newest = member_log
+        .iter()
+        .filter(|t| member_entry_target(t) == Some(target.as_str()))
+        .map(|t| t.at)
+        .max()
+        .unwrap_or(0);
+    let next = newest.checked_add(1).ok_or_else(|| {
+        Error::Other("cannot order a change after the maximum membership timestamp".into())
+    })?;
+    Ok(now.max(next))
+}
+
 /// Project the member-tier log against the governance state, returning the set
 /// of devices that currently hold membership.
 ///
@@ -1899,6 +1947,54 @@ mod tests {
             gov.roles.insert((*pk).to_string(), *r);
         }
         gov
+    }
+
+    #[test]
+    fn proposal_time_tracks_only_the_affected_members_history() {
+        let (owner_sk, owner) = fixture_key(1);
+        let (mgr_sk, manager) = fixture_key(2);
+        let (_, a) = fixture_key(3);
+        let (_, b) = fixture_key(4);
+        let net = "fleet-m";
+        let mut gov = closed_gov(net, &[(&owner, Role::Owner), (&manager, Role::Controller)]);
+        let admit = member_grant(net, &a, &owner_sk, &owner, 100);
+        let demote = TransitionVariant::RoleRevoke { target: a.clone() };
+        let revoke = Transition {
+            at: 101,
+            variant: demote.clone(),
+            signers: vec![manager],
+            signatures: vec![sign_transition(net, &demote, &mgr_sk)],
+        };
+        let evict = TransitionVariant::Evict { target: a.clone() };
+        let mut log = vec![admit.clone(), member_grant(net, &b, &owner_sk, &owner, 500)];
+        assert_eq!(
+            proposal_timestamp(100, &evict, &gov.roles, &log).unwrap(),
+            101
+        );
+        assert_eq!(
+            proposal_timestamp(100, &revoke.variant, &gov.roles, &log).unwrap(),
+            101
+        );
+        log.push(revoke);
+        assert_eq!(
+            proposal_timestamp(85, &admit.variant, &gov.roles, &log).unwrap(),
+            102
+        );
+        assert_eq!(
+            proposal_timestamp(125, &admit.variant, &gov.roles, &log).unwrap(),
+            125
+        );
+        gov.roles.insert(a, Role::Controller);
+        assert_eq!(
+            proposal_timestamp(85, &demote, &gov.roles, &log).unwrap(),
+            85
+        );
+        assert_eq!(
+            proposal_timestamp(85, &evict, &gov.roles, &log).unwrap(),
+            102
+        );
+        log[0].at = u64::MAX;
+        assert!(proposal_timestamp(100, &evict, &gov.roles, &log).is_err());
     }
 
     #[test]
