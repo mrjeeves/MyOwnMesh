@@ -184,17 +184,26 @@ Everything else — ICE `Disconnected` / `Failed`, a stale nominated pair —
 only ever *schedules an in-place restart* (`renegotiate_ice`); it never
 tears a peer down on its own.
 
-An explicit **`Leave`** over signaling (`PeerLeft` → `drop_peer(UserLeft)`)
-ends the session intentionally. A peer making a
-deliberate exit (network remove / transport restart / daemon shutdown)
-self-announces a `Leave` — the dual of its presence announce — so the
-others drop it *now* and re-handshake on its next announce, instead of
-sitting on a dead session for the ~90 s it takes inbound-silence to fire.
-This is what makes a "reconnect" (a leave-then-rejoin) come back promptly:
-the default public relays never synthesise a `Leave` for a departing peer,
-so without the self-announce the rejoiner shows online-but-unconnectable
-until the heartbeat backstop reaps the stale session. See
-`SignalingOutbound::Leave` and `JoinedNetwork::announce_leave`.
+## Discovery and recovery
+
+The first sighting of a peer prompts a presence reply. Further sightings
+refresh the peer's discovery timestamp silently, including announcements
+reflected by older clients. A silent network still discovers peers without
+dialing them. A listen-only observer never advertises itself.
+
+A Nostr departure can come from either the peer or the relay on socket
+loss. Like a lost mDNS sighting, it rearms discovery while preserving a
+working transport. An explicit `PeerLeft` still ends the session. When a
+departure was missed, a gap of two normal announcement periods also
+rearms a reply on the next sighting. Discovery timestamps never count
+as authenticated transport traffic.
+
+Discovery replies share the existing one-second broadcast floor with
+recovery. If another peer arrives during that window, one pending reply
+covers the burst on the next eligible state-watch pass. Any intervening
+reactive broadcast satisfies it. Wake, handoff and ICE recovery can still
+prompt a broadcast independently. Every refresh continues through pending
+offer replay, liveness checks, topology selection and pinned redial.
 
 ## Tunables
 
@@ -274,10 +283,9 @@ the source files carry the rationale; this section is the index.
   and both realign without a `Leave`. Single-flighted
   (`LIVENESS_PROBE_MIN_INTERVAL_MS`) and gated on inbound-silence so a
   steady-state announce cadence never churns a healthy peer
-  (`confirm_active_session_on_announce`). Self-announced `Leave` is the
-  instant fast-path for a deliberate exit; this is the backstop for the
-  rest. Replaces the old ~90 s heartbeat-only recovery that stranded an
-  answerer-role peer indefinitely after a reconnect.
+  (`confirm_active_session_on_announce`). This also covers a restart
+  when the relay couldn't distinguish a deliberate exit from a lost
+  signaling socket.
 
 - **Stuck answerer rebuilds on a fresh offer.** The offerer creates the
   data channel, so an answerer whose data channel never opened can't fix

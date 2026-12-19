@@ -137,8 +137,8 @@
 //! channel and every connected relay writes the same event from its
 //! existing publish-pump. Discovery latency doesn't ride this
 //! schedule at all anymore: stored-kind replay (item 8) hands a late
-//! joiner every existing peer instantly, and the engine's reactive
-//! announce reflection answers a joiner within ~1s.
+//! joiner recent peer announcements, and the engine replies once
+//! on discovery or return. Routine refreshes don't trigger echoes.
 //!
 //! # 8. Presence is stored; connection negotiation is ephemeral
 //!
@@ -228,15 +228,9 @@ pub const DISCONNECTED_PEER_GRACE_MS: u64 = 7_500;
 ///     first publish)
 ///   - announces 3+ fire on the 2-minute steady tick
 ///
-/// Rationale: with stored-kind signaling (kind 1077, see
-/// `nostr::event::SIGNALING_EVENT_KIND`) and engine-side reactive
-/// reflection on every inbound announce, the dense early schedule
-/// the ephemeral-kind era required is now redundant. A late joiner
-/// receives every existing peer's most recent announce on REQ
-/// replay; existing peers re-announce within ~1s of seeing the
-/// joiner's announce; per-relay open-announce in
-/// `nostr::driver::run_relay_inner` covers freshly-(re)connected
-/// relays. The remaining role of the periodic announce is just to
+/// A late joiner receives recent announcements on REQ replay (kind
+/// 1077). Existing peers answer first sightings and returns. Each
+/// fresh relay session also announces on open. Periodic announces
 /// refresh storage well inside any reasonable relay retention
 /// window — two minutes is still conservative against public relays
 /// that retain regular events for hours to days, while keeping a
