@@ -95,6 +95,69 @@ async fn loopback_proxy_limit_counts_forwarded_clients_independently() {
 }
 
 #[tokio::test]
+async fn counts_accepted_publications_once_across_replay_fanout_and_departure() {
+    use myownmesh_signaling::server::RelayEventCounts;
+    let server = SignalingServer::start("127.0.0.1", 0, Limits::default())
+        .await
+        .unwrap();
+    let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
+    let (mut publisher, _) = connect_async(&url).await.unwrap();
+    let (mut watcher, _) = connect_async(&url).await.unwrap();
+    let subscribe = json!(["REQ", "watch", {"#r":["room"]}]).to_string();
+    watcher
+        .send(Message::Text(subscribe.clone()))
+        .await
+        .unwrap();
+    assert_eq!(parse(&next_text(&mut watcher).await)[0], "EOSE");
+    for (kind, message) in [
+        (1077, "announce"),
+        (21077, "offer"),
+        (21077, "answer"),
+        (21077, "candidate"),
+        (21077, "leave"),
+        (21077, "future"),
+        (1, "offer"),
+    ] {
+        let body = json!({"from":"peer","peer_id":"peer","kind":message}).to_string();
+        let event = signed_event(kind, "room", &body, 100);
+        publisher
+            .send(Message::Text(json!(["EVENT", event]).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(parse(&next_text(&mut publisher).await)[2], true);
+        assert_eq!(parse(&next_text(&mut watcher).await)[0], "EVENT");
+    }
+    let mut rejected = signed_event(21077, "room", "{}", 200);
+    rejected["content"] = json!("changed");
+    publisher
+        .send(Message::Text(json!(["EVENT", rejected]).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(parse(&next_text(&mut publisher).await)[2], false);
+    watcher.send(Message::Text(subscribe)).await.unwrap();
+    // Both the presence and the generic kind 1 are stored and replayed.
+    for _ in 0..2 {
+        assert_eq!(parse(&next_text(&mut watcher).await)[0], "EVENT");
+    }
+    assert_eq!(parse(&next_text(&mut watcher).await)[0], "EOSE");
+    publisher.close(None).await.unwrap();
+    assert_eq!(parse(&next_text(&mut watcher).await)[0], "EVENT"); // synthetic leave
+    let stats = server.stats();
+    assert_eq!(stats.events_relayed, 7);
+    assert_eq!(
+        stats.event_counts,
+        RelayEventCounts {
+            announces: 1,
+            offers: 1,
+            answers: 1,
+            candidates: 1,
+            leaves: 1,
+            other: 2,
+        }
+    );
+}
+
+#[tokio::test]
 async fn relay_forwards_event_to_matching_subscriber() {
     let server = SignalingServer::start("127.0.0.1", 0, Limits::default())
         .await

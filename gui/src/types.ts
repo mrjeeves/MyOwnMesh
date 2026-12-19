@@ -230,6 +230,14 @@ export interface RelayStatsSnapshot {
   connections_total: number;
   rooms: number;
   events_relayed: number;
+  event_counts?: {
+    announces: number;
+    offers: number;
+    answers: number;
+    candidates: number;
+    leaves: number;
+    other: number;
+  };
 }
 
 /** Live status of one network-listener service (signaling / STUN /
