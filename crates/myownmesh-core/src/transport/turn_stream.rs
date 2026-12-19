@@ -1,32 +1,35 @@
-//! Local TURN stream adapters for webrtc-rs.
+//! Native TURN over TCP/TLS for webrtc-rs 0.13.
 //!
-//! webrtc-rs 0.13 only gathers relay candidates from UDP TURN URLs. This
-//! adapter exposes each configured TCP/TLS TURN endpoint as a loopback UDP
-//! listener, then carries the same TURN messages over a persistent RFC 8656
-//! stream. The peer connection still receives a normal relayed candidate;
-//! only the client-to-TURN-server transport is adapted.
+//! ICE accepts only UDP TURN URLs and also tries STUN on every URL.
+//! Give the TURN client a private route on this transport's Net. A
+//! stream's mapped TCP address is never a usable UDP ICE candidate.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Notify};
-use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::debug;
+// Import through the client so a missing workspace TURN patch is a build
+// error, never a silent loss of TCP and TLS fallback.
+use webrtc::turn::client::PacketDialer;
+use webrtc::util::{Conn, Error as NetError};
 
 use crate::config::TurnServer;
 
 const MAX_TURN_FRAME: usize = 65_556;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const ROUTE_SUFFIX: &str = ".turn-stream.invalid:3478";
 
 trait TurnStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> TurnStream for T {}
@@ -39,61 +42,81 @@ struct StreamEndpoint {
 }
 
 #[derive(Default)]
-pub(crate) struct TurnStreamBridges {
-    bridges: HashMap<StreamEndpoint, SocketAddr>,
+pub(crate) struct StreamRoutes {
+    entries: Mutex<HashMap<String, (StreamEndpoint, CancellationToken)>>,
+}
+
+/// Registration lasts for one PeerSession. A new ICE gather can dial the
+/// same endpoint again but always gets an independent TURN allocation.
+pub(crate) struct SessionStreams {
+    routes: Arc<StreamRoutes>,
+    names: HashMap<StreamEndpoint, String>,
     stop: CancellationToken,
 }
 
-impl Drop for TurnStreamBridges {
+impl Drop for SessionStreams {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-impl TurnStreamBridges {
+impl SessionStreams {
+    pub(crate) fn new(routes: Arc<StreamRoutes>) -> Self {
+        Self {
+            routes,
+            names: HashMap::new(),
+            stop: CancellationToken::new(),
+        }
+    }
+
     pub(crate) fn stop(&self) {
         self.stop.cancel();
+        let mut entries = self.routes.entries.lock();
+        for name in self.names.values() {
+            entries.remove(name);
+        }
     }
 
-    pub(crate) async fn rewrite(&mut self, servers: &[TurnServer]) -> Vec<TurnServer> {
-        let mut rewritten = Vec::with_capacity(servers.len());
-        for server in servers {
-            let mut urls = Vec::with_capacity(server.urls.len());
-            for url in &server.urls {
+    pub(crate) fn rewrite(&mut self, servers: &[TurnServer]) -> Vec<TurnServer> {
+        let mut servers = servers.to_vec();
+        for server in &mut servers {
+            for url in &mut server.urls {
                 let Some(endpoint) = parse_stream_url(url) else {
-                    urls.push(url.clone());
                     continue;
                 };
-                match self.ensure(endpoint).await {
-                    Ok(addr) => urls.push(format!("turn:{addr}?transport=udp")),
-                    Err(error) => warn!(%url, %error, "TURN stream fallback unavailable"),
-                }
-            }
-            if !urls.is_empty() {
-                rewritten.push(TurnServer {
-                    urls,
-                    username: server.username.clone(),
-                    credential: server.credential.clone(),
+                let name = self.names.entry(endpoint).or_insert_with_key(|endpoint| {
+                    let name = format!("{:032x}{ROUTE_SUFFIX}", rand::random::<u128>());
+                    self.routes
+                        .entries
+                        .lock()
+                        .insert(name.clone(), (endpoint.clone(), self.stop.clone()));
+                    name
                 });
+                *url = format!("turn:{name}?transport=udp");
             }
         }
-        rewritten
+        servers
+    }
+}
+
+#[async_trait]
+impl PacketDialer for StreamRoutes {
+    fn handles(&self, address: &str) -> bool {
+        address.ends_with(ROUTE_SUFFIX)
     }
 
-    async fn ensure(&mut self, endpoint: StreamEndpoint) -> io::Result<SocketAddr> {
-        if let Some(&addr) = self.bridges.get(&endpoint) {
-            return Ok(addr);
+    async fn dial(&self, address: &str) -> Result<Arc<dyn Conn + Send + Sync>, NetError> {
+        let (endpoint, stop) = self
+            .entries
+            .lock()
+            .get(address)
+            .cloned()
+            .ok_or(NetError::ErrUseClosedNetworkConn)?;
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(NetError::ErrUseClosedNetworkConn),
+            conn = connect(endpoint, stop.child_token()) => Ok(Arc::new(conn?)),
         }
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-        let addr = socket.local_addr()?;
-        self.bridges.insert(endpoint.clone(), addr);
-        let stop = self.stop.clone();
-        tokio::spawn(async move {
-            if let Err(error) = run_local_bridge(socket, &endpoint, stop).await {
-                warn!(host = %endpoint.host, port = endpoint.port, %error, "TURN stream bridge stopped");
-            }
-        });
-        Ok(addr)
     }
 }
 
@@ -132,63 +155,79 @@ fn parse_stream_url(url: &str) -> Option<StreamEndpoint> {
     (!host.is_empty()).then_some(StreamEndpoint { host, port, tls })
 }
 
-async fn run_local_bridge(
-    socket: Arc<UdpSocket>,
-    endpoint: &StreamEndpoint,
+/// The single reader and writer own the framed stream. Cancelling an ICE
+/// operation can never leave a partial read or write for the next one.
+struct StreamConn {
+    local: SocketAddr,
+    remote: SocketAddr,
+    outbound: mpsc::Sender<Vec<u8>>,
+    inbound: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
     stop: CancellationToken,
-) -> io::Result<()> {
-    let mut clients: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let mut tasks = JoinSet::new();
-    let mut datagram = vec![0u8; MAX_TURN_FRAME];
-    loop {
-        let (n, client) = tokio::select! {
-            biased;
-            _ = stop.cancelled() => break,
-            _ = tasks.join_next(), if !tasks.is_empty() => {
-                clients.retain(|_, tx| !tx.is_closed());
-                continue;
-            }
-            received = socket.recv_from(&mut datagram) => received?,
-        };
-        let mut packet = datagram[..n].to_vec();
-        if let Some(tx) = clients.get(&client) {
-            match tx.try_send(packet) {
-                Ok(()) => continue,
-                Err(TrySendError::Full(_)) => {
-                    warn!(%client, "TURN stream bridge queue full; dropping datagram");
-                    continue;
-                }
-                Err(TrySendError::Closed(p)) => packet = p,
-            }
-        }
-        let (tx, rx) = mpsc::channel(128);
-        tx.try_send(packet)
-            .map_err(|_| io::Error::other("TURN stream bridge queue closed"))?;
-        clients.insert(client, tx);
-        let udp = socket.clone();
-        let target = endpoint.clone();
-        tasks.spawn(async move {
-            if let Err(error) = bridge_client(udp, client, target, rx).await {
-                debug!(%client, %error, "TURN stream connection ended");
-            }
-        });
-    }
-    // Allow a queued zero-lifetime Refresh to leave, but never leave a
-    // stalled connect, TLS handshake or write detached from the peer.
-    drop(clients);
-    let _ = timeout(Duration::from_secs(1), async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
-    Ok(())
 }
 
-async fn bridge_client(
-    udp: Arc<UdpSocket>,
-    client: SocketAddr,
-    endpoint: StreamEndpoint,
-    mut packets: mpsc::Receiver<Vec<u8>>,
-) -> io::Result<()> {
+#[async_trait]
+impl Conn for StreamConn {
+    async fn connect(&self, addr: SocketAddr) -> Result<(), NetError> {
+        if addr != self.remote {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "wrong TURN stream peer").into(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError> {
+        let frame = self
+            .inbound
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(NetError::ErrUseClosedNetworkConn)?;
+        if frame.len() > buf.len() {
+            return Err(NetError::ErrPacketTooBig);
+        }
+        buf[..frame.len()].copy_from_slice(&frame);
+        Ok(frame.len())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+        Ok((self.recv(buf).await?, self.remote))
+    }
+
+    async fn send(&self, buf: &[u8]) -> Result<usize, NetError> {
+        // A stalled stream must not block ICE teardown behind a send.
+        // As with UDP, preserve datagram boundaries under backpressure.
+        self.outbound
+            .try_send(buf.to_vec())
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Closed(_) => NetError::ErrUseClosedNetworkConn,
+                mpsc::error::TrySendError::Full(_) => NetError::ErrBufferFull,
+            })?;
+        Ok(buf.len())
+    }
+
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> Result<usize, NetError> {
+        self.connect(target).await?;
+        self.send(buf).await
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, NetError> {
+        Ok(self.local)
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        Some(self.remote)
+    }
+    async fn close(&self) -> Result<(), NetError> {
+        self.stop.cancel();
+        Ok(())
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+async fn connect(endpoint: StreamEndpoint, stop: CancellationToken) -> io::Result<StreamConn> {
     let tcp = timeout(
         CONNECT_TIMEOUT,
         TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
@@ -196,6 +235,8 @@ async fn bridge_client(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TURN TCP connect timed out"))??;
     tcp.set_nodelay(true)?;
+    let local = tcp.local_addr()?;
+    let remote = tcp.peer_addr()?;
     let stream: Box<dyn TurnStream> = if endpoint.tls {
         let config = myownmesh_signaling::relay_tls_config();
         let name = ServerName::try_from(endpoint.host.clone())
@@ -211,6 +252,33 @@ async fn bridge_client(
     } else {
         Box::new(tcp)
     };
+    let (outbound, packets) = mpsc::channel(128);
+    let (frames, inbound) = mpsc::channel(128);
+    let cancel = stop.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            result = pump(stream, packets, frames) => {
+                if let Err(error) = result {
+                    debug!(%error, "TURN stream connection ended");
+                }
+            }
+            _ = cancel.cancelled() => {}
+        }
+    });
+    Ok(StreamConn {
+        local,
+        remote,
+        outbound,
+        inbound: tokio::sync::Mutex::new(inbound),
+        stop,
+    })
+}
+
+async fn pump(
+    stream: Box<dyn TurnStream>,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+    frames: mpsc::Sender<Vec<u8>>,
+) -> io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     // Keep both pumps alive. Cancelling a partially completed read_exact
     // whenever ICE sends a packet would desynchronize the stream.
@@ -225,7 +293,9 @@ async fn bridge_client(
     let downstream = async {
         loop {
             let frame = read_frame(&mut reader).await?;
-            udp.send_to(&frame, client).await?;
+            if frames.send(frame).await.is_err() {
+                return Ok(());
+            }
             activity.notify_one();
         }
     };
@@ -301,6 +371,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retiring_one_peer_cancels_only_its_own_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = TurnServer {
+            urls: vec![format!(
+                "turn:{}?transport=tcp",
+                listener.local_addr().unwrap()
+            )],
+            username: None,
+            credential: None,
+        };
+        let routes = Arc::new(StreamRoutes::default());
+        let mut first = SessionStreams::new(routes.clone());
+        let mut next = SessionStreams::new(routes.clone());
+        let name = |owner: &mut SessionStreams| {
+            let turn = owner.rewrite(std::slice::from_ref(&server));
+            turn[0].urls[0]
+                .trim_start_matches("turn:")
+                .trim_end_matches("?transport=udp")
+                .to_owned()
+        };
+        let old = name(&mut first);
+        let new = name(&mut next);
+        assert_ne!(old, new);
+        assert_eq!(old, name(&mut first));
+        let net = super::super::udp_socket::real_network().with_packet_dialer(routes.clone());
+        assert!(net.resolve_addr(true, &old).await.is_err());
+        assert!(net.packet_dialer("127.0.0.1:3478").is_none());
+        let _old_conn = routes.dial(&old).await.unwrap();
+        let (mut old_sock, _) = listener.accept().await.unwrap();
+        let fresh = routes.dial(&new).await.unwrap();
+        let (mut new_sock, _) = listener.accept().await.unwrap();
+        first.stop();
+        assert!(routes.dial(&old).await.is_err());
+        timeout(Duration::from_secs(3), async {
+            assert_eq!(old_sock.read(&mut [0]).await.unwrap(), 0);
+            let data = [0x40, 1, 0, 1, 42];
+            fresh.send(&data).await.unwrap();
+            assert_eq!(read_frame(&mut new_sock).await.unwrap(), data);
+            drop(next);
+            assert_eq!(new_sock.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        assert!(routes.entries.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_teardown_interrupts_a_stalled_tls_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routes = Arc::new(StreamRoutes::default());
+        let mut owner = SessionStreams::new(routes.clone());
+        let server = TurnServer {
+            urls: vec![format!("turns:{}", listener.local_addr().unwrap())],
+            username: None,
+            credential: None,
+        };
+        owner.rewrite(&[server]);
+        let name = owner.names.values().next().unwrap().clone();
+        let dial = tokio::spawn(async move { routes.dial(&name).await });
+        timeout(Duration::from_secs(3), async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 1];
+            tcp.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [0x16]);
+            drop(owner);
+            assert!(dial.await.unwrap().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn rewritten_tcp_url_round_trips_a_turn_frame() {
         #[cfg(windows)]
         if std::env::var("MYOWNMESH_RUN_LAN_TESTS").as_deref() != Ok("1") {
@@ -324,37 +466,35 @@ mod tests {
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         });
 
-        let mut bridges = TurnStreamBridges::default();
-        let rewritten = bridges
-            .rewrite(&[TurnServer {
-                urls: vec![format!("turn:{remote}?transport=tcp")],
-                username: Some("guest".into()),
-                credential: Some("password".into()),
-            }])
-            .await;
-        let local: SocketAddr = rewritten[0].urls[0]
+        let routes = Arc::new(StreamRoutes::default());
+        let mut streams = SessionStreams::new(routes.clone());
+        let rewritten = streams.rewrite(&[TurnServer {
+            urls: vec![format!("turn:{remote}?transport=tcp")],
+            username: Some("guest".into()),
+            credential: Some("password".into()),
+        }]);
+        let address = rewritten[0].urls[0]
             .trim_start_matches("turn:")
-            .trim_end_matches("?transport=udp")
-            .parse()
-            .unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            .trim_end_matches("?transport=udp");
+        let client = routes.dial(address).await.unwrap();
+        let peer = client.remote_addr().unwrap();
         let request = [
             0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
         ];
-        client.send_to(&request, local).await.unwrap();
+        client.send_to(&request, peer).await.unwrap();
         timeout(Duration::from_secs(2), ready)
             .await
             .unwrap()
             .unwrap();
         // Traffic in the other direction must not cancel a partial read.
-        client.send_to(&request, local).await.unwrap();
+        client.send_to(&request, peer).await.unwrap();
         let mut response = [0u8; 64];
         let (received, _) = timeout(Duration::from_secs(2), client.recv_from(&mut response))
             .await
-            .expect("local TURN stream bridge timed out")
+            .expect("TURN frame timed out")
             .unwrap();
         assert_eq!(&response[..received], &request);
-        drop(bridges);
+        drop(streams);
         timeout(Duration::from_secs(3), responder)
             .await
             .unwrap()

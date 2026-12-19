@@ -14,19 +14,21 @@ to your workspace root. In a standalone app both belong in one file.
 
 ```toml
 [dependencies]
-myownmesh-core      = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
-myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }  # for the LocalBroker example below
+myownmesh-core      = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }  # for the LocalBroker example below
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 
 [patch.crates-io]
-interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
-webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+turn = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+webrtc-mdns = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
 ```
 
-Keep the Git tags in sync when upgrading. The core uses both WebRTC patches.
+Keep the Git tags in sync when upgrading. The core uses the WebRTC patches.
 See the [README](../README.md#3-embed-in-your-rust-app-library) for a standalone example.
 
 ## 2. Open the mesh

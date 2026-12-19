@@ -154,18 +154,20 @@ For a release build of the GUI: `cd gui && pnpm tauri build`.
 ### 3. Embed in your Rust app (library)
 
 The library crates are Git dependencies. Use the same release tag for the core and
-both WebRTC patches. Cargo reads `[patch.crates-io]` from the **root of your
+the WebRTC patches. Cargo reads `[patch.crates-io]` from the **root of your
 workspace**, even when the application is a member crate. Put `[dependencies]`
 in the application's manifest. For a standalone app, both go in `Cargo.toml`.
 
 ```toml
 [dependencies]
-myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
 tokio = { version = "1", features = ["full"] }
 
 [patch.crates-io]
-interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
-webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+turn = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+webrtc-mdns = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
 ```
 
 This example requires hybrid TLS for the local network. Omit the
@@ -190,9 +192,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-When upgrading, change all three tags together. For a sibling checkout, point the core
-to `../MyOwnMesh/crates/myownmesh-core` and the patches to
-`../MyOwnMesh/vendor/interceptor` and `../MyOwnMesh/vendor/webrtc-util`.
+When upgrading, change all tags together. For a sibling checkout, point the core
+to `../MyOwnMesh/crates/myownmesh-core` and each patch to its directory under
+`../MyOwnMesh/vendor/`. The TURN client and webrtc-util must come from the same
+revision for TCP and TLS relay support.
 If you import `myownmesh-signaling` directly, use the same tag as the core.
 
 Override `MYOWNMESH_HOME=~/.youapp/mesh` to keep your app's identity

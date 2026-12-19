@@ -10,6 +10,11 @@ Default callers and virtual networks retain upstream behavior. MyOwnMesh
 uses this through SettingEngine's existing network injection hook; it does
 not change ICE candidates, socket ownership, or multiplexing architecture.
 
+The optional packet dialer handles private TURN stream routes on this
+network only. Do not send them to DNS or use them for UDP STUN gathering.
+Keep this hook paired with the TURN client patch and the stream allocation
+test in myownmesh-services.
+
 Stream PC's Winsock AFD trace on 2026-09-08 recorded 366 datagrams discarded
 from the active media source in 20 seconds: "Insufficient local buffer space".
 Adapter captures separately showed original RTP arriving in order before

@@ -552,6 +552,7 @@ pub(crate) mod tests {
     use super::*;
 
     mod allocation;
+    mod ice_stream;
 
     struct TcpTurnConn<S> {
         reader: AsyncMutex<tokio::io::ReadHalf<S>>,
