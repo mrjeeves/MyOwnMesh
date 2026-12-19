@@ -92,7 +92,7 @@ pub struct ReconnectIntent {
     /// Number of re-offers issued so far — indexes `RECONNECT_RETRY_BACKOFF_MS`.
     pub attempt: usize,
     /// Consecutive attempts for which signaling returned neither an answer
-    /// nor candidates. A discovery refresh alone doesn't clear this backoff.
+    /// nor candidates. New presence lets a returning peer wake it early.
     unanswered_attempts: usize,
     unanswered_until: Option<Instant>,
     /// A pinned peer's intent: never expires, and once the active backoff
@@ -871,9 +871,9 @@ impl NetworkState {
         let until = now + std::time::Duration::from_secs(delay);
         intent.unanswered_until = Some(until);
         intent.next_retry_at = until;
-        // Keep the backoff across a failed generation, even when gathering
-        // and the watchdog outlast the old reconnect grace window.
-        intent.give_up_at = until + std::time::Duration::from_millis(RECONNECTING_GRACE_MS);
+        // The original grace deadline is absolute. A missed answer must
+        // not buy another entire grace period. Sticky entries keep their
+        // pin, but park after the same bounded sequence as any other pin.
     }
 
     pub fn unanswered_connect_delayed(&self, device_id: &str, now: Instant) -> bool {
@@ -884,7 +884,9 @@ impl NetworkState {
             .is_some_and(|until| now < until)
     }
 
-    pub fn allow_explicit_connect(&self, device_id: &str) {
+    /// A new presence is evidence the other end can listen again. Do
+    /// not slide the deadline or erase the attempt count on discovery.
+    pub fn allow_reconnect_now(&self, device_id: &str) {
         if let Some(intent) = self.reconnect_intents.lock().get_mut(device_id) {
             intent.unanswered_until = None;
         }
@@ -905,48 +907,45 @@ impl NetworkState {
     /// reconnecting grace) and advances the backoff of the ones returned, so
     /// the state-watch tick re-offers each at most once per backoff step.
     pub fn due_reconnect_intents(&self) -> Vec<String> {
-        let now = std::time::Instant::now();
+        self.take_reconnect_intents(Instant::now(), false)
+    }
+
+    /// A network change can expedite a scheduled retry, but cannot
+    /// override an unanswered offer, an expired deadline or a parked pin.
+    pub fn flush_reconnect_intents(&self) -> Vec<String> {
+        self.take_reconnect_intents(Instant::now(), true)
+    }
+
+    fn take_reconnect_intents(&self, now: Instant, flush: bool) -> Vec<String> {
         let closing = self.closing_peers.lock().clone();
-        let mut map = self.reconnect_intents.lock();
-        map.retain(|_, i| i.sticky || now < i.give_up_at);
         let mut due = Vec::new();
-        for (id, intent) in map.iter_mut() {
-            if closing.contains(id) || intent.unanswered_until.is_some_and(|until| now < until) {
-                continue;
+        self.reconnect_intents.lock().retain(|id, intent| {
+            // Keep the original deadline through a final in-flight attempt
+            // (including its close). Otherwise its timeout would record a
+            // brand-new intent and restart the entire schedule. Never wait
+            // for a peer shard while holding the intent lock.
+            if closing.contains(id)
+                || !matches!(
+                    self.peers.try_get(id),
+                    dashmap::try_result::TryResult::Absent
+                )
+            {
+                return true;
             }
-            if now < intent.next_retry_at {
-                continue;
+            if !intent.sticky && now >= intent.give_up_at {
+                return false;
             }
-            // A sticky intent past its active schedule parks: the entry
-            // stays (so the peer's next announce dials immediately) but
-            // the tick stops issuing blind offers into the void.
-            if intent.sticky && intent.attempt >= RECONNECT_RETRY_BACKOFF_MS.len() + 2 {
-                continue;
+            if (intent.sticky && intent.attempt >= RECONNECT_RETRY_BACKOFF_MS.len() + 2)
+                || intent.unanswered_until.is_some_and(|until| now < until)
+                || (!flush && now < intent.next_retry_at)
+            {
+                return true;
             }
             due.push(id.clone());
             advance_backoff(intent, now);
-        }
+            true
+        });
         due
-    }
-
-    /// All live intent ids, with their backoff advanced. Used when a strong
-    /// event — a relay reconnect after a network shift — makes it worth
-    /// re-offering everything we owe at once, rather than waiting for each
-    /// one's backoff to come due on the tick.
-    pub fn flush_reconnect_intents(&self) -> Vec<String> {
-        let now = std::time::Instant::now();
-        let closing = self.closing_peers.lock().clone();
-        let mut map = self.reconnect_intents.lock();
-        map.retain(|_, i| i.sticky || now < i.give_up_at);
-        let mut ready = Vec::new();
-        for (id, intent) in map.iter_mut() {
-            if closing.contains(id) || intent.unanswered_until.is_some_and(|until| now < until) {
-                continue;
-            }
-            advance_backoff(intent, now);
-            ready.push(id.clone());
-        }
-        ready
     }
 
     /// Register the signaling driver's force-reconnect signal. Called
@@ -1939,6 +1938,7 @@ mod local_socket_recovery_tests {
 
 #[cfg(test)]
 mod recovery_collision_state_tests {
+    use super::{Instant, RECONNECT_RETRY_BACKOFF_MS};
     use crate::engine::build_test_state;
 
     #[tokio::test]
@@ -2000,6 +2000,26 @@ mod recovery_collision_state_tests {
             vec![("peer-a".to_string(), true), ("peer-b".to_string(), false)]
         );
         assert!(state.take_deferred_ice_restarts().is_empty());
+    }
+
+    #[test]
+    fn relay_rejoins_cannot_skip_unanswered_backoff_or_revive_a_parked_pin() {
+        let state = build_test_state("parked-pin");
+        state.record_reconnect_intent("phone", true);
+        let now = Instant::now();
+        state.back_off_unanswered_connect("phone", now);
+        assert!(state.take_reconnect_intents(now, true).is_empty());
+        let later = now + std::time::Duration::from_secs(300);
+        for _ in 0..RECONNECT_RETRY_BACKOFF_MS.len() + 2 {
+            assert_eq!(state.take_reconnect_intents(later, true), ["phone"]);
+        }
+        assert!(state.take_reconnect_intents(later, true).is_empty());
+        assert!(state.has_reconnect_intent("phone"));
+        state.back_off_unanswered_connect("phone", later);
+        assert!(state.unanswered_connect_delayed("phone", later));
+        state.allow_reconnect_now("phone");
+        assert!(!state.unanswered_connect_delayed("phone", later));
+        assert!(state.take_reconnect_intents(later, true).is_empty());
     }
 
     #[test]

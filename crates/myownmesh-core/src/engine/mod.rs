@@ -480,6 +480,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                 ),
                 serde_json::json!({ "peer": device_id, "role": format!("{role:?}") }),
             );
+            state.allow_reconnect_now(&device_id);
             // Reflect every inbound announce with one of our own.
             // The dense `ANNOUNCE_BACKOFF_MS` schedule covers fresh
             // joiners well enough on its own, but it doesn't help a
@@ -1647,7 +1648,7 @@ async fn connect_peer(
         state.record_reconnect_intent(device_id, sticky);
         return;
     }
-    state.allow_explicit_connect(device_id);
+    state.allow_reconnect_now(device_id);
     ensure_peer_session(state, device_id.to_string(), Role::Offerer).await;
     // Nudge presence so the relays are warm and the remote sees us promptly;
     // globally rate-limited, so this can't add signaling load.
@@ -4507,7 +4508,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unanswered_rebuilds_back_off_even_when_discovery_repeats() {
+    async fn unanswered_rebuilds_back_off_until_peer_returns() {
         let state = build_test_state("unanswered-rebuilds");
         let peer = "unanswered-peer";
         let mut now = Instant::now();
@@ -4527,7 +4528,7 @@ mod tests {
             !state.peers.contains_key(peer),
             "discovery must not bypass backoff"
         );
-        state.allow_explicit_connect(peer);
+        state.allow_reconnect_now(peer);
         assert!(!state.unanswered_connect_delayed(peer, Instant::now()));
         state.clear_reconnect_intent(peer);
         assert!(!state.has_reconnect_intent(peer));
@@ -4912,11 +4913,24 @@ mod tests {
         // retried — so a peer that genuinely went away can't spin forever.
         let state = build_test_state("reconnect-intent-expire");
         state.record_reconnect_intent("peer-z", false);
+        let deadline = state.reconnect_intents.lock()["peer-z"].give_up_at;
+        for _ in 0..5 {
+            state.back_off_unanswered_connect("peer-z", deadline);
+            assert_eq!(
+                state.reconnect_intents.lock()["peer-z"].give_up_at,
+                deadline
+            );
+        }
         {
             let mut map = state.reconnect_intents.lock();
             let intent = map.get_mut("peer-z").expect("intent present");
             intent.give_up_at = std::time::Instant::now() - std::time::Duration::from_millis(1);
         }
+        state.begin_peer_close("peer-z");
+        assert!(state.flush_reconnect_intents().is_empty());
+        assert!(state.has_reconnect_intent("peer-z"));
+        state.record_reconnect_intent("peer-z", false);
+        state.finish_peer_close("peer-z");
         assert!(
             state.due_reconnect_intents().is_empty(),
             "an intent past its grace is given up, not retried"
