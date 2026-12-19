@@ -590,15 +590,8 @@ pub struct NetworkState {
     pub(crate) connect_waiters:
         Mutex<std::collections::HashMap<String, Vec<oneshot::Sender<Result<()>>>>>,
 
-    /// Last time we reflected a peer's announce with one of our
-    /// own. Rate-limited so a room with N peers all reacting to
-    /// each other's announces doesn't degenerate into a publish
-    /// storm — one outbound reactive announce per
-    /// [`REACTIVE_ANNOUNCE_MIN_INTERVAL_MS`] coalesces any number
-    /// of inbound announces in that window. See the comment on
-    /// the call site in `engine::mod::handle_signaling_inbound`
-    /// for the discovery rationale.
-    pub last_reactive_announce_at: Mutex<Option<std::time::Instant>>,
+    /// Discovery replies and recovery nudges share one broadcast budget.
+    pub(crate) reactive_announce: Mutex<super::ReactiveAnnounce>,
 
     /// Host UDP-allocation pressure is shared by every peer, so recovery must
     /// be shared too. This circuit suppresses new gathers and signaling nudges
@@ -811,7 +804,7 @@ impl NetworkState {
             routing_seen: Mutex::new(std::collections::VecDeque::new()),
             traffic: super::traffic::TrafficCounters::default(),
             connect_waiters: Mutex::new(std::collections::HashMap::new()),
-            last_reactive_announce_at: Mutex::new(None),
+            reactive_announce: Mutex::new(super::ReactiveAnnounce::default()),
             local_socket_recovery: Mutex::new(LocalSocketRecoveryWatch::default()),
             deferred_ice_restarts: Mutex::new(std::collections::HashMap::new()),
             closing_peers: Mutex::new(std::collections::HashSet::new()),

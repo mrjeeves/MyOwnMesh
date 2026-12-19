@@ -952,7 +952,7 @@ fn relay_control_frame(frame: &str) -> RelayControlFrame {
 /// The first announce fires immediately on driver start (a fresh
 /// joiner wants to be visible to existing peers without delay).
 /// Subsequent waits follow the curve in `upstream.rs` item 7:
-/// dense at startup, settling to a 60s steady-state heartbeat.
+/// a startup retry followed by the jittered two-minute heartbeat.
 async fn run_announcer(shared: Arc<DriverShared>, cancel: Arc<std::sync::atomic::AtomicBool>) {
     let mut count: usize = 0;
     loop {
@@ -985,7 +985,7 @@ async fn run_announcer(shared: Arc<DriverShared>, cancel: Arc<std::sync::atomic:
         count = count.saturating_add(1);
 
         // Cancellation-aware sleep: chunked at 1s so a stop()
-        // call doesn't have to wait a full 60s tick to take
+        // call doesn't have to wait a full steady tick to take
         // effect. Bounded by `chunk` since wait_ms can exceed it.
         let mut remaining = wait_ms;
         const CHUNK_MS: u64 = 1_000;

@@ -213,7 +213,8 @@ pub struct TrafficSnapshot {
     pub other_rx: LaneSnapshot,
     /// Envelopes this node carried onward for other members.
     pub relayed_forwarded: u64,
-    /// Signaling: presence announces seen / published.
+    /// Engine presence announcements received / submitted to signaling.
+    /// Driver startup and periodic publications are counted by the relay.
     pub announces_rx: u64,
     pub announces_tx: u64,
     /// Signaling: pairwise negotiation events (offer/answer/candidate/

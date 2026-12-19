@@ -127,6 +127,9 @@ pub struct RelayStatsSnapshot {
     pub rooms: u64,
     /// `EVENT`s the relay has accepted and fanned out since startup.
     pub events_relayed: u64,
+    /// One bucket per accepted publication. Older relays report only the total.
+    #[serde(default)]
+    pub event_counts: RelayEventCounts,
     /// Connections denied at the per-address limit since startup.
     #[serde(default)]
     pub admissions_refused: u64,
@@ -136,6 +139,44 @@ pub struct RelayStatsSnapshot {
     /// Sockets closed after repeated quota violations since startup.
     #[serde(default)]
     pub limit_disconnects: u64,
+}
+
+/// Aggregate sender-declared message types. No device, room or payload data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayEventCounts {
+    pub announces: u64,
+    pub offers: u64,
+    pub answers: u64,
+    pub candidates: u64,
+    pub leaves: u64,
+    pub other: u64,
+}
+
+impl RelayStatsSnapshot {
+    fn record_publication(&mut self, event: &NostrEvent, presence: bool) {
+        // The relay already checked presence. For ephemeral events, borrow
+        // just the discriminator and skip SDP and candidate bodies entirely.
+        #[derive(Deserialize)]
+        struct Header<'a> {
+            kind: &'a str,
+        }
+        let counts = &mut self.event_counts;
+        let bucket = if presence {
+            &mut counts.announces
+        } else if event.kind == SIGNALING_EPHEMERAL_KIND {
+            match serde_json::from_str::<Header>(&event.content).map(|header| header.kind) {
+                Ok("offer") => &mut counts.offers,
+                Ok("answer") => &mut counts.answers,
+                Ok("candidate") => &mut counts.candidates,
+                Ok("leave") => &mut counts.leaves,
+                _ => &mut counts.other,
+            }
+        } else {
+            &mut counts.other
+        };
+        *bucket = bucket.saturating_add(1);
+        self.events_relayed = self.events_relayed.saturating_add(1);
+    }
 }
 
 /// A running signaling relay. Constructed via [`SignalingServer::start`].
@@ -218,6 +259,12 @@ async fn stats_heartbeat(hub: Hub) {
             admissions_refused = s.admissions_refused,
             events_throttled = s.events_throttled,
             limit_disconnects = s.limit_disconnects,
+            announces = s.event_counts.announces,
+            offers = s.event_counts.offers,
+            answers = s.event_counts.answers,
+            candidates = s.event_counts.candidates,
+            leaves = s.event_counts.leaves,
+            other_events = s.event_counts.other,
             "signaling: relay activity"
         );
     }
@@ -692,12 +739,12 @@ impl HubInner {
             }
             return;
         }
-        self.totals.events_relayed = self.totals.events_relayed.saturating_add(1);
-
         // Live presence: an announce makes this connection the owner of
         // (room, device). Best-effort — only well-formed mesh announces
         // parse; generic NIP-01 traffic is ignored here.
-        if let Some((room, device)) = presence_of(&event) {
+        let presence = presence_of(&event);
+        self.totals.record_publication(&event, presence.is_some());
+        if let Some((room, device)) = presence {
             self.presence.entry(room.clone()).or_default().insert(
                 device.clone(),
                 Presence {
@@ -1004,6 +1051,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(old.events_throttled, 0);
+        assert_eq!(old.event_counts, RelayEventCounts::default());
         let hub = Hub::new(Limits {
             max_connections_per_ip: 1,
             max_event_rate: 1,

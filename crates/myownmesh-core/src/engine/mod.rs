@@ -42,12 +42,7 @@ pub use signaling_bridge::{
     attach_local, attach_mdns, attach_nostr, attach_signaling, SignalingDrivers,
 };
 
-/// Minimum gap between announces we publish in response to a peer's
-/// announce. The engine fires one reflected announce per inbound
-/// announce; this floor coalesces a burst of inbound announces (a
-/// new joiner triggering N existing peers to all react at once)
-/// into a single outbound publish per N-peer wave so we don't put
-/// quadratic load on the relay pool.
+/// Discovery and recovery share this per-network broadcast floor.
 const REACTIVE_ANNOUNCE_MIN_INTERVAL_MS: u64 = 1_000;
 
 /// Minimum gap between re-offers we send to the same peer while
@@ -481,21 +476,13 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                 serde_json::json!({ "peer": device_id, "role": format!("{role:?}") }),
             );
             state.allow_reconnect_now(&device_id);
-            // Reflect every inbound announce with one of our own.
-            // The dense `ANNOUNCE_BACKOFF_MS` schedule covers fresh
-            // joiners well enough on its own, but it doesn't help a
-            // peer that's been in steady-state 60 s cadence for ten
-            // minutes — when a new third peer arrives, that
-            // steady-state peer's next announce could be up to 60 s
-            // away, and meanwhile the joiner only sees whichever
-            // existing peer happens to re-announce first (the
-            // star-around-first-peer symptom). Reflecting on every
-            // received announce guarantees the joiner sees every
-            // existing peer in one round-trip, regardless of where
-            // each existing peer sits on its announce schedule.
-            // Rate-limited globally so N peers all reacting to a
-            // join don't produce N^2 publishes.
-            maybe_reactive_announce(state);
+            // Only the broadcast reply is conditional. Every sighting still
+            // drives offer replay, transport checks, topology and pinned dials.
+            if observe_presence(state, &device_id, Instant::now())
+                && !state.config.read().signaling.listen_only
+            {
+                reactive_announce(state, AnnounceTrigger::Discovery);
+            }
             if role == Role::Offerer {
                 replay_initial_offer(state, &device_id).await;
             }
@@ -956,6 +943,9 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             }
         }
         SignalingInbound::DiscoveryLost { device_id } => {
+            if let Some(peer) = state.peers.get(&device_id) {
+                peer.state.write().last_presence_at = None;
+            }
             state.log_diag_with(
                 crate::events::DiagLevel::Debug,
                 "signaling",
@@ -994,29 +984,61 @@ pub(crate) fn short_peer(id: &str) -> String {
     format!("{}…{}", &id[..prefix], &id[id.len() - suffix..])
 }
 
-/// Emit a presence announce, but only if we haven't already emitted one
-/// within `REACTIVE_ANNOUNCE_MIN_INTERVAL_MS`. Every reactive announce
-/// — reflecting a peer's announce, re-seeding discovery after a
-/// checking-timeout rebuild, kicking discovery on a network change —
-/// goes through here so a burst of triggers (a REQ-replay wave, a
-/// network handoff dropping several peers at once) can never fan out
-/// into a storm of relay publishes. Returns whether the announce was
-/// actually emitted. The driver's own steady-state announcer is
-/// independent of this and unaffected.
+/// Reply on discovery, not on every refresh (including echoes from old
+/// clients). If a departure was lost, a long gap also counts as a return.
+/// Two normal periods tolerate jitter and don't introduce a new timer.
+/// A missing entry is a first sighting. The sighted placeholder or session
+/// created by this same driver turn remembers it, even on a silent network.
+fn observe_presence(state: &NetworkState, device_id: &str, now: Instant) -> bool {
+    let Some(peer) = state.peers.get(device_id) else {
+        return true;
+    };
+    let previous = peer.state.write().last_presence_at.replace(now);
+    previous.is_none_or(|at| {
+        now.saturating_duration_since(at)
+            >= Duration::from_millis(2 * myownmesh_signaling::upstream::ANNOUNCE_STEADY_MS)
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct ReactiveAnnounce {
+    last_sent: Option<Instant>,
+    discovery_pending: bool,
+}
+
+enum AnnounceTrigger {
+    Discovery,
+    Recovery,
+    Flush,
+}
+
+/// Existing wake, network and transport recovery callers remain independent
+/// of peer discovery. Any one broadcast also covers waiting late joiners.
 pub(crate) fn maybe_reactive_announce(state: &Arc<NetworkState>) -> bool {
+    reactive_announce(state, AnnounceTrigger::Recovery)
+}
+
+fn reactive_announce(state: &NetworkState, trigger: AnnounceTrigger) -> bool {
+    let mut gate = state.reactive_announce.lock();
+    match trigger {
+        AnnounceTrigger::Discovery => gate.discovery_pending = true,
+        AnnounceTrigger::Flush if !gate.discovery_pending => return false,
+        _ => {}
+    }
     if state.local_socket_recovery_active() {
         return false;
     }
-    let mut guard = state.last_reactive_announce_at.lock();
     let now = Instant::now();
-    let due = guard
+    let due = gate
+        .last_sent
         .map(|prev| {
             now.duration_since(prev) >= Duration::from_millis(REACTIVE_ANNOUNCE_MIN_INTERVAL_MS)
         })
         .unwrap_or(true);
     if due {
-        *guard = Some(now);
-        drop(guard);
+        gate.last_sent = Some(now);
+        gate.discovery_pending = false;
+        drop(gate);
         let _ = state.signaling_tx.send(SignalingOutbound::Announce);
     }
     due
@@ -1255,6 +1277,9 @@ async fn service_reconnect_intents(state: &Arc<NetworkState>) {
     for device_id in state.due_reconnect_intents() {
         try_reoffer(state, &device_id).await;
     }
+    // A peer that arrived just after the last broadcast may have missed
+    // it. Coalesce the whole burst on the existing state-watch pass.
+    reactive_announce(state, AnnounceTrigger::Flush);
 }
 
 /// Re-establish ICE on a *live* peer by renegotiating the SDP — the half
@@ -1726,6 +1751,7 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
             // fragment will be checked when the offer is applied.
             previous.retired.cancel();
             let mut discovered = previous.state.write();
+            data.last_presence_at = discovered.last_presence_at;
             data.pending_remote_candidates =
                 std::mem::take(&mut discovered.pending_remote_candidates);
             data.diag.remote_candidates = std::mem::take(&mut discovered.diag.remote_candidates);
@@ -3997,6 +4023,119 @@ mod tests {
                 .as_deref(),
             Some("early")
         );
+    }
+
+    async fn announce(state: &Arc<NetworkState>, peer: &str) {
+        handle_signaling_inbound(
+            state,
+            SignalingInbound::PeerAnnounced {
+                device_id: peer.into(),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn directory_discovers_a_burst_then_stops_reflecting_legacy_echoes() {
+        let state = build_test_state("quiet-directory");
+        state.governance_state.write().kind = crate::network_state::NetworkKind::Silent;
+        let mut out = state.take_signaling_outbound_rx().unwrap();
+        for i in 0..28 {
+            announce(&state, &format!("member-{i}")).await;
+        }
+        assert_eq!(state.peers.len(), 28);
+        assert!(matches!(out.try_recv(), Ok(SignalingOutbound::Announce)));
+        assert!(out.is_empty());
+        // A late member may have subscribed just after the first reply.
+        state.reactive_announce.lock().last_sent = None;
+        service_reconnect_intents(&state).await;
+        assert!(matches!(out.try_recv(), Ok(SignalingOutbound::Announce)));
+        for _ in 0..3 {
+            // Model a pre-update peer echoing every reply, outside the floor.
+            state.reactive_announce.lock().last_sent = None;
+            for i in 0..28 {
+                announce(&state, &format!("member-{i}")).await;
+            }
+            service_reconnect_intents(&state).await;
+            assert!(out.is_empty(), "refreshes must not sustain a reply loop");
+        }
+        assert!(state.peers.iter().all(|p| p.session.lock().is_none()));
+    }
+
+    #[tokio::test]
+    async fn discovery_return_replies_once_without_touching_a_live_transport() {
+        let state = build_test_state("return-preserves-transport");
+        let mut out = state.take_signaling_outbound_rx().unwrap();
+        let peer = "0-active";
+        let received = Instant::now();
+        insert_session_less_peer(&state, peer, Some(received));
+        set_admission(&state, peer, true, PeerStatus::Active);
+        let epoch = state.peers.get(peer).unwrap().epoch;
+        announce(&state, peer).await;
+        assert!(out.is_empty());
+        handle_signaling_inbound(
+            &state,
+            SignalingInbound::DiscoveryLost {
+                device_id: peer.into(),
+            },
+        )
+        .await;
+        announce(&state, peer).await;
+        assert!(matches!(out.try_recv(), Ok(SignalingOutbound::Announce)));
+        state.reactive_announce.lock().last_sent = None;
+        announce(&state, peer).await;
+        assert!(out.is_empty());
+        let entry = state.peers.get(peer).unwrap();
+        assert_eq!(entry.epoch, epoch);
+        assert!(entry.state.read().is_admitted());
+        assert_eq!(entry.state.read().last_recv_at, Some(received));
+    }
+
+    #[tokio::test]
+    async fn a_missing_departure_rearms_discovery_only_after_a_gap() {
+        let state = build_test_state("missed-departure");
+        let peer = "returning";
+        insert_session_less_peer(&state, peer, None);
+        let period = Duration::from_millis(myownmesh_signaling::upstream::ANNOUNCE_STEADY_MS);
+        let mut now = Instant::now();
+        for _ in 0..4 {
+            now += period + period / 5;
+            assert!(!observe_presence(&state, peer, now));
+        }
+        now += 2 * period;
+        assert!(observe_presence(&state, peer, now));
+        assert!(!observe_presence(&state, peer, now));
+    }
+
+    #[tokio::test]
+    async fn recovery_broadcast_also_satisfies_late_discovery() {
+        let state = build_test_state("discovery-and-recovery");
+        let mut out = state.take_signaling_outbound_rx().unwrap();
+        assert!(maybe_reactive_announce(&state));
+        announce(&state, "0-late").await;
+        assert!(state.reactive_announce.lock().discovery_pending);
+        state.reactive_announce.lock().last_sent = None;
+        assert!(maybe_reactive_announce(&state));
+        state.reactive_announce.lock().last_sent = None;
+        service_reconnect_intents(&state).await;
+        assert_eq!(out.len(), 2);
+        assert!(matches!(out.try_recv(), Ok(SignalingOutbound::Announce)));
+        assert!(matches!(out.try_recv(), Ok(SignalingOutbound::Announce)));
+    }
+
+    #[tokio::test]
+    async fn known_silent_pin_can_redial_on_a_quiet_refresh() {
+        let state = build_test_state("quiet-pinned-wake");
+        state.governance_state.write().kind = crate::network_state::NetworkKind::Silent;
+        let peer = "0-pinned";
+        insert_session_less_peer(&state, peer, None);
+        state.add_sticky(peer);
+        state.record_reconnect_intent(peer, true);
+        state.back_off_unanswered_connect(peer, Instant::now());
+        announce(&state, peer).await;
+        assert!(!state.unanswered_connect_delayed(peer, Instant::now()));
+        assert!(state.peers.get(peer).unwrap().session.lock().is_some());
+        assert!(state.reactive_announce.lock().last_sent.is_none());
     }
 
     #[tokio::test]
