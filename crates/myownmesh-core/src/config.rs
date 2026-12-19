@@ -58,8 +58,8 @@ pub fn default_stun_servers() -> Vec<StunServer> {
 pub fn default_turn_servers() -> Vec<TurnServer> {
     vec![TurnServer {
         // Ordered from lowest overhead to broadest firewall compatibility.
-        // The transport rewrites the stream URLs through a local adapter
-        // because upstream webrtc-rs currently gathers UDP TURN only.
+        // TCP and TLS use the TURN client's framed stream transport.
+        // Only UDP endpoints can provide a UDP server-reflexive address.
         urls: vec![
             "turn:turn.myownmesh.com:3478".to_string(),
             "turn:turn.myownmesh.com:3478?transport=tcp".to_string(),

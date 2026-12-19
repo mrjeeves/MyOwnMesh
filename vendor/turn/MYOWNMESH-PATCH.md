@@ -1,7 +1,13 @@
 # TURN 0.10.0
 
 The base is the locked crates.io library (including its tests and licenses).
-The manifest omits the example and bench targets. No client changes.
+The manifest omits the example and bench targets.
+
+The client uses the configured network's packet dialer for private TURN
+stream routes. It releases ICE's temporary UDP socket before connecting.
+Regular UDP clients keep their supplied socket. When ICE closes the reader
+before the allocation, send the final zero-lifetime Refresh once. A retry
+cannot receive a reply after close and would keep the old socket open.
 
 Adapted from Nathan Fraske's MyOwnMesh #135 change f663c7e. Check the
 allocation creator on authenticated Refresh, CreatePermission and ChannelBind

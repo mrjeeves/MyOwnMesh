@@ -397,7 +397,19 @@ pub enum Net {
     VNet(Arc<Mutex<VNet>>),
     Ifs(Vec<Interface>),
     /// Real interfaces with an opt-in socket configurator, run before use.
-    IfsWithUdpConfig(Vec<Interface>, UdpSocketConfig),
+    IfsWithUdpConfig(
+        Vec<Interface>,
+        UdpSocketConfig,
+        Option<Arc<dyn PacketDialer>>,
+    ),
+}
+
+/// A network-local adapter for packet protocols over connected streams.
+/// Private route names must never go through UDP or system DNS.
+#[async_trait]
+pub trait PacketDialer: Send + Sync {
+    fn handles(&self, address: &str) -> bool;
+    async fn dial(&self, address: &str) -> Result<Arc<dyn Conn + Send + Sync>>;
 }
 
 pub type UdpSocketConfig = Arc<dyn Fn(&UdpSocket) -> std::io::Result<()> + Send + Sync>;
@@ -407,14 +419,34 @@ impl Net {
     /// Virtual networks and callers that do not opt in retain their behavior.
     pub fn with_udp_socket_config(self, configure: UdpSocketConfig) -> Self {
         match self {
-            Net::Ifs(ifs) | Net::IfsWithUdpConfig(ifs, _) => Net::IfsWithUdpConfig(ifs, configure),
+            Net::Ifs(ifs) => Net::IfsWithUdpConfig(ifs, configure, None),
+            Net::IfsWithUdpConfig(ifs, _, dialer) => Net::IfsWithUdpConfig(ifs, configure, dialer),
             virtual_net => virtual_net,
+        }
+    }
+
+    pub fn with_packet_dialer(self, dialer: Arc<dyn PacketDialer>) -> Self {
+        match self {
+            Net::Ifs(ifs) => Net::IfsWithUdpConfig(ifs, Arc::new(|_| Ok(())), Some(dialer)),
+            Net::IfsWithUdpConfig(ifs, configure, _) => {
+                Net::IfsWithUdpConfig(ifs, configure, Some(dialer))
+            }
+            virtual_net => virtual_net,
+        }
+    }
+
+    pub fn packet_dialer(&self, address: &str) -> Option<&dyn PacketDialer> {
+        match self {
+            Self::IfsWithUdpConfig(_, _, Some(dialer)) if dialer.handles(address) => {
+                Some(dialer.as_ref())
+            }
+            _ => None,
         }
     }
 
     async fn bind_real_udp(&self, addr: SocketAddr) -> Result<UdpSocket> {
         let socket = UdpSocket::bind(addr).await?;
-        if let Net::IfsWithUdpConfig(_, configure) = self {
+        if let Net::IfsWithUdpConfig(_, configure, _) = self {
             configure(&socket)?;
         }
         Ok(socket)
@@ -498,7 +530,7 @@ impl Net {
             // Configured real networks may be shared by a long-lived API.
             // Refresh interfaces for each gather rather than freezing the
             // machine's adapters at transport startup.
-            Net::IfsWithUdpConfig(_, _) => match Net::new(None) {
+            Net::IfsWithUdpConfig(_, _, _) => match Net::new(None) {
                 Net::Ifs(ifs) => ifs,
                 _ => unreachable!("real network constructor"),
             },
@@ -512,7 +544,7 @@ impl Net {
                 let net = vnet.lock().await;
                 net.get_interface(ifc_name).await
             }
-            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _) => self
+            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _, _) => self
                 .get_interfaces()
                 .await
                 .into_iter()
@@ -524,17 +556,24 @@ impl Net {
     pub fn is_virtual(&self) -> bool {
         match self {
             Net::VNet(_) => true,
-            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _) => false,
+            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _, _) => false,
         }
     }
 
     pub async fn resolve_addr(&self, use_ipv4: bool, address: &str) -> Result<SocketAddr> {
+        if self.packet_dialer(address).is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "connected transport has no UDP address",
+            )
+            .into());
+        }
         match self {
             Net::VNet(vnet) => {
                 let net = vnet.lock().await;
                 net.resolve_addr(use_ipv4, address).await
             }
-            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _) => {
+            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _, _) => {
                 Ok(conn::lookup_host(use_ipv4, address).await?)
             }
         }
@@ -546,7 +585,7 @@ impl Net {
                 let net = vnet.lock().await;
                 net.bind(addr).await
             }
-            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _) => {
+            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _, _) => {
                 Ok(Arc::new(self.bind_real_udp(addr).await?))
             }
         }
@@ -562,7 +601,7 @@ impl Net {
                 let net = vnet.lock().await;
                 net.dail(use_ipv4, remote_addr).await
             }
-            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _) => {
+            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _, _) => {
                 let any_ip = if use_ipv4 {
                     Ipv4Addr::new(0, 0, 0, 0).into()
                 } else {
@@ -581,7 +620,7 @@ impl Net {
     pub fn get_nic(&self) -> Result<Arc<Mutex<dyn Nic + Send + Sync>>> {
         match self {
             Net::VNet(vnet) => Ok(Arc::clone(vnet) as Arc<Mutex<dyn Nic + Send + Sync>>),
-            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _) => Err(Error::ErrVnetDisabled),
+            Net::Ifs(_) | Net::IfsWithUdpConfig(_, _, _) => Err(Error::ErrVnetDisabled),
         }
     }
 }

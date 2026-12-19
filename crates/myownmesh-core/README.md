@@ -2,16 +2,18 @@
 
 The mesh runtime. This is the crate embedders depend on.
 
-Pin the core and both WebRTC patches to the same release. Put the patch
+Pin the core and the WebRTC patches to the same release. Put the patch
 table in the workspace root. See the [quick start](../../docs/QUICKSTART.md).
 
 ```toml
 [dependencies]
-myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
 
 [patch.crates-io]
-interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
-webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+turn = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+webrtc-mdns = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
 ```
 
 See [`../../RELEASE.md`](../../RELEASE.md) for the published-artifact

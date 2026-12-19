@@ -53,7 +53,7 @@ use webrtc::track::track_remote::TrackRemote;
 use crate::error::{Error, Result};
 
 use super::ice::build_rtc_configuration;
-use super::turn_stream::TurnStreamBridges;
+use super::turn_stream::{SessionStreams, StreamRoutes};
 
 /// Interface-name prefixes for virtual / container / overlay networks
 /// whose host addresses can never be reached by a remote peer. Gathering
@@ -383,6 +383,7 @@ impl LocalIceCandidate {
 #[derive(Clone)]
 pub struct Transport {
     api: Arc<webrtc::api::API>,
+    stream_routes: Arc<StreamRoutes>,
     relay_only: bool,
     /// Media lanes provisioned per peer connection (see [`resolve_media_lanes`]).
     media_lanes: usize,
@@ -418,7 +419,9 @@ impl Transport {
         let mut setting_engine = SettingEngine::default();
         // Despite the upstream setter's name, this is a real OS network,
         // retaining normal ICE candidate/port selection and socket ownership.
-        setting_engine.set_vnet(Some(Arc::new(super::udp_socket::real_network())));
+        let stream_routes = Arc::new(StreamRoutes::default());
+        let net = super::udp_socket::real_network().with_packet_dialer(stream_routes.clone());
+        setting_engine.set_vnet(Some(Arc::new(net)));
         setting_engine.set_srtp_replay_protection_window(SRTP_REPLAY_WINDOW_PACKETS);
         setting_engine.set_interface_filter(Box::new(|name: &str| {
             let keep = !is_virtual_interface(name);
@@ -495,6 +498,7 @@ impl Transport {
         );
         Ok(Self {
             api: Arc::new(api),
+            stream_routes,
             relay_only: std::env::var("MYOWNMESH_ICE_RELAY_ONLY").as_deref() == Ok("1"),
             media_lanes,
         })
@@ -512,15 +516,15 @@ impl Transport {
     ) -> Result<(PeerSession, mpsc::UnboundedReceiver<TransportEvent>)> {
         // Each ICE agent owns its TURN transports. A replacement peer must
         // never inherit the sockets or tasks of the previous generation.
-        let mut bridges = TurnStreamBridges::default();
-        let turn = bridges.rewrite(turn).await;
+        let mut streams = SessionStreams::new(self.stream_routes.clone());
+        let turn = streams.rewrite(turn);
         let mut config = build_rtc_configuration(stun, &turn);
         if self.relay_only {
             config.ice_transport_policy =
                 webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy::Relay;
         }
         let (mut session, events) = self.open_peer_with_config(role, config).await?;
-        session.turn_stream_bridges = bridges;
+        session.turn_streams = streams;
         Ok((session, events))
     }
 
@@ -583,7 +587,7 @@ impl Transport {
 
         Ok((
             PeerSession {
-                turn_stream_bridges: TurnStreamBridges::default(),
+                turn_streams: SessionStreams::new(self.stream_routes.clone()),
                 pc,
                 data_channel,
                 local_ufrag: parking_lot::Mutex::new(None),
@@ -1562,7 +1566,7 @@ pub(crate) fn candidate_matches_ufrags(
 }
 
 pub struct PeerSession {
-    turn_stream_bridges: TurnStreamBridges,
+    turn_streams: SessionStreams,
     pc: Arc<RTCPeerConnection>,
     data_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     // webrtc-rs omits username_fragment from trickled candidates. Keep
@@ -2413,7 +2417,7 @@ impl PeerSession {
             drain.abort();
         }
         let closed = self.pc.close().await;
-        self.turn_stream_bridges.stop();
+        self.turn_streams.stop();
         closed.map_err(|e| Error::Transport(format!("close: {e}")))?;
         // Signal upstream so any pending engine select! finishes.
         let _ = self.events_tx.send(TransportEvent::DataChannelClosed);

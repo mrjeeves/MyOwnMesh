@@ -30,7 +30,9 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use transaction::*;
 use util::conn::*;
-use util::vnet::net::*;
+use util::vnet::net::Net;
+// Embedders must select this client alongside the matching Net adapter.
+pub use util::vnet::net::PacketDialer;
 
 use crate::error::*;
 use crate::proto::chandata::*;
@@ -114,6 +116,16 @@ impl RelayConnObserver for ClientInternal {
         to: &str,
         ignore_result: bool,
     ) -> Result<TransactionResult> {
+        // webrtc-ice closes the client listener before closing its relay.
+        // Send the final zero-lifetime Refresh once. No reply can be read
+        // now, so a retransmission task would only retain the base socket.
+        if self.close_notify.is_cancelled() {
+            if !ignore_result {
+                return Err(Error::ErrAlreadyClosed);
+            }
+            self.write_to(&msg.raw, to).await?;
+            return Ok(TransactionResult::default());
+        }
         let tr_key = BASE64_STANDARD.encode(msg.transaction_id.0);
 
         let mut tr = Transaction::new(TransactionConfig {
@@ -185,20 +197,29 @@ impl ClientInternal {
             stun_serv.to_string()
         };
 
-        let turn_serv_addr = if config.turn_serv_addr.is_empty() {
-            String::new()
+        // ICE hands us a UDP socket even for an adapted stream. Release
+        // it before dialing, including while TCP or TLS is still pending.
+        let (conn, turn_serv_addr) = if let Some(dialer) = net.packet_dialer(&config.turn_serv_addr)
+        {
+            drop(config.conn);
+            let stream = dialer.dial(&config.turn_serv_addr).await?;
+            let peer = stream
+                .remote_addr()
+                .ok_or(util::Error::ErrUseClosedNetworkConn)?;
+            (stream, peer.to_string())
+        } else if config.turn_serv_addr.is_empty() {
+            (config.conn, String::new())
         } else {
             log::debug!("resolving {}", config.turn_serv_addr);
             let local_addr = config.conn.local_addr()?;
             let turn_serv = net
                 .resolve_addr(local_addr.is_ipv4(), &config.turn_serv_addr)
                 .await?;
-            log::debug!("turnServ: {}", turn_serv);
-            turn_serv.to_string()
+            (config.conn, turn_serv.to_string())
         };
 
         Ok(ClientInternal {
-            conn: Arc::clone(&config.conn),
+            conn,
             stun_serv_addr,
             turn_serv_addr,
             username: Username::new(ATTR_USERNAME, config.username),
