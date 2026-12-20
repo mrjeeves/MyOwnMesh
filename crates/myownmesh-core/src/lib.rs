@@ -9,36 +9,18 @@
 //!
 //! ```no_run
 //! # async fn _ex() -> Result<(), Box<dyn std::error::Error>> {
-//! use myownmesh_core::{Mesh, MeshConfig, NetworkConfig, TopologyMode};
+//! use myownmesh_core::{Mesh, MeshConfig, NetworkConfig};
 //!
-//! // Load (or create) the local identity + open the WebRTC stack.
 //! let mesh = Mesh::open(MeshConfig::default()).await?;
-//! println!("device id: {}", mesh.identity().display_id());
-//!
-//! // Join a named network. Returns a per-network handle.
-//! let net = mesh.join(NetworkConfig {
-//!     id: "home".into(),
-//!     network_id: "my-mesh".into(),
-//!     label: "Home".into(),
-//!     kind: Default::default(),                            // Open (default)
-//!     topology: TopologyMode::default(),
-//!     signaling: Default::default(),
-//!     stun_servers: Default::default(),
-//!     turn_servers: Default::default(),
-//!     roster_path: None,
-//!     pinned_peers: Vec::new(),
-//!     auto_approve: false,
-//!     require_hybrid: false,
-//! }).await?;
-//!
-//! // Attach a signaling driver.
-//! let _nostr = myownmesh_core::engine::attach_nostr(&net.state());
-//!
-//! // Subscribe to events.
 //! let mut events = mesh.events();
+//! let config = NetworkConfig::from_network_id("home", "my-mesh");
+//! let net = mesh.join(config).await?;
+//! let _signaling = myownmesh_core::engine::attach_signaling(&net.state());
+//!
 //! while let Ok(event) = events.recv().await {
 //!     println!("{event:?}");
 //! }
+//! net.leave().await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -54,7 +36,7 @@
 //! - [`protocol`] — wire format: `hello` / `auth_response` / `approve`
 //!   / `deny` / `ping` / `pong` / `shelve` / `unshelve` /
 //!   `capabilities_update` / generic RPC frames. See `docs/PROTOCOL.md`.
-//! - [`topology`] selectors — Ring (default), Star, FullMesh.
+//! - [`topology`] selectors — FullMesh (default), Ring, Star, Hubs.
 //! - [`transport`] — webrtc-rs wrapper; one [`PeerSession`](transport::PeerSession)
 //!   per peer with an event mpsc the engine drains.
 //! - [`engine`] — connection engine: hello state machine, heartbeat,

@@ -1,28 +1,13 @@
 # myownmesh
 
-The MyOwnMesh daemon + CLI. Headless. Embedders should depend on
-[`myownmesh-core`](../myownmesh-core/) instead — this crate is the
-shipped binary, not a library.
+The daemon provides the local control socket for the CLI and desktop app.
+To embed the engine, use [myownmesh-core](../myownmesh-core/).
 
 ## Install
 
-Pre-built binaries from [GitHub Releases](https://github.com/mrjeeves/MyOwnMesh/releases):
-
-```bash
-# macOS / Linux — replace the platform suffix as needed
-curl -fsSL https://github.com/mrjeeves/MyOwnMesh/releases/latest/download/myownmesh-linux-x86_64.tar.gz | tar -xz
-./myownmesh serve
-```
-
-From source:
-
-```bash
-git clone https://github.com/mrjeeves/MyOwnMesh
-cd MyOwnMesh
-cargo install --path crates/myownmesh        # daemon + CLI on $PATH
-# or run without installing:
-cargo run -p myownmesh -- serve
-```
+[Install the current release](../../README.md#install) or
+[build from source](../../README.md#1-run-a-node-build-from-source).
+Run `myownmesh serve` on a headless host.
 
 ## Usage
 
@@ -35,6 +20,7 @@ myownmesh service stop     # stop it (start / restart / uninstall too)
 myownmesh identity show    # print this device's id
 myownmesh ctl status       # query a running daemon
 myownmesh ctl networks list
+myownmesh ctl peers <id>            # inspect the link and data protection
 myownmesh ctl networks join <id>    # join a network (defaults) — persist + attach live
 myownmesh ctl networks leave <id>   # leave a network — detach + remove from config
 myownmesh update status    # version, channel, policy, staged update
@@ -110,31 +96,26 @@ a network issue. See [`../../CONTRIBUTING.md`](../../CONTRIBUTING.md).
 
 ## Config snippet
 
-```jsonc
+A new device uses full mesh by default. To try a ring instead, add a
+network like this to `config.json`. Replace `YOUR_NETWORK_ID` with the ID
+shared by the participating devices. Omitting the server lists uses the
+built-in [discovery and connectivity defaults](../myownmesh-core/src/config.rs).
+
+```json
 {
-  "version": 1,
-  "auto_update": {
-    "enabled": true,
-    "channel": "stable",
-    "auto_apply": "all"
-  },
-  "daemon": {
-    "enabled": true,
-    "log_level": "info"
-  },
+  "version": 3,
   "networks": [
     {
       "id": "home",
-      "network_id": "my-cool-mesh",
+      "network_id": "YOUR_NETWORK_ID",
       "label": "Home",
       "topology": { "kind": "ring", "n_preferred": 3 },
-      "signaling": { "strategy": "nostr", "redundancy": 5 },
-      "stun_servers": [{ "urls": ["stun:stun.myownmesh.com:3478"] }],
-      "turn_servers": [
-        { "urls": ["turn:turn.myownmesh.com:3478", "turn:turn.myownmesh.com:3478?transport=tcp", "turns:turn.myownmesh.com:5349?transport=tcp"], "username": "guest", "credential": "theguestpassword" }
-      ],
       "auto_approve": false
     }
   ]
 }
 ```
+
+Use `myownmesh config show` to inspect the effective configuration. Keep that
+output private because it can contain credentials. See [hosted services](../../docs/SERVICES.md)
+for a dedicated signaling and TURN server.

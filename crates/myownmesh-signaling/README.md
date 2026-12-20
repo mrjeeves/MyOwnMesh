@@ -1,12 +1,10 @@
 # myownmesh-signaling
 
-Signaling drivers for MyOwnMesh. Pulled separately from
-`myownmesh-core` so an embedder targeting LAN-only or
-in-process-only doesn't pay for the Nostr / WebSocket dependency
-stack.
+The core uses these drivers for discovery. Add this dependency if you
+need to use the drivers or the local broker directly.
 
 ```toml
-myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.0" }
+myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
 ```
 
 ## What's in here

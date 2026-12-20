@@ -1,109 +1,58 @@
 # Hosted services
 
-A MyOwnMesh device can host infrastructure for the rest of the mesh:
-relay routing, a signaling server, a STUN server, and a TURN server.
-Turning these on lets a device advertise itself as a router, an
-ingress / egress point, or a STUN / TURN handler — which is what makes a
-**fully internet-isolated network** practical. No Google STUN, no
-Cloudflare TURN, no public Nostr relay required: one always-on device
-(or a few) can supply every piece of plumbing a closed fleet needs.
+Use an always-on device to host discovery and connectivity for other devices.
+Service settings apply to the whole device. A dedicated server can run
+signaling, STUN and TURN without joining any network.
 
-A device is **any combination** of a mesh node and these hosted
-services — so a dedicated box can be pure infrastructure (signaling +
-STUN + TURN, not itself a member). The hosted services are **off by
-default** and configured device-wide (not per network); a hosted service
-serves every network the device participates in, plus any external client
-that points at it. The `node` role is **on by default** (a fresh device
-is a normal member).
+[Configure services](#configuration) · [Point clients at your server](#pointing-peers-at-your-services) · [Set up public TLS](#running-a-public-relay) · [Read the counters](#3-verify-traffic-is-actually-arriving)
 
 ## The services
 
-| Service | What it does | Default | Needs |
-|---|---|---|---|
-| **Node** | Participate as a regular mesh member (join configured networks). On by default; off = pure-infra box. | on | nothing |
-| **Relay** | Forwards traffic between roster members so peers that can each reach this device, but not each other, can still talk. | off | node on |
-| **Signaling** | An *intelligent* Nostr relay (NIP-01 / WebSocket) peers use in place of public Nostr — live presence, instant departure, flood limits. | off · :4848 | nothing |
-| **STUN** | Answers RFC 5389 binding requests so peers learn their reflexive address. | off · :3478 | nothing |
-| **TURN** | Relays media / data for peers behind symmetric NAT. UDP is primary; TCP and TLS are production fallbacks. | off · UDP/TCP :3478 | public IPv4 + credentials |
+| Service | Purpose | Default | Requires |
+| --- | --- | --- | --- |
+| [Node](#node) | Join configured networks | On | A network to join |
+| [Relay](#relay) | Forward application messages between approved members | Off | Node enabled |
+| [Signaling](#signaling) | Introduce devices and exchange connection details | Off, port 4848 | WebSocket access |
+| [STUN](#stun) | Tell devices their public address | Off, port 3478 | Reachable listener |
+| [TURN](#turn) | Carry traffic when a direct path fails | Off, UDP/TCP port 3478 | Public IPv4 and credentials |
 
 ### Node
 
-Whether this device participates as a regular mesh member — joining its
-configured networks and acting as a peer. It's on by default. Turn it off
-to run a **pure-infrastructure box**: the daemon hosts signaling / STUN /
-TURN (advertising itself purely as an edge / ingress-egress point) and
-joins no networks itself. Because the relay forwards traffic *within* a
-network, it needs node participation and goes idle when node is off.
-
-Toggling `node` live joins or leaves every configured network in place —
-no restart needed.
+Turning off `node` leaves every joined network and disables member-to-member
+forwarding. Turning it back on rejoins the configured networks. Neither change
+requires a restart.
 
 ### Relay
 
-When enabled, the device forwards typed-channel frames between roster
-members on a reserved channel. A spoke sends a `RelayEnvelope`
-(`{ dst, payload }`) to the relay; the relay rewrites the authenticated
-origin into `src` and forwards it — to one destination (directed) or to
-every other reachable member (broadcast, `dst` empty).
+The application relay forwards typed messages between roster members.
+It records the authenticated sender in `RelayEnvelope.src` and checks
+approval at each end. A destination selects one recipient. An empty
+destination broadcasts to reachable members.
 
-Forwarding is **roster-gated on both ends**: a frame is only relayed when
-its sender is an approved peer of the relay device, and a directed frame
-only reaches its destination when that destination is also approved. The
-relay never forwards for or to strangers.
-
-This is application-layer routing built on the existing channel API — it
-does not change the WebRTC data path. Transparent relay *fallback* (a
-peer automatically routing through a relay when a direct ICE path can't
-be found) is a planned follow-up; today a relay node is an explicit
-message hub for the roster.
+This service handles explicit relay messages. For automatic forwarding
+through hubs or around a ring, see [topology](../ARCHITECTURE.md#topology).
+Use [TURN](#turn) for a WebRTC transport relay.
 
 ### Signaling
 
-A self-hosted [Nostr](https://github.com/nostr-protocol/nips) relay
-speaking the slice of NIP-01 the mesh needs (`REQ` / `EVENT` / `EOSE` /
-`CLOSE`, with `kinds` / `since` / `#tag` filters). The win is that the
-built-in signaling driver **already speaks NIP-01 to public relays**, so
-a peer adopts your relay with zero client changes — just add
-`ws://your-host:4848` to that network's signaling servers (see
-*Pointing peers at your services* below).
-
-Presence events (kind `1077`) are retained for ~15 minutes so a late
-joiner discovers everyone already in the room; negotiation events
-(ephemeral kind `21077`) are forwarded live and never stored, so a stale
-offer can't bind a fresh connection. The relay does not verify event
-signatures — it's a forwarder, and the mesh runs its own ed25519 mutual
-auth over the resulting WebRTC channel, so a forged Nostr event buys an
-attacker nothing but a failed handshake.
+The built-in [Nostr](https://github.com/nostr-protocol/nips) server handles
+`REQ`, `EVENT`, `EOSE` and `CLOSE` with kind, time and tag filters. It checks
+the event ID and signature before accepting a publication. Peers authenticate
+each other separately over the WebRTC channel.
 
 #### Intelligent coordination
 
-A self-hosted relay is *stateful*, the way a normal WebRTC signaling
-server is — it does more than blindly forward, which makes connections
-come up faster and recover quicker. All of it stays plain NIP-01 on the
-wire and **degrades gracefully**: against a public relay (or an older
-peer) you simply get the dumb-forwarder baseline.
-
-- **Live presence.** The relay learns `(connection → device, room)` from
-  the announces a peer publishes, so it knows who's actually connected
-  *now*. A peer subscribing gets the live member set replayed instantly —
-  near-instant discovery, even if a member's last announce is old.
-- **Instant departure.** When a member's socket closes, the relay emits a
-  `leave` to the room. The engine already understands "peer left" and
-  tears the connection down immediately, instead of waiting out the
-  ~75 s heartbeat timeout. (This is a brand-new `SignalingMessage::Leave`
-  the smart relay synthesizes; public relays never send it, so a peer
-  that doesn't get one just falls back to timeout detection.)
-
-These accelerate the engine's existing reconnection ladder rather than
-replacing it — the relay is an **optional accelerator, never a
-coordinator the mesh depends on**. If it goes away, peers fall back to
-the public-Nostr behaviour and the mesh keeps working.
+- **Presence** (kind `1077`) can be replayed for up to 15 minutes so a new
+  subscriber can find existing peers.
+- **Offers, answers, candidates and departures** (kind `21077`) travel live.
+  The relay never stores them for later sessions.
+- **Socket loss** can trigger a relay-generated departure. The client prepares
+  to rediscover the peer while a healthy data channel keeps running. See
+  [connection recovery](../CONNECTION-ENGINE.md).
 
 #### Flood limits
 
-Because this is meant to be safe to stand up publicly, every connection
-is rate-limited and the relay sheds abuse. All limits are tunable
-(`services.signaling.limits`), and `0` means "no limit":
+Set limits in `services.signaling.limits`. A value of `0` disables that limit.
 
 | Limit | Default | Guards against |
 |---|---|---|
@@ -232,28 +181,17 @@ is the honest QoS behaviour for a relay.
 
 ## Configuration
 
-Services live under `services` in `~/.myownmesh/config.json`:
+This example runs a dedicated server with [Caddy](#running-a-public-relay)
+in front of signaling. Replace the example IP and credential with your own
+before starting. TURN handles STUN on port 3478. Leave standalone STUN off
+unless you assign it a different port.
 
 ```json
 {
-  "version": 1,
+  "version": 3,
   "services": {
-    "node":      { "enabled": true },
-    "relay":     { "enabled": true, "max_fanout": 0 },
-    "signaling": {
-      "enabled": true,
-      "bind": "0.0.0.0",
-      "port": 4848,
-      "limits": {
-        "max_event_rate": 50,
-        "max_req_rate": 20,
-        "max_subscriptions": 64,
-        "max_filters_per_req": 16,
-        "max_message_bytes": 65536,
-        "max_connections_per_ip": 64
-      }
-    },
-    "stun":      { "enabled": true, "bind": "0.0.0.0", "port": 3478 },
+    "node": { "enabled": false },
+    "signaling": { "enabled": true, "bind": "127.0.0.1", "port": 4848 },
     "turn": {
       "enabled": true,
       "tcp_enabled": true,
@@ -261,34 +199,23 @@ Services live under `services` in `~/.myownmesh/config.json`:
       "port": 3478,
       "public_ip": "203.0.113.7",
       "realm": "myownmesh",
-      "credentials": [ { "username": "alice", "password": "s3cret" } ],
-      "max_bps_per_connection": 0,
+      "credentials": [ { "username": "alice", "password": "REPLACE_WITH_A_SECRET" } ],
       "relay_port_min": 49152,
       "relay_port_max": 65535
     }
-  },
-  "networks": []
+  }
 }
 ```
 
-> `node` is on by default and `services.signaling.limits` fills in safe
-> defaults, so neither needs to appear in a hand-written config — they're
-> shown here for completeness.
-
-> Because TURN also serves STUN, the example above would try to bind both
-> on `3478` and the second would fail. Run one of them on `3478`, or give
-> the standalone STUN service a different port.
-
-Changes are picked up three ways, all equivalent:
+For an existing installation, edit only the relevant fields in
+`~/.myownmesh/config.json`. The [default signaling limits](#flood-limits)
+apply unless you override them.
 
 ### GUI
 
-**Settings → Services.** Each service has a toggle and its fields; TURN
-adds credential management. A live status pill shows whether each
-listener is actually running (a service can be *enabled* but fail to
-start — e.g. a port already in use, or TURN with no credentials). Edits
-are staged; **Apply changes** persists them and reconciles the running
-services.
+Under **Settings → Services**, edit the fields and choose **Apply changes**.
+Check the running status after saving. A port conflict or missing TURN credentials
+can prevent an enabled service from starting.
 
 ### CLI
 
@@ -304,16 +231,13 @@ myownmesh ctl services disable stun
 myownmesh ctl services disable node
 ```
 
-`enable` / `disable` flip just the one flag and persist. TURN credentials
-+ public IP and the signaling flood limits / TURN bandwidth cap can't be
-set from the CLI toggle — edit `config.json` (or use the GUI) for those;
-an enabled-but-unconfigured TURN shows as *not running* in
-`services status`.
+The CLI saves the enabled flag. Use the GUI or configuration file for
+credentials, addresses and limits.
 
 ### Editing config.json directly
 
-Edit the `services` block and restart the daemon (`myownmesh serve`), or
-re-apply live via the GUI / CLI.
+Run `myownmesh config path` to find the active file. Edit its `services` block,
+then restart the daemon and check `myownmesh ctl services status`.
 
 ## Discovery: advertising and adopting services
 
@@ -554,49 +478,34 @@ subdomain** (e.g. `relay.example.com`) at it.
 
 ### 3. Verify traffic is actually arriving
 
-Run `myownmesh ctl services status` and look under `signaling.activity`.
-The relay also logs a summary at `info` every five minutes. A typical
-response includes these fields.
+Run `myownmesh ctl services status` and inspect `status.signaling.activity`.
+The relay also logs `signaling: relay activity` every five minutes. For the
+public venue, [view the dashboard](https://myownmesh.net/status/) and choose
+**Offers** to compare sends, repeats and answers over time.
 
-```
-{
-  "connections": 2, "connections_total": 5, "rooms": 1, "events_relayed": 42,
-  "event_counts": {
-    "announces": 32, "offers": 1, "answers": 1,
-    "candidates": 8, "leaves": 0, "other": 0
-  },
-  "offer_counts": { "first_seen": 1, "repeats": 0, "unidentified": 0 }
-}
-```
+| Reading | Interpretation |
+| --- | --- |
+| `connections`, `rooms` | Current sockets and active rooms. One socket can serve several rooms. |
+| `events_relayed` | Accepted publications since restart. Each counts once regardless of subscribers. Replays, rejected messages and server-generated departures are excluded. |
+| `event_counts` | `announces`, `offers`, `answers`, `candidates`, `leaves` and `other` sum to `events_relayed`. The log calls the last field `other_events`. |
+| `offer_counts` | `first_seen`, `repeats` and `unidentified` sum to `event_counts.offers`. The log uses `offers_first_seen`, `offers_repeated` and `offers_unidentified`. |
 
-The six counters add up to `events_relayed`. Each accepted publication
-counts once regardless of subscribers. Subscription replays, rejected events and leaves
-generated by the server on disconnect are excluded. Types reflect the
-sender's signaling envelope. Generic publications and unrecognized shapes
-go in `other`. The heartbeat uses the same names with `other_events` for
-`other`. Older servers provide only the total.
+Compare two readings from the same run. Divide the increase in `announces` by
+the increase in `events_relayed` for presence share. Divide new offers,
+including retries, by new answers for offers per answer. Leave the ratio blank
+if there were no answers. Older versions may lack the breakdown.
 
-The three `offer_counts` fields partition `event_counts.offers`. The heartbeat
-names them `offers_first_seen`, `offers_repeated` and `offers_unidentified`.
-The relay compares the signing key, room, recipient and offer ID using
-only the last 4,096 distinct process-local fingerprints. An evicted offer
-counts as first seen again. Offers without a usable key go in
-`unidentified`. This accounting never filters or modifies delivery.
+The relay remembers 4,096 distinct fingerprints of signer, room, recipient and
+offer ID. A repeat after eviction counts as first seen. An incomplete key
+counts as unidentified. This classification has no effect on delivery.
 
-A client can republish the same offer while waiting for an answer. A
-relay cannot tell whether a session opened. Check the [local recovery
-counters](../CONNECTION-ENGINE.md#reading-the-counters) for that endpoint's
-unanswered timeouts and successful activations.
+Retries can recover a lost answer. An answer alone cannot tell you if the
+session opened. Check [endpoint counters](../CONNECTION-ENGINE.md#reading-the-counters)
+for timeouts and successful activations. The engine counts signals before
+driver fan-out, while the relay also sees driver-generated announcements.
 
-Compare consecutive readings from the same relay run to measure activity.
-Counters restart with the relay. The gauges `connections` and `rooms` show
-current activity. One connection can carry several rooms. Client network
-statistics count engine messages once before driver fan-out. The relay
-also sees driver-generated startup and periodic announcements.
-
-If `connections` stays at zero while clients are trying to connect, check
-DNS resolution, TLS, WebSocket proxy upgrades and firewall rules. Individual
-connection and disconnection logs are available at `debug`.
+If `connections` stays at zero, check DNS, TLS, WebSocket upgrades and
+firewall rules. Use `debug` logs to trace individual connections.
 
 ## Where it lives in the code
 

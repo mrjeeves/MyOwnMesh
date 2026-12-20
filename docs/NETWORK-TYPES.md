@@ -1,75 +1,33 @@
 # Network types: open, closed, and silent
 
-**Status: implemented and shipped.** Types live in
-[`crates/myownmesh-core/src/network_state.rs`](../crates/myownmesh-core/src/network_state.rs);
-wire frames are in
-[`crates/myownmesh-core/src/protocol/`](../crates/myownmesh-core/src/protocol/);
-the engine enforces authority on every inbound `network_state_*`
-frame and surfaces quorum-violating proposals as diag entries; the
-`JoinedNetwork` handle exposes propose / sign / deny / split. The
-ratify + deny lifecycle is exercised end-to-end in
-[`tests/closed_network_governance.rs`](../crates/myownmesh-core/tests/closed_network_governance.rs).
-This doc remains the contract; the four foundational decisions
-(sync algorithm, deadlock resolution, fork semantics, wire shape)
-are settled — see [Decisions](#decisions) at the bottom.
+Choose a network kind based on who can admit new devices and how members
+learn about one another. [Topology](../ARCHITECTURE.md#topology) is a separate
+choice that controls which connections they maintain.
+
+<a name="two-kinds"></a>
+
+## Network kinds
+
+| Kind | Who can add a member | How the roster travels |
+| --- | --- | --- |
+| `open` (default) | Any member | Peers exchange changes and merge entries. |
+| `closed` | Owners and managers. Members can propose changes. | Receivers verify signed governance and membership logs. |
+| `silent` | Each device approves its own peers. | Devices keep their rosters local. |
 
 ## Why
 
-A MyOwnMesh network defaults to permissive: anyone holding the
-network id can knock, and once approved by any current member they
-become a peer with equal authority. That's right for a friend-mesh
-and most small deployments. It's wrong for an office mesh
-where ten people share infrastructure they don't all administer —
-one member shouldn't be able to add a stranger to the org's mesh.
-
-Closed networks add role-based authority on top of the same roster
-file. `open` is the default and still does what it does today;
-closed networks layer onto the same primitives without forking the
-embedder API.
+Use an open network to let your peers invite others. Choose a closed network
+if only administrators should admit devices. Choose silent for one-to-one
+relationships where sharing the list of members would reveal who else uses
+the network.
 
 ## Enforcement is at the network layer
 
-Authority — who can add to the roster, who can change the kind, who
-can grant roles — is enforced **at the engine / daemon level**, not
-in any one client. The `network_state.json` sibling file is a signed
-log: every transition (kind change, role grant, role revoke, split)
-carries the ed25519 signatures of the members whose authority makes
-it valid. A peer that receives a `network_state_propose` it didn't
-ask for, or whose signer set doesn't satisfy the quorum table for
-its operation, drops the frame at the protocol layer. On a closed
-network the unsigned `roster_entries` gossip carries no authority at
-all — membership rides two signed logs (see [Closed
-networks](#closed-networks-a-two-log-cert-chain)). A member-add is a
-signed entry in the member log; a member who gossips a roster entry, or
-who tries to author a controller-add, produces something that fails
-verification on every honest receiver.
-
-The GUI's role checks (`canGrant()`, the disabled role-radio
-buttons, the propose-close button gating) are convenience —
-keeping a user from issuing a request the engine would just reject.
-A determined adversary holding the control socket can bypass the
-GUI; what they can't bypass is the cryptographic verification on
-the other side. **The wire, not the UI, is the security boundary.**
-
-Both halves have shipped: the daemon signs, broadcasts, verifies,
-and persists `network_state_*` frames, and the GUI's Governance tab
-drives them over the control socket. Roster membership converges by
-anti-entropy gossip — each node advertises a compact membership root
-and pulls only what it's missing — so a member approved on one device
-propagates to the rest of the network rather than living on one box.
-
-## Two kinds
-
-| Kind | Who can add to the roster | Roster sync |
-|---|---|---|
-| `open`   | any current member | gossip with merge |
-| `closed` | owners, managers (controllers); members may *propose* | two signed logs (governance + member); unsigned gossip ignored |
-| `silent` | any current member (same as `open`) | **none** — membership is never gossiped |
-
-Network kind is part of the per-network state — signed (alongside
-the role assignments and the transition log) by everyone who has
-consented to it. A peer learns its view of the network from this
-signed state, not from a flag in local config.
+The desktop exposes these controls in **Governance**. Each receiving engine
+checks the authority behind a change, including signatures and the quorum
+required for the operation. On a closed network, unsigned roster gossip cannot
+grant access. The [two signed logs](#closed-networks-a-two-log-cert-chain)
+record governance and membership separately.
 
 ## Three roles in a closed network
 
@@ -501,32 +459,10 @@ The four foundational choices, settled:
 
 ## Implementation map
 
-This feature is implemented and shipped; the touch points across the
-code are:
-
-- `crates/myownmesh-core/src/roster.rs` — add a `role` field to
-  `AuthorizedPeer` (default `Member` for backward-compat), the
-  Merkle-root helper, and tombstone handling.
-- `crates/myownmesh-core/src/protocol/` — net-new message kinds
-  above, gated by `features::network_state_v1`.
-- `crates/myownmesh-core/src/` (new) `network_state.rs` — the
-  `NetworkState` struct, transition log, signature verification,
-  and the `derive_split_network_id()` helper.
-- `crates/myownmesh-core/src/handle.rs` — `Mesh::join_split()` for
-  the "I want in on the spawned derived network" flow; the
-  signaling subsystem already discovers the new id via the
-  original network's gossip.
-- `crates/myownmesh-core/src/dirs.rs` — `states_dir()` for the new
-  per-network signed-state files.
-- `crates/myownmesh-core/src/engine/` — gossip driver for
-  `roster_summary` exchanges + diff walks; signature check on every
-  inbound `network_state_propose`.
-- GUI: padlock badges in `gui/src/`, role chips on peer rows, the
-  Approvals card variant for network-kind changes.
-- `docs/PROTOCOL.md` — document the new message kinds + the new
-  domain tag.
-- `crates/myownmesh-core/src/lib.rs` — export
-  `SIGN_DOMAIN_TAG_STATE`, `NetworkKind`, `Role`.
-
-All of the above is implemented and shipped; this document remains the
-design contract those changes follow.
+| Responsibility | Source |
+| --- | --- |
+| Roles, signed transitions and split IDs | [Network state](../crates/myownmesh-protocol/src/network_state.rs) |
+| Wire messages and feature gates | [Protocol](../crates/myownmesh-protocol/src/protocol/) |
+| Persistent membership and state locations | [Roster](../crates/myownmesh-core/src/roster.rs) · [Directories](../crates/myownmesh-core/src/dirs.rs) |
+| Proposals, signatures, denials and splits | [JoinedNetwork](../crates/myownmesh-core/src/handle.rs) · [Governance engine](../crates/myownmesh-core/src/engine/governance.rs) |
+| End-to-end approval and rejection tests | [Closed network governance](../crates/myownmesh-core/tests/closed_network_governance.rs) |

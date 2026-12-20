@@ -241,7 +241,7 @@ Each queued offer goes into one bucket before driver fan-out.
 `unanswered_timeouts` counts reclaimed offers with no answer or remote
 candidates. `activations` counts transitions to mutually approved Active
 on this endpoint, including incoming connections. These counters stay
-local. See [relay counters](docs/SERVICES.md) for publications observed
+local. See [relay counters](docs/SERVICES.md#3-verify-traffic-is-actually-arriving) for publications observed
 by the server.
 
 ## Tunables
@@ -272,7 +272,7 @@ RECONNECTING_GRACE_MS               = 90_000              // reconnect grace and
 
 SIGNALING_DIAG_HEARTBEAT_MS         = 5 * 60 * 1000       // periodic "all relays OK" diag emit
 NETWORK_WATCH_POLL_MS               = 3_000               // network-change watcher poll cadence
-DEFAULT_SIGNALING_REDUNDANCY        = 5                   // five relays at once
+DEFAULT_SIGNALING_REDUNDANCY        = 5                   // selection target, limited by the configured relay list
 
 DEFAULT_RING_N_PREFERRED            = 3                   // 2 neighbors + 1 shortcut (TopologyMode assoc const, config.rs)
 
@@ -442,4 +442,4 @@ Do not:
   breaks the symmetry property and produces orphaned shelves.
 
 [upstream]: ./crates/myownmesh-signaling/src/upstream.rs
-[features]: ./crates/myownmesh-core/src/protocol/features.rs
+[features]: ./crates/myownmesh-protocol/src/protocol/features.rs
