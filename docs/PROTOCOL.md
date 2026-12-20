@@ -89,6 +89,22 @@ to Tier 4 re-handshake.
 
 ## Topology
 
+The signed topology selects preferred connections. Local recovery can
+retain extra direct links without changing the signed policy. Only
+authenticated, open channels count as working replacements.
+
+- Full mesh keeps every pair connected.
+- Ring forwards clockwise toward the destination. After a missing
+  neighbor persists for an offer replay interval, devices try progressively
+  more distant neighbors.
+- A spoke missing a preferred hub tries other configured hubs first. If
+  no hub is available for a channel-open timeout, it tries direct peers
+  in batches. Spokes never gain forwarding authority.
+
+The recovery pass reuses discovery, admission, eviction and retry rules.
+Extra links lose their preference once the usual paths are stable for
+an offer replay interval. Pruning requires both endpoints to shelve the link.
+
 ### `shelve`
 "I'm not going to send you application traffic for now — keep the
 data channel open as a heartbeat path."

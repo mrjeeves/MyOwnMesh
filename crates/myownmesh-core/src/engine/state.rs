@@ -514,6 +514,7 @@ pub struct NetworkState {
     pub config: RwLock<NetworkConfig>,
     pub topology: RwLock<TopologyMode>,
     pub topology_impl: RwLock<Box<dyn Topology>>,
+    pub(super) shape_recovery: Mutex<super::ladder::ShapeRecovery>,
 
     pub peers: DashMap<String, Arc<PeerConnection>>,
     pub roster: RwLock<Roster>,
@@ -807,6 +808,7 @@ impl NetworkState {
             config: RwLock::new(config.clone()),
             topology: RwLock::new(effective_topology),
             topology_impl: RwLock::new(topology_impl),
+            shape_recovery: Mutex::default(),
             peers: DashMap::new(),
             roster: RwLock::new(roster),
             governance_state: RwLock::new(governance_state),

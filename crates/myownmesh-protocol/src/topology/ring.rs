@@ -61,21 +61,31 @@ impl Topology for RingSelector {
     }
 
     fn next_hops(&self, self_id: &str, dest: &str, connected: &[String]) -> Vec<String> {
-        // Greedy ring routing: hand the frame to the connected peer
-        // lexicographically closest to the destination (the ring is
-        // the sorted id space). The per-node dedup ring and the TTL
-        // make transient disagreement safe.
-        let mut best: Option<(usize, &String)> = None;
-        for c in connected {
-            if signing::pubkey_part(c) == signing::pubkey_part(self_id) {
-                continue;
-            }
-            let d = ring_distance(signing::pubkey_part(c), signing::pubkey_part(dest));
-            if best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                best = Some((d, c));
-            }
-        }
-        best.map(|(_, c)| vec![c.clone()]).unwrap_or_default()
+        // Advance clockwise without passing the destination. Common-prefix
+        // length ties on nearly every real pubkey pair and could bounce a
+        // directed frame straight back to its sender. Sort the circular
+        // interval (me, dest] furthest-first, also giving the caller a
+        // shorter hop if a shortcut disappears during the send.
+        let me = signing::pubkey_part(self_id);
+        let dest = signing::pubkey_part(dest);
+        let mut hops: Vec<_> = connected
+            .iter()
+            .filter(|peer| {
+                let p = signing::pubkey_part(peer);
+                if me < dest {
+                    me < p && p <= dest
+                } else {
+                    me != dest && (me < p || p <= dest)
+                }
+            })
+            .cloned()
+            .collect();
+        hops.sort_unstable_by(|a, b| {
+            let a = signing::pubkey_part(a);
+            let b = signing::pubkey_part(b);
+            (b < me, b).cmp(&(a < me, a))
+        });
+        hops
     }
 
     fn flood_ttl(&self) -> u8 {
@@ -83,16 +93,6 @@ impl Topology for RingSelector {
         // this on any realistic membership.
         32
     }
-}
-
-/// A cheap, total order-distance between two ids in the sorted id
-/// space: byte-wise common-prefix inversion. Not a metric — just a
-/// deterministic "closer in the ring order" comparator for greedy
-/// forwarding.
-fn ring_distance(a: &str, b: &str) -> usize {
-    let common = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-    let max_len = a.len().max(b.len()).max(1);
-    max_len - common.min(max_len)
 }
 
 /// The pure algorithm, exposed for direct testing and reuse.
@@ -294,11 +294,34 @@ mod tests {
     }
 
     #[test]
+    fn directed_routes_progress_around_the_wrap_with_tied_prefixes() {
+        let ring = RingSelector::default();
+        let nodes = s(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        for start in &nodes {
+            for dest in &nodes {
+                let mut n = start.clone();
+                for _ in 0..nodes.len() {
+                    if n == *dest {
+                        break;
+                    }
+                    let adjacent = nodes
+                        .iter()
+                        .filter(|p| **p != n && ring.edge(&n, p, &nodes))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    n = ring.next_hops(&n, dest, &adjacent).remove(0);
+                }
+                assert_eq!(n, *dest);
+            }
+        }
+    }
+
+    #[test]
     fn next_hops_picks_the_connected_peer_nearest_the_destination() {
         let sel = RingSelector { n_preferred: 3 };
         let connected: Vec<String> = ["bbbb", "cccc"].iter().map(|x| x.to_string()).collect();
         let hops = sel.next_hops("aaaa", "cccd", &connected);
-        assert_eq!(hops, vec!["cccc".to_string()]);
+        assert_eq!(hops, s(&["cccc", "bbbb"]));
         assert!(sel.next_hops("aaaa", "zzzz", &[]).is_empty());
     }
 
