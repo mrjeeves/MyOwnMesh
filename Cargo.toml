@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.9"
+version = "0.4.10"
 edition = "2021"
 rust-version = "1.88.0"
 license = "MIT"
@@ -29,11 +29,11 @@ webrtc-mdns = { path = "vendor/webrtc-mdns" }
 
 [workspace.dependencies]
 # Internal crates
-myownmesh-protocol = { path = "crates/myownmesh-protocol", version = "0.4.9" }
-myownmesh-core = { path = "crates/myownmesh-core", version = "0.4.9" }
-myownmesh-signaling = { path = "crates/myownmesh-signaling", version = "0.4.9" }
-myownmesh-services = { path = "crates/myownmesh-services", version = "0.4.9" }
-myownmesh-updater = { path = "crates/myownmesh-updater", version = "0.4.9" }
+myownmesh-protocol = { path = "crates/myownmesh-protocol", version = "0.4.10" }
+myownmesh-core = { path = "crates/myownmesh-core", version = "0.4.10" }
+myownmesh-signaling = { path = "crates/myownmesh-signaling", version = "0.4.10" }
+myownmesh-services = { path = "crates/myownmesh-services", version = "0.4.10" }
+myownmesh-updater = { path = "crates/myownmesh-updater", version = "0.4.10" }
 
 # Async runtime
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs", "signal", "process"] }
