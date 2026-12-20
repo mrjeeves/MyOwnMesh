@@ -1,8 +1,8 @@
 # Wire protocol
 
-Every frame on the WebRTC data channel between two MyOwnMesh peers is
-a JSON object tagged by a `kind` discriminator. The source of truth
-for these types is `crates/myownmesh-core/src/protocol/`.
+Mesh control messages use JSON with a `kind` discriminator. See the
+[wire types](../crates/myownmesh-protocol/src/protocol/) and
+[protocol constants](../crates/myownmesh-protocol/src/lib.rs).
 
 ```
 PROTOCOL_VERSION  = 1
@@ -81,9 +81,10 @@ string. The peer should not reconnect until the user approves again.
 |---|---|---|
 | `t` | i64 | Sender's monotonic timestamp (ms). Echoed back unchanged so the sender can compute RTT against its own clock. |
 
-`ping` cadence: `HEARTBEAT_INTERVAL_MS = 30_000`. Silent peers past
-`HEARTBEAT_TIMEOUT_MS + WAKE_DETECTION_THRESHOLD_MS` (~75 s) escalate
-to Tier 4 re-handshake.
+The [liveness policy](../crates/myownmesh-protocol/src/liveness.rs) sets a
+30-second heartbeat interval. The silence threshold is 90 seconds including
+the wake allowance. Transport failures can trigger [recovery](../CONNECTION-ENGINE.md)
+sooner.
 
 ---
 

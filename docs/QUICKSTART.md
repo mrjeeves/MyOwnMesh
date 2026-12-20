@@ -1,114 +1,93 @@
 # Quick start (embedder)
 
-This guide walks through depending on `myownmesh-core` from your own
-app: identity, joining a network, typed channels, RPC, and clean
-shutdown.
-
-For a headless install, [download the daemon](https://github.com/mrjeeves/MyOwnMesh/releases/tag/v0.4.0) for your
-platform and run `myownmesh serve`.
+Build a native Rust client that joins one network, prints events and leaves on
+Ctrl+C. To try two peers locally without joining a real network, run the
+[loopback test](../README.md#4-try-it-without-leaving-the-workspace).
 
 ## 1. Dependencies
 
-Add the dependencies to your application’s `Cargo.toml` and the patch table
-to your workspace root. In a standalone app both belong in one file.
+Use current stable Rust. Run `cargo new mesh-demo` and open the new project.
+Add the following to `Cargo.toml`, replacing the empty `[dependencies]` heading.
+In a larger workspace, put `[patch.crates-io]` at the root. Keep all five tags
+in sync.
 
 ```toml
 [dependencies]
-myownmesh-core      = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
-myownmesh-signaling = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }  # for the LocalBroker example below
+myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
 tokio = { version = "1", features = ["full"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tracing = "0.1"
 
 [patch.crates-io]
-interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
-webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
-turn = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
-webrtc-mdns = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.6" }
+interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
+webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
+turn = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
+webrtc-mdns = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
 ```
-
-Keep the Git tags in sync when upgrading. The core uses the WebRTC patches.
-See the [README](../README.md#3-embed-in-your-rust-app-library) for a standalone example.
 
 ## 2. Open the mesh
 
-`Mesh::open` loads (or generates on first call) this device's
-long-lived ed25519 identity from
-`~/.myownmesh/.secrets/identity.json` and constructs the shared
-WebRTC API.
+Save this as `src/main.rs`. The first run creates a device identity in
+`~/.myownmesh/.secrets/identity.json`. Set `MYOWNMESH_HOME` to a separate
+directory before starting if you want an isolated test identity.
 
 ```rust
-use myownmesh_core::{Mesh, MeshConfig};
+use myownmesh_core::{Mesh, MeshConfig, NetworkConfig};
+use tokio::sync::broadcast::error::RecvError;
 
-let mesh = Mesh::open(MeshConfig::default()).await?;
-println!("device id: {}", mesh.identity().display_id());
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let id = std::env::args().nth(1).ok_or("Pass a network ID")?;
+    let mesh = Mesh::open(MeshConfig::default()).await?;
+    println!("Device {}", mesh.identity().display_id());
+
+    let mut events = mesh.events();
+    let config = NetworkConfig::from_network_id("demo", id);
+    let net = mesh.join(config).await?;
+    let _signaling = myownmesh_core::engine::attach_signaling(&net.state());
+
+    loop {
+        tokio::select! {
+            stop = tokio::signal::ctrl_c() => {
+                stop?;
+                break;
+            }
+            event = events.recv() => match event {
+                Ok(event) => println!("{event:?}"),
+                Err(RecvError::Lagged(n)) => eprintln!("Missed {n} events"),
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }
+    net.leave().await?;
+    Ok(())
+}
 ```
-
-The returned `MeshHandle` is cheap to clone — multiple subsystems in
-your app can hold one.
 
 ## 3. Join a network
 
-```rust
-use myownmesh_core::NetworkConfig;
+From the project directory run `cargo run -- YOUR_NETWORK_ID`, replacing
+`YOUR_NETWORK_ID` with the ID from the other device. The first argument to
+`from_network_id` is a local configuration name. The second identifies the shared
+network. Keep the signaling handle alive while discovering peers.
 
-let mut config = NetworkConfig::from_network_id("home", "my-cool-mesh");
-config.label = "Home mesh".into();
-let net = mesh.join(config).await?;
-```
-
-Starting in v0.4.0, upgraded peers automatically negotiate [hybrid TLS](../CONNECTION-ENGINE.md#hybrid-data-channel-protection)
-for mesh data. Older peers can still connect using classical DTLS. To refuse
-those links, set `config.require_hybrid = true;` before calling `mesh.join`.
-
-Attach the configured signaling drivers and keep their handles alive.
-
-```rust
-let _signaling = myownmesh_core::engine::attach_signaling(&net.state());
-```
-
-For an in-process test, attach a shared local broker instead.
-
-```rust
-use myownmesh_signaling::local::LocalBroker;
-
-let broker = LocalBroker::new();
-myownmesh_core::engine::attach_local(&net.state(), &broker);
-```
+Upgraded peers negotiate [hybrid TLS](../CONNECTION-ENGINE.md#hybrid-data-channel-protection)
+automatically. To refuse older peers, make `config` mutable and set
+`config.require_hybrid = true;` before joining.
 
 ## 4. Subscribe to events
 
-```rust
-use myownmesh_core::{MeshEvent, PeerEvent};
+The example subscribes **before** joining so you can see the first phase changes.
+Look for `MeshEvent::Peer` when the second device appears. This example observes
+events. Your app still needs to handle [approval](#7-roster) before exchanging data.
+Keep event logs private as they can contain device identifiers.
 
-let mut events = mesh.events();
-tokio::spawn(async move {
-    while let Ok(event) = events.recv().await {
-        match event {
-            MeshEvent::Peer(PeerEvent::Approved { device_id, label, .. }) => {
-                println!("{label} ({device_id}) is now active");
-            }
-            MeshEvent::Peer(PeerEvent::Dropped { device_id, reason, .. }) => {
-                println!("{device_id} gone: {reason:?}");
-            }
-            MeshEvent::Phase(p) => println!("phase: {p:?}"),
-            MeshEvent::Diag(d) => tracing::debug!(?d),
-            _ => {}
-        }
-    }
-});
-```
-
-The full event surface lives in `myownmesh_core::events`. `PeerEvent`
-carries every state transition the engine emits (`Sighted`,
-`Authenticated`, `Approved`, `Shelved`, `Unshelved`,
-`CapabilitiesChanged`, `Dropped`).
+The following snippets use `net` from the example and the approved device ID as
+`peer_id`. The [chat](../crates/myownmesh-core/examples/two_peer_chat.rs) and
+[RPC](../crates/myownmesh-core/examples/echo_rpc.rs) examples use a local broker
+to run both sides in one process.
 
 ## 5. Typed channels
 
-`Channel<T>` is a typed publish/subscribe channel keyed by name. The
-same name on two peers binds their senders to receivers.
+Run `cargo add serde --features derive`. Use the same channel name and message type on both peers.
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -117,6 +96,7 @@ use serde::{Deserialize, Serialize};
 struct Greeting { from: String, text: String }
 
 let chan = net.channel::<Greeting>("greetings");
+let mut sub = chan.subscribe();
 
 // Send to one peer
 chan.send_to(&peer_id, &Greeting {
@@ -132,7 +112,6 @@ let delivered = chan.broadcast(&Greeting {
 println!("sent to {delivered} peers");
 
 // Receive
-let mut sub = chan.subscribe();
 while let Some(Ok(msg)) = sub.recv().await {
     println!("{} says: {}", msg.from, msg.body.text);
 }
@@ -140,9 +119,8 @@ while let Some(Ok(msg)) = sub.recv().await {
 
 ## 6. RPC
 
-Generic request/response over the same data channel as channels.
-Handlers are registered by `method` name; callers invoke them with
-opaque JSON payloads.
+Run `cargo add serde_json`. Register the handler on one peer and call it
+by name on the other.
 
 ```rust
 let rpc = net.rpc();
@@ -161,7 +139,7 @@ let resp = rpc.call(
 println!("got back: {:?}", resp.body);
 ```
 
-Streaming responses use `serve_stream` + `call_stream`:
+For a stream, pair `serve_stream` with `call_stream`.
 
 ```rust
 use tokio::sync::mpsc;
@@ -185,9 +163,8 @@ while let Some(chunk) = stream.recv().await {
 
 ## 7. Roster
 
-Per-network approved-peers list, persisted at
-`~/.myownmesh/mesh/rosters/{network_id}.json`. Approved peers
-auto-allow on reconnect without prompting.
+Verify the device ID before approving it. An approved peer can reconnect
+without prompting on that network. See the [roster example](../crates/myownmesh-core/examples/roster_demo.rs).
 
 ```rust
 net.roster_approve(&peer_id, "Alice's Laptop").await?;
@@ -195,52 +172,28 @@ let peers = net.roster_list().await?;
 for entry in peers {
     println!("{}: {}", entry.device_id, entry.label);
 }
-net.roster_remove(&peer_id).await?;
+// To revoke this approval later, call net.roster_remove(&peer_id).await?
 ```
 
-`auto_approve = true` in `NetworkConfig` skips the user prompt for
-new peers; the engine adds every authenticating peer to the roster
-automatically. Useful for headless fleet members.
+Leave `auto_approve` off when sharing a network ID with untrusted devices.
+Turning it on skips the prompt for new peers.
 
 ## 8. Topology
 
-The selector is configured per-network and can be changed at runtime:
+The default is `FullMesh`. To change this device’s connections at runtime,
+choose a [topology](../ARCHITECTURE.md#topology) and send it to the engine.
 
 ```rust
 use myownmesh_core::TopologyMode;
 
-// Default: ring with 3 preferred neighbors
 net.set_topology(TopologyMode::Ring { n_preferred: Some(3) }).await?;
-
-// Star with a fixed hub
-net.set_topology(TopologyMode::Star {
-    hub: hub_device_id.to_string(),
-}).await?;
-
-// Everyone connected to everyone
-net.set_topology(TopologyMode::FullMesh).await?;
 ```
-
-The engine re-runs the selector synchronously and emits
-`Shelved` / `Unshelved` events for affected peers.
 
 ## 9. Clean shutdown
 
-```rust
-net.leave().await?;
-```
-
-`leave()` signals the driver to stop, tears down every peer session,
-and aborts the event-fanout task. Subsequent calls on the same
-`JoinedNetwork` will fail with `Error::Network`.
-
-The `MeshHandle` itself doesn't need explicit cleanup — drop it.
+The example calls `net.leave().await?` on exit. This consumes the joined network
+handle and shuts down its sessions. You can still use the mesh for other networks.
 
 ## More
 
-- `docs/PROTOCOL.md` — wire-level frame reference.
-- `CONNECTION-ENGINE.md` — the graduated recovery ladder, all
-  tunables, every edge case.
-- `examples/` — runnable demos.
-- `tests/two_peer_handshake.rs` — the end-to-end integration test
-  doubles as an executable spec for the full handshake stack.
+[API overview](../crates/myownmesh-core/) · [Wire protocol](PROTOCOL.md) · [Connection recovery](../CONNECTION-ENGINE.md)

@@ -1,27 +1,20 @@
 # Contributing to MyOwnMesh
 
-Thanks for the interest. A short orientation:
-
 ## Setup
 
 ```
 just setup       # installs Rust toolchain via rustup
 just build       # cargo build --workspace
-just check       # fmt + clippy -D warnings + tests
+just check       # Rust formatting, Clippy, tests and GUI checks
 ```
 
 The pinned toolchain (`rust-toolchain.toml`) is 1.88.0.
 
 ## Repository layout
 
-See `ARCHITECTURE.md` for the crate map and the engine module
-breakdown. Short version:
-
-- `crates/myownmesh-core` — runtime, engine, transport, protocol,
-  topology, channels, RPC. The crate embedders depend on.
-- `crates/myownmesh-signaling` — Nostr driver + in-process broker.
-- `crates/myownmesh-updater` — self-update.
-- `crates/myownmesh` — daemon + CLI.
+See the [crate map](ARCHITECTURE.md#crates) for runtime, protocol, desktop
+and service boundaries. The [engine guide](CONNECTION-ENGINE.md) explains
+how the recovery timers interact.
 
 ## Workflow
 
@@ -60,27 +53,20 @@ breakdown. Short version:
 
 ## Adding a new protocol message kind
 
-1. Add the variant to `crates/myownmesh-core/src/protocol/`.
-2. Add a discriminator entry in `MeshMessage` (with `#[serde(other)]`
-   on `Unknown` ensuring forward-compat).
-3. If the message is optional, add a feature id in
-   `protocol/features.rs` and gate the sender on
-   `peer_supports(...)`.
-4. Wire dispatch in `engine/mod.rs::handle_inbound_frame`.
-5. Document in `docs/PROTOCOL.md`.
+1. Extend [`MeshMessage`](crates/myownmesh-protocol/src/protocol/mod.rs). Preserve the `Unknown` fallback.
+2. For optional messages, add a [feature ID](crates/myownmesh-protocol/src/protocol/features.rs) and gate the sender with `peer_supports`.
+3. Wire up [inbound dispatch](crates/myownmesh-core/src/engine/mod.rs) and test older peers.
+4. Update the [protocol reference](docs/PROTOCOL.md).
 
 ## Adding a new topology mode
 
-1. Add a variant to `TopologyMode` in `config.rs`.
-2. Add a new file under `topology/` implementing the `Topology`
-   trait.
-3. Update `topology::from_mode` to construct your selector.
-4. Add unit tests pinning the selector's behavior at both
-   ends (smallest peer set, largest).
+1. Extend [`TopologyMode`](crates/myownmesh-protocol/src/config.rs).
+2. Implement [`Topology`](crates/myownmesh-protocol/src/topology/) and register the selector in `from_mode`.
+3. Test both ends of the smallest and largest peer sets, including recovery after a member leaves.
 
 ## Cutting a release
 
-See `RELEASE.md`.
+See the [release runbook](RELEASE.md).
 
 ## Filing issues
 
