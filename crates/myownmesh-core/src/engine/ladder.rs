@@ -8,7 +8,9 @@
 //! [`super::heartbeat`]. See `CONNECTION-ENGINE.md` for the model. This
 //! module also owns the topology selector pass ([`reevaluate_topology`]).
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -69,6 +71,135 @@ impl Default for ConnectionTier {
     }
 }
 
+// The signed topology is also the forwarding policy. Recovery can add
+// direct links, never nominate a new forwarder or rewrite that policy.
+#[derive(Default)]
+pub(super) struct ShapeRecovery {
+    mode: Option<crate::config::TopologyMode>,
+    missing_since: Option<Instant>,
+    healthy_since: Option<Instant>,
+    extra: HashSet<String>,
+}
+
+impl ShapeRecovery {
+    fn update(
+        &mut self,
+        mode: &crate::config::TopologyMode,
+        me: &str,
+        peers: &[String],
+        live: &HashSet<String>,
+        now: Instant,
+    ) {
+        use super::scheduler::{DATA_CHANNEL_OPEN_TIMEOUT_MS, INITIAL_OFFER_REPLAY_MS};
+        use crate::config::TopologyMode;
+        use crate::topology::{from_mode, Topology};
+        let step = Duration::from_millis(INITIAL_OFFER_REPLAY_MS);
+        if self.mode.as_ref() != Some(mode) {
+            *self = Self {
+                mode: Some(mode.clone()),
+                ..Self::default()
+            };
+        }
+        let key = crate::signing::pubkey_part;
+        let mut candidates = Vec::new();
+        let primary_ok;
+        let need;
+        let mut direct_after = None;
+        match mode {
+            TopologyMode::Hubs {
+                hubs,
+                spoke_redundancy,
+            } if !hubs.iter().any(|h| key(h) == key(me)) => {
+                let links = spoke_redundancy
+                    .unwrap_or(TopologyMode::DEFAULT_SPOKE_REDUNDANCY)
+                    .max(1) as usize;
+                let target = links.min(hubs.len());
+                let primary = from_mode(mode).select_preferred(me, peers);
+                need = target.saturating_sub(primary.intersection(live).count());
+                primary_ok = need == 0;
+                let is_hub = |id: &str| hubs.iter().any(|h| key(h) == key(id));
+                let count = live.iter().filter(|p| is_hub(p)).count();
+                if !primary_ok {
+                    candidates.extend(
+                        peers
+                            .iter()
+                            .filter(|p| is_hub(p) && !primary.contains(*p))
+                            .cloned(),
+                    );
+                    candidates.sort_unstable();
+                }
+                // No hub can carry our traffic. After a full connection
+                // watchdog window, try other members directly, a few at
+                // a time. Spokes still cannot relay for other devices.
+                if count == 0 {
+                    direct_after = Some(Duration::from_millis(DATA_CHANNEL_OPEN_TIMEOUT_MS));
+                }
+            }
+            TopologyMode::Ring { n_preferred } => {
+                let n = n_preferred
+                    .unwrap_or(TopologyMode::DEFAULT_RING_N_PREFERRED)
+                    .max(2);
+                let primary = crate::topology::ring::RingSelector { n_preferred: n }
+                    .select_preferred(me, peers);
+                need = primary.difference(live).count();
+                primary_ok = need == 0;
+                // Walk outwards on both sides of the gap. Only missing
+                // neighbours need replacing, not every pair in the ring.
+                let mut ring: Vec<_> = peers
+                    .iter()
+                    .filter(|p| !primary.contains(*p))
+                    .cloned()
+                    .collect();
+                ring.sort_unstable();
+                let split = ring.partition_point(|p| p.as_str() < me);
+                ring.rotate_left(split);
+                let mut iter = ring.into_iter();
+                while let Some(next) = iter.next() {
+                    candidates.push(next);
+                    if let Some(prev) = iter.next_back() {
+                        candidates.push(prev);
+                    }
+                }
+            }
+            _ => {
+                *self = Self::default();
+                return;
+            }
+        }
+        if primary_ok || peers.is_empty() {
+            self.missing_since = None;
+            if peers.is_empty()
+                || now.duration_since(*self.healthy_since.get_or_insert(now)) >= step
+            {
+                self.extra.clear();
+            }
+            return;
+        }
+        self.healthy_since = None;
+        let elapsed = now.duration_since(*self.missing_since.get_or_insert(now));
+        if elapsed < step {
+            return;
+        }
+        let width = |age: Duration| (age.as_millis() / step.as_millis()) as usize;
+        let mut next = HashSet::new();
+        // Keep the usable replacements ahead of unresponsive candidates.
+        for id in candidates.iter().filter(|p| live.contains(*p)).take(need) {
+            next.insert(id.clone());
+        }
+        if next.len() < need {
+            next.extend(candidates.into_iter().take(width(elapsed) * 2));
+        }
+        if let Some(delay) = direct_after.filter(|delay| elapsed >= *delay) {
+            let mut direct = peers.to_vec();
+            direct.sort_unstable();
+            let first = direct.partition_point(|p| p.as_str() < me);
+            direct.rotate_left(first);
+            next.extend(direct.into_iter().take(2 + width(elapsed - delay) * 2));
+        }
+        self.extra = next;
+    }
+}
+
 /// Re-run the topology selector and apply any preferred-set diff
 /// as shelve / unshelve frames.
 pub async fn reevaluate_topology(state: &Arc<NetworkState>) {
@@ -94,11 +225,18 @@ pub async fn reevaluate_topology(state: &Arc<NetworkState>) {
     }
     // Compute the preferred set with the lock held just long
     // enough to call the selector; drop before any awaits.
-    let preferred = {
+    let mut preferred = {
         let topology = state.topology_impl.read();
         topology.select_preferred(&me, &active_peers)
     };
 
+    {
+        let mode = state.topology.read();
+        let recovery = state.shape_recovery.lock();
+        if recovery.mode.as_ref() == Some(&*mode) {
+            preferred.extend(recovery.extra.iter().cloned());
+        }
+    }
     for peer_id in &active_peers {
         // A sticky (pinned) peer outranks the shape here exactly as it does
         // in the announce-dial and prune passes. The pin lives on one side
@@ -149,11 +287,37 @@ pub async fn reevaluate_topology(state: &Arc<NetworkState>) {
 /// into drops would recurse. Idempotent and cheap when the shape is
 /// settled; a no-op entirely for non-pruning modes.
 pub(crate) async fn shape_connections(state: &Arc<NetworkState>) {
-    if !state.topology_impl.read().prunes() {
+    if !state.topology_impl.read().prunes()
+        || state.is_silent()
+        || state.self_evicted.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        *state.shape_recovery.lock() = ShapeRecovery::default();
+        return;
+    }
+    if state.is_offline() || state.local_socket_recovery_active() {
         return;
     }
     let me = state.identity.public_id().to_string();
     let mut known: Vec<String> = state.peers.iter().map(|e| e.key().clone()).collect();
+    let live = state
+        .peers
+        .iter()
+        .filter(|p| {
+            let data = p.state.read();
+            data.is_admitted() && data.data_channel_open
+        })
+        .map(|p| p.key().clone())
+        .collect();
+    let (extra, changed) = {
+        let mode = state.topology.read();
+        let mut recovery = state.shape_recovery.lock();
+        let previous = recovery.extra.clone();
+        recovery.update(&mode, &me, &known, &live, Instant::now());
+        (recovery.extra.clone(), recovery.extra != previous)
+    };
+    if changed {
+        reevaluate_topology(state).await;
+    }
     known.push(me.clone());
 
     let mut to_prune: Vec<String> = Vec::new();
@@ -163,7 +327,7 @@ pub(crate) async fn shape_connections(state: &Arc<NetworkState>) {
         for entry in state.peers.iter() {
             let id = entry.key();
             let has_session = entry.value().session.lock().is_some();
-            let edge = topo.edge(&me, id, &known);
+            let edge = extra.contains(id) || topo.edge(&me, id, &known);
             if has_session {
                 let data = entry.value().state.read();
                 let both_shelved = data.local_shelved && data.remote_shelved;
@@ -171,7 +335,9 @@ pub(crate) async fn shape_connections(state: &Arc<NetworkState>) {
                 if !edge && both_shelved && settled && !state.is_sticky(id) {
                     to_prune.push(id.clone());
                 }
-            } else if (edge || state.is_sticky(id)) && me < *id {
+            } else if extra.contains(id) || ((edge || state.is_sticky(id)) && me < *id) {
+                // Only this side may be missing its normal route. As with
+                // a one-sided pin, waiting for the other offer can deadlock.
                 to_dial.push(id.clone());
             }
         }
@@ -193,6 +359,12 @@ pub(crate) async fn shape_connections(state: &Arc<NetworkState>) {
         super::note_sighted_without_dialing(state, &id, "topology pruned");
     }
     for id in to_dial {
+        if super::governance::log_evicted(state, &id)
+            || state.unanswered_connect_delayed(&id, Instant::now())
+            || state.peer_is_closing(&id)
+        {
+            continue;
+        }
         state.log_diag_with(
             crate::events::DiagLevel::Info,
             "topology",
@@ -238,6 +410,93 @@ mod tests {
     use crate::config::TopologyMode;
     use crate::engine::{build_test_state, insert_session_less_peer};
     use crate::topology::from_mode;
+
+    #[test]
+    fn spare_hub_stays_until_primary_is_stable() {
+        let peers = ["a", "b", "c", "d"].map(String::from);
+        let mode = TopologyMode::Hubs {
+            hubs: peers[..2].to_vec(),
+            spoke_redundancy: Some(1),
+        };
+        let primary = from_mode(&mode).select_preferred("me", &peers);
+        assert_eq!(primary.len(), 1);
+        let spare = peers[..2]
+            .iter()
+            .find(|id| !primary.contains(*id))
+            .unwrap()
+            .clone();
+        let mut recovery = ShapeRecovery::default();
+        let t = Instant::now();
+        let at = |seconds| t + Duration::from_secs(seconds);
+        let mut live = HashSet::new();
+        for sec in [0, 7] {
+            recovery.update(&mode, "me", &peers, &live, at(sec));
+            assert!(recovery.extra.is_empty());
+        }
+        recovery.update(&mode, "me", &peers, &live, at(8));
+        live.insert(spare.clone());
+        assert_eq!(recovery.extra, live);
+        recovery.update(&mode, "me", &peers, &live, at(50));
+        assert_eq!(recovery.extra, live);
+        live.extend(primary);
+        recovery.update(&mode, "me", &peers, &live, at(51));
+        assert!(recovery.extra.contains(&spare));
+        recovery.update(&mode, "me", &peers, &live, at(59));
+        assert!(recovery.extra.is_empty());
+    }
+
+    #[test]
+    fn missing_hub_widens_gradually_and_policy_change_resets_recovery() {
+        let peers = ["a", "b", "c", "d", "e", "f"].map(String::from);
+        let mode = TopologyMode::Hubs {
+            hubs: vec!["gone".into()],
+            spoke_redundancy: None,
+        };
+        let t = Instant::now();
+        let mut recovery = ShapeRecovery::default();
+        for (sec, expected) in [(0, 0), (29, 0), (30, 2), (38, 4), (46, 6)] {
+            recovery.update(
+                &mode,
+                "me",
+                &peers,
+                &HashSet::new(),
+                t + Duration::from_secs(sec),
+            );
+            assert_eq!(recovery.extra.len(), expected);
+        }
+        recovery.update(
+            &TopologyMode::FullMesh,
+            "me",
+            &peers,
+            &HashSet::new(),
+            t + Duration::from_secs(47),
+        );
+        assert!(recovery.extra.is_empty());
+        assert!(recovery.missing_since.is_none());
+    }
+
+    #[test]
+    fn broken_ring_tries_nearby_replacements_and_stops_at_a_live_one() {
+        let peers = ["a", "b", "c", "d", "e", "f"].map(String::from);
+        let mode = TopologyMode::Ring {
+            n_preferred: Some(2),
+        };
+        let mut live = from_mode(&mode).select_preferred("me", &peers);
+        assert_eq!(live.len(), 2);
+        let t = Instant::now();
+        let mut recovery = ShapeRecovery::default();
+        recovery.update(&mode, "me", &peers, &live, t);
+        assert!(recovery.extra.is_empty());
+        let id = live.iter().next().unwrap().clone();
+        live.remove(&id);
+        recovery.update(&mode, "me", &peers, &live, t);
+        recovery.update(&mode, "me", &peers, &live, t + Duration::from_secs(8));
+        assert_eq!(recovery.extra.len(), 2);
+        let backup = recovery.extra.iter().next().unwrap().clone();
+        live.insert(backup.clone());
+        recovery.update(&mode, "me", &peers, &live, t + Duration::from_secs(48));
+        assert_eq!(recovery.extra, HashSet::from([backup]));
+    }
 
     #[tokio::test]
     async fn full_mesh_shape_pass_is_a_noop() {
