@@ -144,6 +144,7 @@ async fn counts_accepted_publications_once_across_replay_fanout_and_departure() 
     assert_eq!(parse(&next_text(&mut watcher).await)[0], "EVENT"); // synthetic leave
     let stats = server.stats();
     assert_eq!(stats.events_relayed, 7);
+    assert_eq!(stats.offer_counts.unidentified, 1);
     assert_eq!(
         stats.event_counts,
         RelayEventCounts {
@@ -155,6 +156,47 @@ async fn counts_accepted_publications_once_across_replay_fanout_and_departure() 
             other: 2,
         }
     );
+}
+
+#[tokio::test]
+async fn repeated_offers_are_counted_and_still_delivered() {
+    use myownmesh_signaling::nostr::event::{make_event, NostrIdentity};
+    let server = SignalingServer::start("127.0.0.1", 0, Limits::default())
+        .await
+        .unwrap();
+    let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
+    let (mut publisher, _) = connect_async(&url).await.unwrap();
+    let (mut watcher, _) = connect_async(&url).await.unwrap();
+    watcher
+        .send(Message::Text(
+            json!(["REQ", "s", {"#r":["room"]}]).to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(parse(&next_text(&mut watcher).await)[0], "EOSE");
+    let key = NostrIdentity::generate();
+    for (time, sdp) in [(100, "initial"), (108, "with candidates")] {
+        let body = json!({"kind":"offer","to":"b","offer_id":"same","sdp":sdp});
+        let ev = make_event(
+            &key,
+            21077,
+            vec![vec!["r".into(), "room".into()]],
+            body.to_string(),
+            time,
+        );
+        publisher
+            .send(Message::Text(json!(["EVENT", ev]).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(parse(&next_text(&mut publisher).await)[2], true);
+        assert_eq!(parse(&next_text(&mut watcher).await)[2]["id"], ev.id);
+    }
+    let stats = server.stats();
+    assert_eq!(stats.event_counts.offers, 2);
+    assert_eq!(stats.offer_counts.first_seen, 1);
+    assert_eq!(stats.offer_counts.repeats, 1);
+    assert_eq!(stats.offer_counts.unidentified, 0);
+    server.stop();
 }
 
 #[tokio::test]

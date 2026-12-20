@@ -527,6 +527,7 @@ async fn on_connect_timeout(state: &Arc<NetworkState>, device_id: &str, epoch: u
     // Pace unanswered attempts across generations. For a peer we already
     // heard from, keep the existing fast discovery nudge on failure.
     if dropped && unanswered_offer {
+        state.traffic.record_unanswered_timeout();
         state.back_off_unanswered_connect(device_id, Instant::now());
     } else if dropped {
         super::maybe_reactive_announce(state);

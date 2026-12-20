@@ -35,6 +35,7 @@
 //! late-joiner replay.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -130,6 +131,9 @@ pub struct RelayStatsSnapshot {
     /// One bucket per accepted publication. Older relays report only the total.
     #[serde(default)]
     pub event_counts: RelayEventCounts,
+    /// Breakdown of event_counts.offers only. Never add these to events_relayed.
+    #[serde(default)]
+    pub offer_counts: RelayOfferCounts,
     /// Connections denied at the per-address limit since startup.
     #[serde(default)]
     pub admissions_refused: u64,
@@ -152,8 +156,66 @@ pub struct RelayEventCounts {
     pub other: u64,
 }
 
+/// Aggregate observations, not a measure of successful connections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayOfferCounts {
+    pub first_seen: u64,
+    pub repeats: u64,
+    pub unidentified: u64,
+}
+
+/// Recent distinct offers across all rooms. Only keyed, process-local
+/// fingerprints are retained. No SDP, identifiers or per-peer counters.
+/// A miss after eviction counts as first seen. Never used for delivery.
+#[derive(Default)]
+struct RecentOffers {
+    seen: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl RecentOffers {
+    const CAPACITY: usize = 4096;
+
+    fn observe(&mut self, event: &NostrEvent, counts: &mut RelayOfferCounts) {
+        #[derive(Deserialize)]
+        struct Route<'a> {
+            to: &'a str,
+            offer_id: &'a str,
+        }
+        let room = event.tags.iter().find(|t| t.len() >= 2 && t[0] == "r");
+        let route = serde_json::from_str::<Route>(&event.content)
+            .ok()
+            .filter(|r| !r.offer_id.is_empty() && !r.to.is_empty());
+        let bucket = if let (Some(room), Some(route)) = (room, route) {
+            let key =
+                self.seen
+                    .hasher()
+                    .hash_one((&event.pubkey, &room[1], route.to, route.offer_id));
+            if self.seen.insert(key) {
+                if self.order.len() == Self::CAPACITY {
+                    if let Some(old) = self.order.pop_front() {
+                        self.seen.remove(&old);
+                    }
+                }
+                self.order.push_back(key);
+                &mut counts.first_seen
+            } else {
+                &mut counts.repeats
+            }
+        } else {
+            &mut counts.unidentified
+        };
+        *bucket = bucket.saturating_add(1);
+    }
+}
+
 impl RelayStatsSnapshot {
-    fn record_publication(&mut self, event: &NostrEvent, presence: bool) {
+    fn record_publication(
+        &mut self,
+        event: &NostrEvent,
+        presence: bool,
+        recent: &mut RecentOffers,
+    ) {
         // The relay already checked presence. For ephemeral events, borrow
         // just the discriminator and skip SDP and candidate bodies entirely.
         #[derive(Deserialize)]
@@ -165,7 +227,10 @@ impl RelayStatsSnapshot {
             &mut counts.announces
         } else if event.kind == SIGNALING_EPHEMERAL_KIND {
             match serde_json::from_str::<Header>(&event.content).map(|header| header.kind) {
-                Ok("offer") => &mut counts.offers,
+                Ok("offer") => {
+                    recent.observe(event, &mut self.offer_counts);
+                    &mut counts.offers
+                }
                 Ok("answer") => &mut counts.answers,
                 Ok("candidate") => &mut counts.candidates,
                 Ok("leave") => &mut counts.leaves,
@@ -265,6 +330,9 @@ async fn stats_heartbeat(hub: Hub) {
             candidates = s.event_counts.candidates,
             leaves = s.event_counts.leaves,
             other_events = s.event_counts.other,
+            offers_first_seen = s.offer_counts.first_seen,
+            offers_repeated = s.offer_counts.repeats,
+            offers_unidentified = s.offer_counts.unidentified,
             "signaling: relay activity"
         );
     }
@@ -415,6 +483,7 @@ struct HubInner {
     /// Activity counters surfaced via [`Hub::snapshot`] (live connection
     /// count + room count are read directly from the maps).
     totals: RelayStatsSnapshot,
+    recent_offers: RecentOffers,
 }
 
 struct ConnEntry {
@@ -454,6 +523,7 @@ impl Hub {
                 limits,
                 identity: NostrIdentity::generate(),
                 totals: RelayStatsSnapshot::default(),
+                recent_offers: RecentOffers::default(),
             })),
         }
     }
@@ -743,7 +813,8 @@ impl HubInner {
         // (room, device). Best-effort — only well-formed mesh announces
         // parse; generic NIP-01 traffic is ignored here.
         let presence = presence_of(&event);
-        self.totals.record_publication(&event, presence.is_some());
+        self.totals
+            .record_publication(&event, presence.is_some(), &mut self.recent_offers);
         if let Some((room, device)) = presence {
             self.presence.entry(room.clone()).or_default().insert(
                 device.clone(),
@@ -1052,6 +1123,7 @@ mod tests {
         .unwrap();
         assert_eq!(old.events_throttled, 0);
         assert_eq!(old.event_counts, RelayEventCounts::default());
+        assert_eq!(old.offer_counts, RelayOfferCounts::default());
         let hub = Hub::new(Limits {
             max_connections_per_ip: 1,
             max_event_rate: 1,
@@ -1075,6 +1147,39 @@ mod tests {
         assert_eq!(stats.admissions_refused, 1);
         assert_eq!(stats.events_throttled, 51);
         assert_eq!(stats.limit_disconnects, 1);
+    }
+
+    #[test]
+    fn offer_accounting_is_bounded_and_scoped_to_publisher_room_and_recipient() {
+        let mut recent = RecentOffers::default();
+        let mut stats = RelayStatsSnapshot::default();
+        let mut offer = ev(SIGNALING_EPHEMERAL_KIND, "room", 1);
+        let mut publish = |sender: &str, room: &str, to: &str, id: &str| {
+            offer.pubkey = sender.into();
+            offer.tags = vec![vec!["r".into(), room.into()]];
+            offer.content = json!({"kind":"offer", "to":to, "offer_id":id}).to_string();
+            stats.record_publication(&offer, false, &mut recent);
+        };
+        publish("a", "r", "b", "1");
+        publish("a", "r", "b", "1");
+        publish("a", "r", "c", "1");
+        publish("a", "s", "b", "1");
+        publish("c", "r", "b", "1");
+        publish("a", "r", "b", "");
+        for i in 0..RecentOffers::CAPACITY {
+            publish("a", "r", "b", &format!("fill-{i}"));
+        }
+        publish("a", "r", "b", "1"); // evicted
+        assert_eq!(recent.seen.len(), RecentOffers::CAPACITY);
+        assert_eq!(recent.order.len(), RecentOffers::CAPACITY);
+        assert_eq!(
+            stats.offer_counts.first_seen,
+            RecentOffers::CAPACITY as u64 + 5
+        );
+        assert_eq!(stats.offer_counts.repeats, 1);
+        assert_eq!(stats.offer_counts.unidentified, 1);
+        assert_eq!(stats.events_relayed, stats.event_counts.offers);
+        assert_eq!(stats.event_counts.offers, stats.offer_counts.first_seen + 2);
     }
 
     #[test]

@@ -74,6 +74,7 @@ impl Default for WakeDetector {
 /// who responded.
 pub async fn on_wake(state: &Arc<NetworkState>) {
     debug!(network = %state.network_id, "tier 2 wake probe");
+    state.local_path_changed();
 
     // Re-advertise immediately on resume. While this node was paused
     // (OS suspend, container freeze, or a model-load memory-thrash

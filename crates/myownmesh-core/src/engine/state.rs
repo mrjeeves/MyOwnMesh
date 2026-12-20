@@ -91,16 +91,39 @@ pub struct ReconnectIntent {
     pub next_retry_at: std::time::Instant,
     /// Number of re-offers issued so far — indexes `RECONNECT_RETRY_BACKOFF_MS`.
     pub attempt: usize,
-    /// Consecutive attempts for which signaling returned neither an answer
-    /// nor candidates. New presence lets a returning peer wake it early.
-    unanswered_attempts: usize,
-    unanswered_until: Option<Instant>,
+    /// A parked pin saw its peer during the cooldown. Consume the sighting
+    /// once at the existing deadline, even if the peer does not echo again.
+    pending_sighting: bool,
     /// A pinned peer's intent: never expires, and once the active backoff
     /// schedule is spent it parks (no more tick-driven re-offers) and waits
     /// for the peer's next announce to dial — the recovery loop a support
     /// session needs on a Silent network, without endless blind offers to
     /// a peer that may be off for the weekend.
     pub sticky: bool,
+}
+
+/// Discovery outlives a WebRTC generation and the shorter active retry
+/// window. A record alone never schedules a dial or owns a transport.
+#[derive(Default)]
+struct Discovery {
+    last_seen: Option<Instant>,
+    unanswered_attempts: usize,
+    unanswered_until: Option<Instant>,
+}
+
+impl Discovery {
+    // Two steady periods tolerate jitter and a missed departure.
+    const GAP: Duration =
+        Duration::from_millis(2 * myownmesh_signaling::upstream::ANNOUNCE_STEADY_MS);
+
+    fn recent(&self, now: Instant) -> bool {
+        self.last_seen
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::GAP)
+    }
+
+    fn delayed(&self, now: Instant) -> bool {
+        self.unanswered_until.is_some_and(|until| now < until)
+    }
 }
 
 /// Bump a reconnect intent's backoff after a re-offer: advance the attempt
@@ -112,6 +135,7 @@ fn advance_backoff(intent: &mut ReconnectIntent, now: std::time::Instant) {
         .copied()
         .or_else(|| RECONNECT_RETRY_BACKOFF_MS.last().copied())
         .unwrap_or(15_000);
+    intent.pending_sighting = false;
     intent.attempt = intent.attempt.saturating_add(1);
     intent.next_retry_at = now + std::time::Duration::from_millis(step);
 }
@@ -539,6 +563,8 @@ pub struct NetworkState {
     /// bring up their signaling task.
     signaling_outbound_rx: Mutex<Option<mpsc::UnboundedReceiver<SignalingOutbound>>>,
 
+    discovery: Mutex<std::collections::HashMap<String, Discovery>>,
+
     /// Offerer-side reconnect intents (see [`ReconnectIntent`]). Keyed by
     /// device id; an entry lives from the moment we drop a peer we owe an
     /// offer to until the link is re-established or the reconnecting grace
@@ -795,6 +821,7 @@ impl NetworkState {
             signaling_inbound_tx,
             cmd_tx,
             signaling_outbound_rx: Mutex::new(Some(signaling_outbound_rx)),
+            discovery: Mutex::default(),
             reconnect_intents: Mutex::new(std::collections::HashMap::new()),
             sticky_peers: Mutex::new(pinned),
             self_evicted: std::sync::atomic::AtomicBool::new(false),
@@ -844,8 +871,7 @@ impl NetworkState {
             give_up_at: now + std::time::Duration::from_millis(RECONNECTING_GRACE_MS),
             next_retry_at: now,
             attempt: 0,
-            unanswered_attempts: 0,
-            unanswered_until: None,
+            pending_sighting: false,
             sticky,
         });
         // A pin arriving while a plain intent is mid-backoff upgrades it —
@@ -853,41 +879,104 @@ impl NetworkState {
         intent.sticky = intent.sticky || sticky;
     }
 
+    /// Returns true only on discovery or return. Never let a routine echo
+    /// shorten the unanswered delay, even between transport generations.
+    pub(super) fn observe_presence(&self, device_id: &str, now: Instant) -> bool {
+        let mut discovery = self.discovery.lock();
+        let entry = discovery.entry(device_id.to_owned()).or_default();
+        let returned = !entry.recent(now);
+        entry.last_seen = Some(now);
+        if returned {
+            entry.unanswered_until = None;
+        } else if entry.delayed(now) {
+            drop(discovery);
+            if let Some(intent) = self.reconnect_intents.lock().get_mut(device_id) {
+                intent.pending_sighting = intent.sticky;
+            }
+        }
+        returned
+    }
+
+    pub(super) fn discovery_lost(&self, device_id: &str) {
+        if let Some(entry) = self.discovery.lock().get_mut(device_id) {
+            entry.last_seen = None;
+        }
+        if let Some(intent) = self.reconnect_intents.lock().get_mut(device_id) {
+            intent.pending_sighting = false;
+        }
+    }
+
+    pub(super) fn prune_discovery(&self, now: Instant) {
+        // A pin can dial before its first sighting. Keep its failure
+        // count between attempts even when the timeout elapses before
+        // any presence arrives. Lock in supervisor order throughout.
+        let intents = self.reconnect_intents.lock();
+        self.discovery.lock().retain(|id, entry| {
+            entry.recent(now) || entry.delayed(now) || intents.contains_key(id)
+        });
+    }
+
     pub fn back_off_unanswered_connect(&self, device_id: &str, now: Instant) {
         let mut map = self.reconnect_intents.lock();
         let Some(intent) = map.get_mut(device_id) else {
             return;
         };
+        let mut discovery = self.discovery.lock();
+        let entry = discovery.entry(device_id.to_owned()).or_default();
         const BACKOFF_SECS: [u64; 5] = [2, 8, 30, 60, 120];
-        let delay = BACKOFF_SECS[intent.unanswered_attempts.min(BACKOFF_SECS.len() - 1)];
-        intent.unanswered_attempts = intent.unanswered_attempts.saturating_add(1);
-        let until = now + std::time::Duration::from_secs(delay);
-        intent.unanswered_until = Some(until);
+        let delay = BACKOFF_SECS[entry.unanswered_attempts.min(BACKOFF_SECS.len() - 1)];
+        entry.unanswered_attempts = entry.unanswered_attempts.saturating_add(1);
+        let until = now + Duration::from_secs(delay);
+        entry.unanswered_until = Some(until);
         intent.next_retry_at = until;
-        // The original grace deadline is absolute. A missed answer must
-        // not buy another entire grace period. Sticky entries keep their
-        // pin, but park after the same bounded sequence as any other pin.
+        intent.pending_sighting = false;
+        // Never extend give_up_at. A late refresh still respects this
+        // cooldown after the supervisor stops actively retrying.
     }
 
     pub fn unanswered_connect_delayed(&self, device_id: &str, now: Instant) -> bool {
-        self.reconnect_intents
+        self.discovery
             .lock()
             .get(device_id)
-            .and_then(|intent| intent.unanswered_until)
-            .is_some_and(|until| now < until)
+            .is_some_and(|entry| entry.delayed(now))
     }
 
-    /// A new presence is evidence the other end can listen again. Do
-    /// not slide the deadline or erase the attempt count on discovery.
+    pub(super) fn retrying_known_peer(&self, device_id: &str) -> bool {
+        self.discovery
+            .lock()
+            .get(device_id)
+            .is_some_and(|entry| entry.unanswered_attempts > 0 && entry.recent(Instant::now()))
+    }
+
+    /// Explicit local actions can expedite a dial. Relay churn cannot.
     pub fn allow_reconnect_now(&self, device_id: &str) {
-        if let Some(intent) = self.reconnect_intents.lock().get_mut(device_id) {
-            intent.unanswered_until = None;
+        if let Some(entry) = self.discovery.lock().get_mut(device_id) {
+            entry.unanswered_until = None;
+        }
+    }
+
+    pub(super) fn local_path_changed(&self) {
+        let mut intents = self.reconnect_intents.lock();
+        for (id, entry) in self.discovery.lock().iter_mut() {
+            if entry.unanswered_until.take().is_some() {
+                if let Some(intent) = intents.get_mut(id) {
+                    intent.next_retry_at = Instant::now();
+                }
+            }
+        }
+    }
+
+    pub(super) fn note_negotiation_progress(&self, device_id: &str) {
+        if let Some(entry) = self.discovery.lock().get_mut(device_id) {
+            entry.unanswered_attempts = 0;
+            entry.unanswered_until = None;
         }
     }
 
     /// Forget a reconnect intent — the link is back (or the peer was
     /// explicitly removed). Cheap no-op if none was held.
     pub fn clear_reconnect_intent(&self, device_id: &str) {
+        self.note_negotiation_progress(device_id);
         self.reconnect_intents.lock().remove(device_id);
     }
 
@@ -928,8 +1017,10 @@ impl NetworkState {
             if !intent.sticky && now >= intent.give_up_at {
                 return false;
             }
-            if (intent.sticky && intent.attempt >= RECONNECT_RETRY_BACKOFF_MS.len() + 2)
-                || intent.unanswered_until.is_some_and(|until| now < until)
+            if (intent.sticky
+                && !intent.pending_sighting
+                && intent.attempt >= RECONNECT_RETRY_BACKOFF_MS.len() + 2)
+                || self.unanswered_connect_delayed(id, now)
                 || (!flush && now < intent.next_retry_at)
             {
                 return true;
@@ -1619,7 +1710,8 @@ impl NetworkState {
 
     /// Deliberately dial one peer and resolve when the link reaches
     /// ACTIVE (or fail with the terminal reason). `sticky` records a
-    /// standing dial: the engine re-dials on every announce and holds a
+    /// standing dial: the engine re-dials on presence subject to unanswered
+    /// backoff and holds a
     /// never-expiring reconnect intent — the "support session" contract
     /// on a Silent network. The returned future is bounded only by the
     /// caller's own timeout.
@@ -1737,7 +1829,7 @@ impl NetworkState {
     pub fn remove_sticky(&self, device_id: &str) {
         self.sticky_peers.lock().remove(device_id);
         self.config.write().pinned_peers.retain(|p| p != device_id);
-        self.reconnect_intents.lock().remove(device_id);
+        self.clear_reconnect_intent(device_id);
     }
 
     /// Park a waiter to be resolved when `device_id` reaches ACTIVE.
@@ -1931,7 +2023,7 @@ mod local_socket_recovery_tests {
 
 #[cfg(test)]
 mod recovery_collision_state_tests {
-    use super::{Instant, RECONNECT_RETRY_BACKOFF_MS};
+    use super::{Discovery, Duration, Instant, RECONNECT_RETRY_BACKOFF_MS};
     use crate::engine::build_test_state;
 
     #[tokio::test]
@@ -1993,6 +2085,83 @@ mod recovery_collision_state_tests {
             vec![("peer-a".to_string(), true), ("peer-b".to_string(), false)]
         );
         assert!(state.take_deferred_ice_restarts().is_empty());
+    }
+
+    #[test]
+    fn parked_pin_coalesces_refreshes_into_one_deferred_retry() {
+        let state = build_test_state("parked-pin-refresh");
+        let now = Instant::now();
+        state.observe_presence("pin", now);
+        state.record_reconnect_intent("pin", true);
+        for _ in 0..RECONNECT_RETRY_BACKOFF_MS.len() + 2 {
+            assert_eq!(state.take_reconnect_intents(now, true), ["pin"]);
+        }
+        state.back_off_unanswered_connect("pin", now);
+        for _ in 0..8 {
+            assert!(!state.observe_presence("pin", now));
+            assert!(state.take_reconnect_intents(now, true).is_empty());
+        }
+        let due = now + Duration::from_secs(2);
+        assert_eq!(state.take_reconnect_intents(due, false), ["pin"]);
+        assert!(state.take_reconnect_intents(due, true).is_empty());
+        state.back_off_unanswered_connect("pin", due);
+        assert!(!state.observe_presence("pin", due));
+        state.discovery_lost("pin");
+        assert!(state
+            .take_reconnect_intents(due + Duration::from_secs(8), true)
+            .is_empty());
+    }
+
+    #[test]
+    fn cooldown_survives_the_grace_window_but_does_not_create_an_intent() {
+        let state = build_test_state("grace-and-discovery");
+        state.record_reconnect_intent("peer", false);
+        let end = state.reconnect_intents.lock()["peer"].give_up_at;
+        state.observe_presence("peer", end);
+        state.back_off_unanswered_connect("peer", end);
+        assert!(state.take_reconnect_intents(end, true).is_empty());
+        assert!(!state.has_reconnect_intent("peer"));
+        assert!(!state.observe_presence("peer", end));
+        assert!(state.unanswered_connect_delayed("peer", end));
+        assert!(state
+            .take_reconnect_intents(end + Duration::from_secs(2), true)
+            .is_empty());
+        state.prune_discovery(end + Discovery::GAP);
+        assert!(state.discovery.lock().is_empty());
+    }
+
+    #[test]
+    fn a_pin_without_any_presence_still_advances_its_retry_schedule() {
+        let state = build_test_state("silent-pin-before-discovery");
+        state.record_reconnect_intent("pin", true);
+        let mut now = Instant::now();
+        for delay in [2, 8, 30, 60, 120] {
+            state.back_off_unanswered_connect("pin", now);
+            now += Duration::from_secs(delay);
+            assert!(state.unanswered_connect_delayed("pin", now - Duration::from_secs(1)));
+            state.prune_discovery(now);
+            assert_eq!(state.take_reconnect_intents(now, false), ["pin"]);
+        }
+        state.remove_sticky("pin");
+        state.prune_discovery(now);
+        assert!(state.discovery.lock().is_empty());
+    }
+
+    #[test]
+    fn real_path_change_and_progress_have_distinct_recovery_effects() {
+        let state = build_test_state("local-path");
+        let now = Instant::now();
+        state.observe_presence("peer", now);
+        state.record_reconnect_intent("peer", false);
+        state.back_off_unanswered_connect("peer", now);
+        assert!(state.take_reconnect_intents(now, true).is_empty());
+        state.local_path_changed();
+        assert_eq!(state.due_reconnect_intents(), ["peer"]);
+        state.back_off_unanswered_connect("peer", now);
+        assert!(state.unanswered_connect_delayed("peer", now + Duration::from_secs(7)));
+        state.note_negotiation_progress("peer");
+        state.back_off_unanswered_connect("peer", now);
+        assert!(!state.unanswered_connect_delayed("peer", now + Duration::from_secs(2)));
     }
 
     #[test]

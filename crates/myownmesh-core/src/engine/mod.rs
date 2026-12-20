@@ -90,6 +90,7 @@ pub use state::{
     InboundAudioSample, InboundVideoSample, NetworkCmd, NetworkState, SignalingInbound,
     SignalingOutbound,
 };
+use traffic::OfferKind;
 
 /// Spawn the engine for a single joined network. Returns the
 /// shared [`NetworkState`] handle plus the join handle of the
@@ -475,15 +476,15 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                 ),
                 serde_json::json!({ "peer": device_id, "role": format!("{role:?}") }),
             );
-            state.allow_reconnect_now(&device_id);
-            // Only the broadcast reply is conditional. Every sighting still
-            // drives offer replay, transport checks, topology and pinned dials.
-            if observe_presence(state, &device_id, Instant::now())
-                && !state.config.read().signaling.listen_only
-            {
-                reactive_announce(state, AnnounceTrigger::Discovery);
+            // Presence is a discovery signal, not evidence of SDP progress.
+            // Still run the transport, replay and topology paths on refresh.
+            if state.observe_presence(&device_id, Instant::now()) {
+                state.traffic.record_discovery();
+                if !state.config.read().signaling.listen_only {
+                    reactive_announce(state, AnnounceTrigger::Discovery);
+                }
             }
-            if role == Role::Offerer {
+            if role == Role::Offerer || state.is_sticky(&device_id) {
                 replay_initial_offer(state, &device_id).await;
             }
             // A live peer that re-announced while its ICE is down most
@@ -639,6 +640,25 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                     }
                 }
                 return;
+            }
+            // Both ends may dial on recovery (two pins, or an older Silent
+            // answerer retrying by ID). Resolve only crossed initial offers.
+            // The usual lower-ID offer wins. Never replace an established
+            // transport, ICE restart or media negotiation for this reason.
+            let crossed = state.peers.get(&device_id).and_then(|peer| {
+                let data = peer.state.read();
+                (data.pending_offer_id.is_some()
+                    && !data.remote_description_set
+                    && !data.data_channel_open)
+                    .then_some(peer.epoch)
+            });
+            if let Some(epoch) = crossed {
+                if state.identity.public_id() < device_id.as_str()
+                    || RTCSessionDescription::offer(sdp.clone()).is_err()
+                    || !drop_peer_if_epoch(state, &device_id, epoch, DropReason::IceFailed).await
+                {
+                    return;
+                }
             }
             // If we didn't already start an answerer, do so now.
             let role = Role::Answerer;
@@ -943,9 +963,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             }
         }
         SignalingInbound::DiscoveryLost { device_id } => {
-            if let Some(peer) = state.peers.get(&device_id) {
-                peer.state.write().last_presence_at = None;
-            }
+            state.discovery_lost(&device_id);
             state.log_diag_with(
                 crate::events::DiagLevel::Debug,
                 "signaling",
@@ -957,6 +975,7 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             );
         }
         SignalingInbound::PeerLeft { device_id } => {
+            state.discovery_lost(&device_id);
             state.log_diag_with(
                 crate::events::DiagLevel::Info,
                 "signaling",
@@ -982,22 +1001,6 @@ pub(crate) fn short_peer(id: &str) -> String {
     let prefix: usize = id.chars().take(6).map(char::len_utf8).sum();
     let suffix: usize = id.chars().rev().take(4).map(char::len_utf8).sum();
     format!("{}…{}", &id[..prefix], &id[id.len() - suffix..])
-}
-
-/// Reply on discovery, not on every refresh (including echoes from old
-/// clients). If a departure was lost, a long gap also counts as a return.
-/// Two normal periods tolerate jitter and don't introduce a new timer.
-/// A missing entry is a first sighting. The sighted placeholder or session
-/// created by this same driver turn remembers it, even on a silent network.
-fn observe_presence(state: &NetworkState, device_id: &str, now: Instant) -> bool {
-    let Some(peer) = state.peers.get(device_id) else {
-        return true;
-    };
-    let previous = peer.state.write().last_presence_at.replace(now);
-    previous.is_none_or(|at| {
-        now.saturating_duration_since(at)
-            >= Duration::from_millis(2 * myownmesh_signaling::upstream::ANNOUNCE_STEADY_MS)
-    })
 }
 
 #[derive(Default)]
@@ -1044,14 +1047,8 @@ fn reactive_announce(state: &NetworkState, trigger: AnnounceTrigger) -> bool {
     due
 }
 
-/// Re-offer to a peer we hold a reconnect intent for, when conditions allow:
-/// we're online, we're the deterministic offerer, and no session is already
-/// in flight. Best-effort — a no-op while offline (the relay-reconnect flush
-/// and the tick pick it up once we're back) or when a session already exists
-/// (its own lifecycle carries it). Nudges discovery first so the remote
-/// answerer learns we're trying and reflects an announce, giving its side a
-/// clean rebuild to meet our fresh offer. Shared by the event paths
-/// (relay-reconnect flush) and the tick's backstop retry.
+/// Shared by the supervisor, explicit refresh and relay-reconnect flush.
+/// Leave existing sessions to their own lifecycle.
 pub(crate) async fn try_reoffer(state: &Arc<NetworkState>, device_id: &str) {
     if state.is_offline()
         || state.local_socket_recovery_active()
@@ -1062,12 +1059,33 @@ pub(crate) async fn try_reoffer(state: &Arc<NetworkState>, device_id: &str) {
     if state.peers.contains_key(device_id) {
         return;
     }
-    // Automatic drop paths only create intents on the deterministic offerer,
-    // so they remain glare-free. A deliberate connect queued during socket
-    // pressure may legitimately be on the lex-higher side; once capacity is
-    // back, the intent must preserve that explicit user action.
-    maybe_reactive_announce(state);
+    // Repeating a directed unanswered offer to a recently seen peer
+    // needs no room-wide nudge (legacy peers echo each one).
+    if !state.retrying_known_peer(device_id) {
+        maybe_reactive_announce(state);
+    }
     ensure_peer_session(state, device_id.to_string(), Role::Offerer).await;
+}
+
+/// Count engine submissions once, independently of relay/LAN fan-out.
+fn queue_offer(
+    state: &NetworkState,
+    device_id: &str,
+    offer_id: String,
+    sdp: String,
+    kind: OfferKind,
+) {
+    if state
+        .signaling_tx
+        .send(SignalingOutbound::Offer {
+            device_id: device_id.to_owned(),
+            offer_id,
+            sdp,
+        })
+        .is_ok()
+    {
+        state.traffic.record_offer(kind);
+    }
 }
 
 /// A relay or LAN exchange can lose the first offer, answer, or trickle frames.
@@ -1110,11 +1128,7 @@ async fn replay_initial_offer(state: &Arc<NetworkState>, device_id: &str) {
         peer.epoch == epoch && peer.state.read().pending_offer_id.as_deref() == Some(&offer_id)
     });
     if still_pending && !state.local_socket_recovery_active() {
-        let _ = state.signaling_tx.send(SignalingOutbound::Offer {
-            device_id: device_id.to_string(),
-            offer_id,
-            sdp,
-        });
+        queue_offer(state, device_id, offer_id, sdp, OfferKind::Replay);
     }
 }
 
@@ -1223,11 +1237,13 @@ pub(crate) async fn service_media_renegotiations(state: &Arc<NetworkState>) {
                                 }),
                             );
                             if let Some(offer_id) = issue_offer_id(&state, &device_id, epoch) {
-                                let _ = state.signaling_tx.send(SignalingOutbound::Offer {
-                                    device_id: device_id.clone(),
+                                queue_offer(
+                                    &state,
+                                    &device_id,
                                     offer_id,
-                                    sdp: desc.sdp,
-                                });
+                                    desc.sdp,
+                                    OfferKind::Media,
+                                );
                                 Ok(())
                             } else {
                                 Err("peer generation changed".to_string())
@@ -1267,6 +1283,7 @@ pub(crate) async fn service_media_renegotiations(state: &Arc<NetworkState>) {
 /// and that no event has resolved, while `due_reconnect_intents` expires the
 /// ones past the reconnecting grace.
 async fn service_reconnect_intents(state: &Arc<NetworkState>) {
+    state.prune_discovery(Instant::now());
     // Nothing to do while we have no interface — a re-offer can't bind a
     // socket, and burning the backoff schedule on no-op retries would leave
     // an intent over-backed-off when we return. The offline→online edge
@@ -1553,11 +1570,7 @@ pub(crate) async fn renegotiate_ice(
                 let Some(offer_id) = issue_offer_id(state, device_id, session_epoch) else {
                     return;
                 };
-                let _ = state.signaling_tx.send(SignalingOutbound::Offer {
-                    device_id: device_id.to_string(),
-                    offer_id,
-                    sdp: desc.sdp,
-                });
+                queue_offer(state, device_id, offer_id, desc.sdp, OfferKind::Restart);
             }
             Ok(Err(e)) => warn!(peer = %device_id, "renegotiate create_offer failed: {e}"),
             Err(_) => warn!(
@@ -1666,6 +1679,7 @@ async fn connect_peer(
             state.register_connect_waiter(device_id, reply);
         }
     }
+    state.allow_reconnect_now(device_id);
     if state.local_socket_recovery_active() || state.peer_is_closing(device_id) {
         // Preserve deliberate dials across the pause. Sticky support dials
         // remain pending indefinitely; ordinary connects retain the existing
@@ -1673,7 +1687,6 @@ async fn connect_peer(
         state.record_reconnect_intent(device_id, sticky);
         return;
     }
-    state.allow_reconnect_now(device_id);
     ensure_peer_session(state, device_id.to_string(), Role::Offerer).await;
     // Nudge presence so the relays are warm and the remote sees us promptly;
     // globally rate-limited, so this can't add signaling load.
@@ -1751,7 +1764,6 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
             // fragment will be checked when the offer is applied.
             previous.retired.cancel();
             let mut discovered = previous.state.write();
-            data.last_presence_at = discovered.last_presence_at;
             data.pending_remote_candidates =
                 std::mem::take(&mut discovered.pending_remote_candidates);
             data.diag.remote_candidates = std::mem::take(&mut discovered.diag.remote_candidates);
@@ -1806,11 +1818,14 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
                 let Some(offer_id) = issue_offer_id(state, &device_id, peer.epoch) else {
                     return;
                 };
-                let _ = state.signaling_tx.send(SignalingOutbound::Offer {
-                    device_id: device_id.clone(),
-                    offer_id,
-                    sdp: desc.sdp,
-                });
+                let kind = if state.has_reconnect_intent(&device_id)
+                    || state.retrying_known_peer(&device_id)
+                {
+                    OfferKind::Recovery
+                } else {
+                    OfferKind::Initial
+                };
+                queue_offer(state, &device_id, offer_id, desc.sdp, kind);
                 if let Some(p) = state.peers.get(&device_id) {
                     p.state.write().last_offer_sent_at = Some(Instant::now());
                 }
@@ -1953,6 +1968,7 @@ async fn apply_remote_sdp(
             let pending = if let Some(peer) = state.peers.get(device_id) {
                 let mut data = peer.state.write();
                 data.remote_description_set = true;
+                state.note_negotiation_progress(device_id);
                 std::mem::take(&mut data.pending_remote_candidates)
             } else {
                 Vec::new()
@@ -2013,7 +2029,7 @@ async fn apply_remote_sdp(
 /// while offline, and it's throttled by `last_offer_sent_at` so a burst of
 /// stale answers collapses to a single offer.
 async fn reoffer_after_failed_answer(state: &Arc<NetworkState>, device_id: &str) {
-    if state.identity.public_id() >= device_id
+    if (state.identity.public_id() >= device_id && !state.is_sticky(device_id))
         || state.is_offline()
         || state.local_socket_recovery_active()
         || state.peer_is_closing(device_id)
@@ -2092,11 +2108,7 @@ async fn reoffer_after_failed_answer(state: &Arc<NetworkState>, device_id: &str)
                 let Some(offer_id) = issue_offer_id(state, device_id, epoch) else {
                     return;
                 };
-                let _ = state.signaling_tx.send(SignalingOutbound::Offer {
-                    device_id: device_id.to_string(),
-                    offer_id,
-                    sdp: desc.sdp,
-                });
+                queue_offer(state, device_id, offer_id, desc.sdp, OfferKind::Recovery);
             }
             Err(e) => warn!(peer = %device_id, "re-offer create_offer failed: {e}"),
         },
@@ -3683,6 +3695,14 @@ async fn drop_peer_inner(
         }
         state.clear_deferred_ice_restart(device_id);
         let session = peer.session.lock().clone();
+        // A Silent answerer has no standing dial just because its ID is
+        // lower. The deliberate caller (or a pin on either side) owns
+        // recovery. Ordinary meshes retain their deterministic ID order.
+        let we_offer = if state.is_silent() {
+            session.as_ref().is_some_and(|s| s.role() == Role::Offerer)
+        } else {
+            state.identity.public_id() < device_id
+        };
         if let Some(session) = session {
             // Release the old socket generation before any replacement can
             // open. This is bounded so a broken WebRTC teardown cannot wedge
@@ -3745,7 +3765,6 @@ async fn drop_peer_inner(
         // repeated failed rebuilds (see `record_reconnect_intent`), so a peer
         // that genuinely went away ages out instead of spinning. Intentional
         // teardown (UserLeft / Denied / AuthFailed) must never be retried.
-        let we_offer = state.identity.public_id() < device_id;
         let sticky = state.is_sticky(device_id);
         // A peer our own signed state has evicted is never reconnected back,
         // whatever the drop reason: the deny-with-proof exchange is a one-shot
@@ -4071,6 +4090,7 @@ mod tests {
         insert_session_less_peer(&state, peer, Some(received));
         set_admission(&state, peer, true, PeerStatus::Active);
         let epoch = state.peers.get(peer).unwrap().epoch;
+        assert!(state.observe_presence(peer, Instant::now()));
         announce(&state, peer).await;
         assert!(out.is_empty());
         handle_signaling_inbound(
@@ -4098,13 +4118,14 @@ mod tests {
         insert_session_less_peer(&state, peer, None);
         let period = Duration::from_millis(myownmesh_signaling::upstream::ANNOUNCE_STEADY_MS);
         let mut now = Instant::now();
+        assert!(state.observe_presence(peer, now));
         for _ in 0..4 {
             now += period + period / 5;
-            assert!(!observe_presence(&state, peer, now));
+            assert!(!state.observe_presence(peer, now));
         }
         now += 2 * period;
-        assert!(observe_presence(&state, peer, now));
-        assert!(!observe_presence(&state, peer, now));
+        assert!(state.observe_presence(peer, now));
+        assert!(!state.observe_presence(peer, now));
     }
 
     #[tokio::test]
@@ -4123,6 +4144,171 @@ mod tests {
         assert!(matches!(out.try_recv(), Ok(SignalingOutbound::Announce)));
     }
 
+    async fn time_out_initial_offer(state: &Arc<NetworkState>, peer: &str) {
+        state
+            .peers
+            .get(peer)
+            .unwrap()
+            .state
+            .write()
+            .session_started_at = Some(
+            Instant::now() - Duration::from_millis(scheduler::DATA_CHANNEL_OPEN_TIMEOUT_MS + 1),
+        );
+        ice_watchdog::poll_all(state).await;
+        assert!(!state.peers.contains_key(peer));
+        assert!(state.unanswered_connect_delayed(peer, Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn unanswered_refresh_does_not_erase_history_or_bypass_recovery() {
+        let state = build_test_state("unanswered-refresh");
+        let mut out = state.take_signaling_outbound_rx().unwrap();
+        let peer = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        announce(&state, peer).await;
+        assert!(matches!(out.try_recv(), Ok(SignalingOutbound::Announce)));
+        assert!(matches!(
+            out.try_recv(),
+            Ok(SignalingOutbound::Offer { .. })
+        ));
+        time_out_initial_offer(&state, peer).await;
+        state.reactive_announce.lock().last_sent = None;
+        for _ in 0..8 {
+            announce(&state, peer).await;
+        }
+        service_reconnect_intents(&state).await;
+        assert!(state.unanswered_connect_delayed(peer, Instant::now()));
+        assert!(!state.peers.contains_key(peer));
+        assert!(
+            out.is_empty(),
+            "no reflected presence or new offers on echoes"
+        );
+        let stats = state.traffic_snapshot().recovery;
+        assert_eq!(stats.discoveries, 1);
+        assert_eq!(stats.initial_offers, 1);
+        assert_eq!(stats.unanswered_timeouts, 1);
+        assert_eq!(stats.recovery_offers, 0);
+
+        // Missing transport and a real discovery departure are different events.
+        handle_signaling_inbound(
+            &state,
+            SignalingInbound::DiscoveryLost {
+                device_id: peer.into(),
+            },
+        )
+        .await;
+        announce(&state, peer).await;
+        assert!(matches!(out.try_recv(), Ok(SignalingOutbound::Announce)));
+        assert!(matches!(
+            out.try_recv(),
+            Ok(SignalingOutbound::Offer { .. })
+        ));
+        assert!(!state.unanswered_connect_delayed(peer, Instant::now()));
+        let stats = state.traffic_snapshot().recovery;
+        assert_eq!(stats.discoveries, 2);
+        assert_eq!(stats.recovery_offers, 1);
+    }
+
+    #[tokio::test]
+    async fn unanswered_support_pin_honors_cooldown_and_explicit_dial() {
+        let state = build_test_state("support-recovery");
+        state.governance_state.write().kind = crate::network_state::NetworkKind::Silent;
+        let peer = "0-pinned";
+        assert!(state.identity.public_id() > peer);
+        announce(&state, peer).await;
+        connect_peer(&state, peer, true, None).await;
+        time_out_initial_offer(&state, peer).await;
+        announce(&state, peer).await;
+        assert!(!state.peers.contains_key(peer));
+        assert!(state.is_sticky(peer));
+        connect_peer(&state, peer, true, None).await;
+        assert!(state
+            .peers
+            .get(peer)
+            .unwrap()
+            .state
+            .read()
+            .pending_offer_id
+            .is_some());
+        assert_eq!(state.config.read().pinned_peers, [peer]);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_support_offers_converge_on_the_lower_id_offer() {
+        let mut low = build_test_state("crossed-a");
+        let mut high = build_test_state("crossed-b");
+        if low.identity.public_id() > high.identity.public_id() {
+            std::mem::swap(&mut low, &mut high);
+        }
+        let low_id = low.identity.public_id();
+        let high_id = high.identity.public_id();
+        let mut from_low = low.take_signaling_outbound_rx().unwrap();
+        let mut from_high = high.take_signaling_outbound_rx().unwrap();
+        for state in [&low, &high] {
+            state.governance_state.write().kind = crate::network_state::NetworkKind::Silent;
+        }
+        // A legacy low-ID answerer may re-offer while the pinned caller is dialing.
+        ensure_peer_session(&low, high_id.into(), Role::Offerer).await;
+        high.add_sticky(low_id);
+        ensure_peer_session(&high, low_id.into(), Role::Offerer).await;
+        let SignalingOutbound::Offer { offer_id, sdp, .. } = from_high.try_recv().unwrap() else {
+            panic!("expected pinned offer");
+        };
+        let low_epoch = low.peers.get(high_id).unwrap().epoch;
+        handle_signaling_inbound(
+            &low,
+            SignalingInbound::Offer {
+                device_id: high_id.into(),
+                offer_id,
+                sdp,
+            },
+        )
+        .await;
+        assert_eq!(low.peers.get(high_id).unwrap().epoch, low_epoch);
+        let SignalingOutbound::Offer { offer_id, sdp, .. } = from_low.try_recv().unwrap() else {
+            panic!("expected competing offer");
+        };
+        handle_signaling_inbound(
+            &high,
+            SignalingInbound::Offer {
+                device_id: low_id.into(),
+                offer_id: offer_id.clone(),
+                sdp,
+            },
+        )
+        .await;
+        let SignalingOutbound::Answer {
+            offer_id: answer_id,
+            sdp,
+            ..
+        } = from_high.try_recv().unwrap()
+        else {
+            panic!("expected higher ID to answer");
+        };
+        assert_eq!(offer_id, answer_id);
+        handle_signaling_inbound(
+            &low,
+            SignalingInbound::Answer {
+                device_id: high_id.into(),
+                offer_id,
+                sdp,
+            },
+        )
+        .await;
+        assert!(
+            low.peers
+                .get(high_id)
+                .unwrap()
+                .state
+                .read()
+                .remote_description_set
+        );
+        assert!(high.is_sticky(low_id));
+        assert!(from_low.is_empty());
+        assert!(from_high.is_empty());
+        low.shutdown().await;
+        high.shutdown().await;
+    }
+
     #[tokio::test]
     async fn known_silent_pin_can_redial_on_a_quiet_refresh() {
         let state = build_test_state("quiet-pinned-wake");
@@ -4131,7 +4317,8 @@ mod tests {
         insert_session_less_peer(&state, peer, None);
         state.add_sticky(peer);
         state.record_reconnect_intent(peer, true);
-        state.back_off_unanswered_connect(peer, Instant::now());
+        assert!(state.observe_presence(peer, Instant::now()));
+        state.back_off_unanswered_connect(peer, Instant::now() - Duration::from_secs(3));
         announce(&state, peer).await;
         assert!(!state.unanswered_connect_delayed(peer, Instant::now()));
         assert!(state.peers.get(peer).unwrap().session.lock().is_some());
@@ -4852,6 +5039,10 @@ mod tests {
             .last_offer_sent_at =
             Some(Instant::now() - Duration::from_millis(scheduler::INITIAL_OFFER_REPLAY_MS));
         replay_initial_offer(&offerer, &to).await;
+        let stats = offerer.traffic_snapshot().recovery;
+        assert_eq!(stats.initial_offers, 1);
+        assert_eq!(stats.replayed_offers, 1);
+        assert_eq!(stats.recovery_offers, 0);
         let SignalingOutbound::Offer { offer_id, sdp, .. } = offers.try_recv().unwrap() else {
             panic!("expected replayed offer");
         };
