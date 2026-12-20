@@ -520,6 +520,8 @@ async fn on_network_change(
 /// not timed — if signaling never returns there is nothing to offer into
 /// anyway, and the moment it does, this fires.
 async fn redial_then_fan_out(state: &Arc<NetworkState>) {
+    // Only an actual interface change or a deliberate refresh enters here.
+    state.local_path_changed();
     let mut connected_rx = state.relay_connected_rx();
     if let Some(rx) = connected_rx.as_mut() {
         rx.borrow_and_update();
@@ -614,6 +616,7 @@ pub(crate) async fn reconnect_peer_in_place(state: &Arc<NetworkState>, device_id
     super::renegotiate_ice(state, device_id, true, "manual-reconnect", None).await;
     // If we'd lost the peer entirely, nudge discovery (and flush any owed
     // offer) so it rebuilds rather than waiting for its own announce schedule.
+    state.allow_reconnect_now(device_id);
     super::try_reoffer(state, device_id).await;
     super::maybe_reactive_announce(state);
 }

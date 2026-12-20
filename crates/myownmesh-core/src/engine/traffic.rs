@@ -103,11 +103,50 @@ pub struct TrafficCounters {
     negotiation_rx: AtomicU64,
     announces_tx: AtomicU64,
     negotiation_tx: AtomicU64,
+    discoveries: AtomicU64,
+    initial_offers: AtomicU64,
+    recovery_offers: AtomicU64,
+    replayed_offers: AtomicU64,
+    restart_offers: AtomicU64,
+    media_offers: AtomicU64,
+    unanswered_timeouts: AtomicU64,
+    activations: AtomicU64,
     reliable_refused: AtomicU64,
     reliable_expired: AtomicU64,
 }
 
+pub(super) enum OfferKind {
+    Initial,
+    Recovery,
+    Replay,
+    Restart,
+    Media,
+}
+
 impl TrafficCounters {
+    pub(super) fn record_discovery(&self) {
+        self.discoveries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_offer(&self, kind: OfferKind) {
+        let counter = match kind {
+            OfferKind::Initial => &self.initial_offers,
+            OfferKind::Recovery => &self.recovery_offers,
+            OfferKind::Replay => &self.replayed_offers,
+            OfferKind::Restart => &self.restart_offers,
+            OfferKind::Media => &self.media_offers,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_unanswered_timeout(&self) {
+        self.unanswered_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_activation(&self) {
+        self.activations.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn record_reliable_refusal(&self) {
         self.reliable_refused.fetch_add(1, Ordering::Relaxed);
     }
@@ -180,6 +219,16 @@ impl TrafficCounters {
             negotiation_rx: self.negotiation_rx.load(Ordering::Relaxed),
             announces_tx: self.announces_tx.load(Ordering::Relaxed),
             negotiation_tx: self.negotiation_tx.load(Ordering::Relaxed),
+            recovery: RecoverySnapshot {
+                discoveries: self.discoveries.load(Ordering::Relaxed),
+                initial_offers: self.initial_offers.load(Ordering::Relaxed),
+                recovery_offers: self.recovery_offers.load(Ordering::Relaxed),
+                replayed_offers: self.replayed_offers.load(Ordering::Relaxed),
+                restart_offers: self.restart_offers.load(Ordering::Relaxed),
+                media_offers: self.media_offers.load(Ordering::Relaxed),
+                unanswered_timeouts: self.unanswered_timeouts.load(Ordering::Relaxed),
+                activations: self.activations.load(Ordering::Relaxed),
+            },
             reliable_pending_bytes: 0,
             reliable_byte_limit: super::reliable::BYTE_LIMIT as u64,
             reliable_refused: self.reliable_refused.load(Ordering::Relaxed),
@@ -195,6 +244,22 @@ impl TrafficCounters {
 pub struct LaneSnapshot {
     pub frames: u64,
     pub bytes: u64,
+}
+
+/// Local lifecycle events. The five outbound offer buckets are disjoint.
+/// An activation is a successful mutual approval on either side of a link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecoverySnapshot {
+    /// First sightings and returns, a subset of announces_rx.
+    pub discoveries: u64,
+    pub initial_offers: u64,
+    pub recovery_offers: u64,
+    pub replayed_offers: u64,
+    pub restart_offers: u64,
+    pub media_offers: u64,
+    pub unanswered_timeouts: u64,
+    pub activations: u64,
 }
 
 /// The status-surface shape — everything an operator (or a topology
@@ -221,6 +286,8 @@ pub struct TrafficSnapshot {
     /// leave) seen / published.
     pub negotiation_rx: u64,
     pub negotiation_tx: u64,
+    #[serde(default)]
+    pub recovery: RecoverySnapshot,
     /// Acked-delivery frames currently queued across all peers.
     pub reliable_pending: u64,
     /// Encoded channel and payload bytes retained across all peer outboxes.
@@ -299,5 +366,11 @@ mod tests {
         assert_eq!(s.announces_rx, 1);
         assert_eq!(s.negotiation_tx, 1);
         assert_eq!(s.relayed_forwarded, 1);
+        let mut legacy = serde_json::to_value(s).unwrap();
+        legacy.as_object_mut().unwrap().remove("recovery");
+        assert_eq!(
+            serde_json::from_value::<TrafficSnapshot>(legacy).unwrap(),
+            s
+        );
     }
 }

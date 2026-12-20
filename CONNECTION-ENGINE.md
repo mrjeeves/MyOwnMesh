@@ -205,6 +205,45 @@ reactive broadcast satisfies it. Wake, handoff and ICE recovery can still
 prompt a broadcast independently. Every refresh continues through pending
 offer replay, liveness checks, topology selection and pinned redial.
 
+Discovery history belongs to the network. Closing a transport leaves the
+last sighting intact. The existing state-watch pass expires idle records
+after two announcement periods once both the retry intent and any
+unanswered cooldown have ended.
+No extra timer or discovery-only connection is needed.
+
+An initial offer can be replayed with the same ID and gathered candidates
+while an answer is outstanding. If the channel times out with neither
+an answer nor remote candidates, new attempts back off for 2, 8, 30, 60,
+then 120 seconds. A refresh neither cancels that delay nor triggers a
+room-wide reply. Directed retries to a recently seen unanswered peer
+also skip the broadcast. The retry supervisor keeps its original grace
+deadline. Expiring an intent stops scheduled retries while the remaining
+cooldown still applies to discovery-driven dials.
+
+A return after a departure or a long gap, an explicit dial, wake or a
+local path change can expedite recovery. Reconnecting the signaling socket
+alone preserves the delay. Applying remote SDP clears the unanswered
+streak. Incoming offers can still be answered during a cooldown.
+
+On Silent networks the deliberate caller or pin holder owns recovery.
+A parked pin that sees the peer during cooldown gets one deferred attempt
+on the existing supervisor pass. Losing discovery cancels that deferred
+attempt. If two initial offers cross, the lower device ID keeps its offer
+and the higher ID answers. This rule excludes working connections, media
+renegotiation and in-place ICE restarts.
+
+### Reading the counters
+
+Each network's `traffic.recovery` snapshot reports `discoveries` (first
+sightings and returns within `announces_rx`), `initial_offers`,
+`recovery_offers`, `replayed_offers`, `restart_offers`, and `media_offers`.
+Each queued offer goes into one bucket before driver fan-out.
+`unanswered_timeouts` counts reclaimed offers with no answer or remote
+candidates. `activations` counts transitions to mutually approved Active
+on this endpoint, including incoming connections. These counters stay
+local. See [relay counters](docs/SERVICES.md) for publications observed
+by the server.
+
 ## Tunables
 
 Live in `crates/myownmesh-core/src/engine/scheduler.rs` as `pub const`s.

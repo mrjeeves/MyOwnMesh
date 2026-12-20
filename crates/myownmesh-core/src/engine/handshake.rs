@@ -535,6 +535,7 @@ pub(super) async fn settle_activation(state: &Arc<NetworkState>, device_id: &str
         (active && !was_active, data.label.clone())
     };
     if became_active {
+        state.traffic.record_activation();
         // Both sides have now approved — the bilateral double handshake is
         // complete and the link is ACTIVE. THIS is the moment a peer
         // becomes a confirmed member, so persist them into the roster

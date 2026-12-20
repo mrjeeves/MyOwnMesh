@@ -49,9 +49,6 @@ pub(crate) use myownmesh_protocol::exchange::Handshake;
 #[derive(Debug, Clone)]
 pub struct PeerStateData {
     pub status: PeerStatus,
-    /// Discovery is independent of authenticated transport activity. A lost
-    /// sighting rearms one reply without making a live session look stale.
-    pub(crate) last_presence_at: Option<Instant>,
     pub tier: ConnectionTier,
     pub(crate) handshake: Handshake,
     /// Features the peer advertised in its `hello` (see
@@ -249,7 +246,6 @@ impl Default for PeerStateData {
     fn default() -> Self {
         Self {
             status: PeerStatus::Sighted,
-            last_presence_at: Some(Instant::now()),
             tier: ConnectionTier::Steady,
             handshake: Handshake::Waiting,
             features: Vec::new(),
