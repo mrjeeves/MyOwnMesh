@@ -214,7 +214,10 @@ pub enum Request {
     /// one JSON-encoded `MeshEvent` (or framing wrapper) per line
     /// until the client closes. Used by the GUI to render live peer
     /// state changes without polling.
-    EventsSubscribe,
+    EventsSubscribe {
+        #[serde(default)]
+        binary_channels: bool,
+    },
 
     /// Subscribe to one network's connection-state transition trace.
     /// Like [`EventsSubscribe`](Request::EventsSubscribe) the
@@ -432,6 +435,16 @@ pub enum Request {
         channel: String,
         peer: String,
         payload: serde_json::Value,
+    },
+    /// A compact JSON line followed by exactly byte_len bytes on the same socket.
+    ChannelSendBytes {
+        network: String,
+        channel: String,
+        peer: String,
+        payload: serde_json::Value,
+        byte_len: usize,
+        #[serde(skip)]
+        data: Vec<u8>,
     },
     /// Send a frame on a typed channel under the acknowledged-delivery
     /// contract: queued until the peer's link is up, retransmitted
@@ -692,22 +705,28 @@ async fn handle_client(stream: LocalSocketStream, state: Arc<ControlState>) -> R
     let reader = BufReader::new(reader);
     let mut lines = reader.lines();
     while let Some(line) = lines.next_line().await? {
-        let request: Request = match serde_json::from_str(&line) {
+        let mut request: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
                 let resp = Response::err(format!("parse: {e}"));
                 let line = serde_json::to_string(&resp)? + "\n";
                 writer.write_all(line.as_bytes()).await?;
-                continue;
+                // A malformed header might be followed by arbitrary body bytes.
+                // Never interpret them as another command.
+                break;
             }
         };
+        if let Request::ChannelSendBytes { byte_len, data, .. } = &mut request {
+            // Buffered read-ahead can already include the body and next header.
+            *data = read_channel_body(lines.get_mut(), *byte_len).await?;
+        }
         // EventsSubscribe converts the connection into a server-
         // push channel: the daemon writes mesh events plus any
         // IPC-routed frames (RpcInbound, ChannelInbound, ...)
         // until the client disconnects. Allocate a ClientId so
         // subsequent RPC/channel-management requests on OTHER
         // command sockets can target this connection.
-        if matches!(request, Request::EventsSubscribe) {
+        if let Request::EventsSubscribe { binary_channels } = request {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let client = state.clients.register(tx);
             let client_id = client.id;
@@ -719,7 +738,7 @@ async fn handle_client(stream: LocalSocketStream, state: Arc<ControlState>) -> R
             }));
             let line = serde_json::to_string(&ack)? + "\n";
             writer.write_all(line.as_bytes()).await?;
-            let result = run_events_stream(&state, &mut writer, rx).await;
+            let result = run_events_stream(&state, &mut writer, rx, binary_channels).await;
             // Clean up the client's claims regardless of how
             // the stream ended.
             state.clients.unregister(client_id);
@@ -956,6 +975,7 @@ async fn dispatch(state: &Arc<ControlState>, req: Request) -> Response {
             // client uses the binary path only when this is true, else the base64
             // video_send/audio_send ops. Absent on daemons that predate it.
             "media_pipes": true,
+            "binary_channels": true,
         })),
         Request::IdentityShow => Response::ok(serde_json::json!({
             "device_id": state.mesh.identity().display_id(),
@@ -1163,7 +1183,7 @@ async fn dispatch(state: &Arc<ControlState>, req: Request) -> Response {
             Response::ok(serde_json::json!({ "status": status, "config": config }))
         }
         Request::ServicesSet { services } => services_set(state, services).await,
-        Request::EventsSubscribe => {
+        Request::EventsSubscribe { .. } => {
             // Handled by `handle_client` before reaching dispatch.
             // If we somehow get here, surface the bug.
             Response::err("events_subscribe must be handled upstream")
@@ -1585,6 +1605,26 @@ async fn dispatch(state: &Arc<ControlState>, req: Request) -> Response {
             }
         }
 
+        Request::ChannelSendBytes {
+            network,
+            channel,
+            peer,
+            payload,
+            data,
+            ..
+        } => {
+            let Some(net) = state.registry.get(&network) else {
+                return Response::err(format!("unknown network: {network}"));
+            };
+            match net
+                .channel::<serde_json::Value>(&channel)
+                .send_bytes(&peer, payload, data)
+                .await
+            {
+                Ok(()) => Response::ok(serde_json::json!({ "sent": true })),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
         Request::ChannelSendReliable {
             network,
             channel,
@@ -2281,6 +2321,42 @@ fn parse_topology(name: &str, hub: Option<&str>) -> std::result::Result<Topology
     }
 }
 
+async fn read_channel_body<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        (1..=myownmesh_core::channels::ChannelBytes::MAX_LEN).contains(&len),
+        "invalid channel byte count"
+    );
+    let mut data = vec![0; len];
+    reader.read_exact(&mut data).await?;
+    Ok(data)
+}
+
+/// JSON-only clients get the original data field. Opted-in readers consume
+/// exactly byte_len bytes after LF, before reading the next event line.
+fn encode_event(mut frame: crate::ipc::ServerOut, binary: bool) -> Result<Vec<u8>> {
+    if let crate::ipc::ServerOut::ChannelInbound { payload, data, .. } = &mut frame {
+        if let Some(body) = data.take() {
+            if binary {
+                let bytes = body.as_slice();
+                let mut header = serde_json::to_value(&frame)?;
+                header["byte_len"] = bytes.len().into();
+                let mut out = Vec::with_capacity(bytes.len() + 256);
+                serde_json::to_writer(&mut out, &header)?;
+                out.push(b'\n');
+                out.extend_from_slice(bytes);
+                return Ok(out);
+            }
+            body.restore(payload);
+        }
+    }
+    let mut out = serde_json::to_vec(&frame)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
 /// Stream events to one connected subscriber. Drains two
 /// sources concurrently:
 ///
@@ -2299,6 +2375,7 @@ async fn run_events_stream<W>(
     state: &Arc<ControlState>,
     writer: &mut W,
     mut client_rx: tokio::sync::mpsc::UnboundedReceiver<crate::ipc::ServerOut>,
+    binary_channels: bool,
 ) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -2319,8 +2396,8 @@ where
                     // shutdown.
                     return Ok(());
                 };
-                let line = serde_json::to_string(&frame)? + "\n";
-                if writer.write_all(line.as_bytes()).await.is_err() {
+                let event = encode_event(frame, binary_channels)?;
+                if writer.write_all(&event).await.is_err() {
                     return Ok(());
                 }
                 if writer.flush().await.is_err() {
@@ -2681,6 +2758,65 @@ mod media_frame_tests {
         for cut in 0..14 + "home".len() + "peer".len() {
             assert!(decode_media_frame(&body[..cut]).is_none(), "short {cut}");
         }
+    }
+
+    #[tokio::test]
+    async fn channel_command_respects_binary_boundary() {
+        let mut input = br#"{"op":"channel_send_bytes","network":"home","channel":"allmystuff/media/v1","peer":"peer","payload":{"data":""},"byte_len":4}
+"#.to_vec();
+        input.extend_from_slice(b"\0\n\xff\r{\"op\":\"status\"}\n");
+        let mut lines = BufReader::new(input.as_slice()).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let Request::ChannelSendBytes { byte_len, .. } = serde_json::from_str(&line).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            read_channel_body(lines.get_mut(), byte_len).await.unwrap(),
+            [0, 10, 255, 13]
+        );
+        assert_eq!(
+            lines.next_line().await.unwrap().unwrap(),
+            r#"{"op":"status"}"#
+        );
+        assert!(read_channel_body(&mut &b"abc"[..], 4).await.is_err());
+        for bad in [0, 65537] {
+            assert!(read_channel_body(&mut &b""[..], bad).await.is_err());
+        }
+    }
+
+    #[test]
+    fn opted_in_and_legacy_event_clients_can_share_a_subscription() {
+        let payload = serde_json::json!({"data":"","seq":3});
+        let raw = vec![0, 10, 255, 13];
+        let data =
+            myownmesh_core::channels::ChannelBytes::from_parts("files", &payload, raw.clone())
+                .unwrap();
+        let frame = crate::ipc::ServerOut::ChannelInbound {
+            network: "home".into(),
+            channel: "files".into(),
+            from: "peer".into(),
+            payload,
+            data: Some(data),
+        };
+        let old: Request = serde_json::from_str(r#"{"op":"events_subscribe"}"#).unwrap();
+        assert!(matches!(
+            old,
+            Request::EventsSubscribe {
+                binary_channels: false
+            }
+        ));
+        let legacy: serde_json::Value =
+            serde_json::from_slice(&encode_event(frame.clone(), false).unwrap()).unwrap();
+        assert_eq!(legacy["payload"]["data"], "AAr/DQ==");
+        assert!(legacy.get("byte_len").is_none());
+        let wire = encode_event(frame, true).unwrap();
+        let end = wire.iter().position(|&b| b == b'\n').unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&wire[..end]).unwrap();
+        assert_eq!(header["kind"], "channel_inbound");
+        assert_eq!(header["byte_len"], raw.len());
+        assert_eq!(header["payload"]["data"], "");
+        assert_eq!(&wire[end + 1..], raw);
     }
 
     /// The `network_connect_peer` op is what a daemon-client embedder sends to

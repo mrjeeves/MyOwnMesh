@@ -11,7 +11,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::trace;
 
-use crate::channels::RawChannelFrame;
+use crate::channels::{ChannelBytes, RawChannelFrame};
 use crate::config::{NetworkConfig, TopologyMode};
 use crate::error::{Error, Result};
 use crate::events::{DiagEntry, DiagLevel, DropReason, MeshEvent, MeshPhase, PhaseEvent};
@@ -264,6 +264,7 @@ pub enum NetworkCmd {
     /// Send a [`crate::protocol::MeshMessage::Channel`] frame to
     /// one peer.
     SendChannelFrame {
+        data: Option<ChannelBytes>,
         peer: String,
         channel: String,
         payload: serde_json::Value,
@@ -1293,8 +1294,19 @@ impl NetworkState {
     /// the matching subscribers. Silently drops when no
     /// subscribers are registered for the named channel.
     pub fn dispatch_channel_frame(&self, name: &str, from: &str, payload: serde_json::Value) {
+        self.dispatch_channel_parts(name, from, payload, None);
+    }
+
+    pub(super) fn dispatch_channel_parts(
+        &self,
+        name: &str,
+        from: &str,
+        payload: serde_json::Value,
+        data: Option<ChannelBytes>,
+    ) {
         if let Some(tx) = self.channel_subscribers.get(name) {
             let frame = RawChannelFrame {
+                data,
                 from: from.to_string(),
                 payload,
             };
@@ -1426,9 +1438,20 @@ impl NetworkState {
         channel: &str,
         payload: serde_json::Value,
     ) -> Result<()> {
+        self.send_channel_parts(peer, channel, payload, None).await
+    }
+
+    pub(crate) async fn send_channel_parts(
+        &self,
+        peer: &str,
+        channel: &str,
+        payload: serde_json::Value,
+        data: Option<ChannelBytes>,
+    ) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(NetworkCmd::SendChannelFrame {
+                data,
                 peer: peer.to_string(),
                 channel: channel.to_string(),
                 payload,

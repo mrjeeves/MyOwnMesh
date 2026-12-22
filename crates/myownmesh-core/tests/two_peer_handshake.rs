@@ -112,6 +112,37 @@ async fn two_peers_handshake_and_exchange_channel_message() {
     assert_eq!(msg.from, alice_id.public_id());
     assert_eq!(msg.body, "hello from alice");
 
+    // File metadata, arbitrary binary bytes and EOF use the same stream in
+    // both directions. A typed subscriber still sees the legacy JSON body.
+    let a = Channel::<serde_json::Value>::new("bulk".into(), alice_state.clone());
+    let b = Channel::<serde_json::Value>::new("bulk".into(), bob_state.clone());
+    for (tx, rx, id) in [(&a, &b, bob_id.public_id()), (&b, &a, alice_id.public_id())] {
+        let mut raw = rx.subscribe();
+        let mut typed = rx.subscribe();
+        let data: Vec<u8> = (0..=255).cycle().take(40 * 1024).collect();
+        tx.send_to(id, &serde_json::json!({"seq":0})).await.unwrap();
+        tx.send_bytes(id, serde_json::json!({"seq":1,"data":""}), data.clone())
+            .await
+            .unwrap();
+        tx.send_to(id, &serde_json::json!({"seq":2})).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for i in 0..3 {
+                let msg = raw.recv_raw().await.unwrap();
+                let legacy = typed.recv().await.unwrap().unwrap();
+                assert_eq!(msg.payload["seq"], i);
+                assert_eq!(legacy.body["seq"], i);
+                if i == 1 {
+                    assert_eq!(msg.data.unwrap().as_slice(), data);
+                    assert_eq!(legacy.body["data"], data_encoding::BASE64.encode(&data));
+                } else {
+                    assert!(msg.data.is_none());
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     // Exercise the SCTP limit on the real ordered channel. A legal mesh
     // frame can span many RTC messages, including the length and TLS overhead.
     for bytes in [40 * 1024, 65_535, 65_536, 256 * 1024] {

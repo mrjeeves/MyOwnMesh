@@ -163,25 +163,28 @@ where
     /// been torn down (network closed). Surfaces deserialization
     /// failures as `Err`.
     pub async fn recv(&mut self) -> Option<Result<ChannelMessage<T>, ChannelError>> {
+        let frame = self.recv_raw().await?;
+        let mut payload = frame.payload;
+        if let Some(data) = frame.data {
+            data.restore(&mut payload);
+        }
+        Some(
+            serde_json::from_value(payload)
+                .map(|body| ChannelMessage {
+                    from: frame.from,
+                    body,
+                })
+                .map_err(ChannelError::Serialize),
+        )
+    }
+
+    /// Read the same ordered subscription without expanding binary data for JSON.
+    pub async fn recv_raw(&mut self) -> Option<RawChannelFrame> {
         loop {
             match self.rx.recv().await {
-                Ok(frame) => {
-                    let body = match serde_json::from_value::<T>(frame.payload) {
-                        Ok(v) => v,
-                        Err(e) => return Some(Err(ChannelError::Serialize(e))),
-                    };
-                    return Some(Ok(ChannelMessage {
-                        from: frame.from,
-                        body,
-                    }));
-                }
+                Ok(frame) => return Some(frame),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Skip the gap and keep going. Embedders that
-                    // need explicit lag visibility can observe
-                    // `MeshEvent::Diag` for the matching warning.
-                    continue;
-                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             }
         }
     }
@@ -194,5 +197,57 @@ where
 #[derive(Clone, Debug)]
 pub struct RawChannelFrame {
     pub from: DeviceId,
+    pub data: Option<ChannelBytes>,
     pub payload: serde_json::Value,
+}
+
+/// One bounded, opaque replacement for a channel payload's top-level
+/// base64 "data" string. Clones share the buffer across subscribers.
+#[derive(Debug, Clone)]
+pub struct ChannelBytes(pub(crate) bytes::Bytes);
+
+impl ChannelBytes {
+    pub const MAX_LEN: usize = 64 * 1024;
+
+    /// Pair a nonempty body with an explicit, empty data placeholder.
+    pub fn from_parts(
+        channel: &str,
+        header: &serde_json::Value,
+        data: impl Into<bytes::Bytes>,
+    ) -> Option<Self> {
+        let bytes = data.into();
+        Self::valid(channel, header, bytes.len()).then_some(Self(bytes))
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Compatibility path for JSON subscribers, previous daemons and routed hops.
+    pub fn restore(&self, payload: &mut serde_json::Value) {
+        payload["data"] = data_encoding::BASE64.encode(&self.0).into();
+    }
+
+    pub(crate) fn valid(channel: &str, payload: &serde_json::Value, len: usize) -> bool {
+        (1..=Self::MAX_LEN).contains(&len)
+            && channel != crate::services::relay::RELAY_CHANNEL
+            && payload.get("data").and_then(|v| v.as_str()) == Some("")
+    }
+}
+
+impl Channel<serde_json::Value> {
+    /// The same semantics as send_to with a detached, nonempty data field.
+    pub async fn send_bytes(
+        &self,
+        peer: &str,
+        header: serde_json::Value,
+        data: Vec<u8>,
+    ) -> Result<(), ChannelError> {
+        let data = ChannelBytes::from_parts(&self.name, &header, data)
+            .ok_or_else(|| ChannelError::Transport("invalid channel byte attachment".into()))?;
+        self.network
+            .send_channel_parts(peer, &self.name, header, Some(data))
+            .await
+            .map_err(|e| ChannelError::Transport(e.to_string()))
+    }
 }

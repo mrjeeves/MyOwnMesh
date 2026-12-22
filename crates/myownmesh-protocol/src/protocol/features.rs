@@ -48,6 +48,8 @@ impl Feature {
     /// but unacknowledged) against peers that don't advertise this.
     /// See the engine's `reliable` module.
     pub const RELIABLE_CHANNELS: &'static str = "reliable_channels_v1";
+    /// Direct typed channels may carry a raw data field after their header.
+    pub const CHANNEL_BYTES: &'static str = "channel_bytes_v1";
 }
 
 /// The set of features this build advertises to peers. Embedders
@@ -61,6 +63,7 @@ pub const ADVERTISED_FEATURES: &[&str] = &[
     Feature::CAPABILITIES_UPDATE,
     Feature::NETWORK_STATE_V1,
     Feature::RELIABLE_CHANNELS,
+    Feature::CHANNEL_BYTES,
 ];
 
 /// Test whether a peer's advertised feature list contains `feature`.

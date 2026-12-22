@@ -18,6 +18,7 @@
 //! and are documented in `CONNECTION-ENGINE.md`. Do not relax them
 //! without understanding the corresponding field-discovered bug.
 
+mod channel_bytes;
 pub mod conn_trace;
 pub mod connection;
 pub mod governance;
@@ -340,9 +341,10 @@ async fn handle_command(state: &Arc<NetworkState>, cmd: NetworkCmd) -> bool {
             peer,
             channel,
             payload,
+            data,
             reply,
         } => {
-            let result = send_channel_frame(state, &peer, &channel, payload).await;
+            let result = send_channel_frame(state, &peer, &channel, payload, data).await;
             let _ = reply.send(result);
         }
         NetworkCmd::BroadcastChannelFrame {
@@ -2850,7 +2852,7 @@ async fn dispatch_inbound_frame(
         );
         return;
     }
-    let msg: MeshMessage = match serde_json::from_slice(&bytes) {
+    let (msg, attachment) = match channel_bytes::decode(&bytes) {
         Ok(m) => m,
         Err(e) => {
             warn!(peer = %device_id, "discarding undeserializable frame: {e}");
@@ -2875,6 +2877,7 @@ async fn dispatch_inbound_frame(
     if let Some(peer) = state.peers.get(device_id) {
         let mut data = peer.state.write();
         if data.handshake == connection::Handshake::Closing
+            || (attachment.is_some() && !channel_bytes::supported(&data.features))
             || (hybrid && is_bootstrap_frame(&msg))
             || (!hybrid
                 && matches!(
@@ -2942,7 +2945,7 @@ async fn dispatch_inbound_frame(
         MeshMessage::RpcStreamChunk(c) => on_rpc_stream_chunk(state, device_id, c).await,
         MeshMessage::RpcStreamEnd(e) => on_rpc_stream_end(state, device_id, e).await,
         MeshMessage::Channel { channel, payload } => {
-            on_channel_frame(state, device_id, channel, payload).await
+            on_channel_frame(state, device_id, channel, payload, attachment).await
         }
         MeshMessage::ChannelSeq {
             stream,
@@ -3224,6 +3227,7 @@ async fn on_channel_frame(
     device_id: &str,
     channel: String,
     payload: serde_json::Value,
+    attachment: Option<crate::channels::ChannelBytes>,
 ) {
     // Routed envelopes ride the reserved relay channel; the router
     // consumes the wrapper-shaped ones (delivering / forwarding across
@@ -3234,7 +3238,7 @@ async fn on_channel_frame(
     {
         return;
     }
-    state.dispatch_channel_frame(&channel, device_id, payload);
+    state.dispatch_channel_parts(&channel, device_id, payload, attachment);
 }
 
 /// Gate every outbound frame at the same session boundary as inbound delivery.
@@ -3265,22 +3269,33 @@ async fn send_on_epoch(
     msg: &MeshMessage,
     expected_epoch: Option<u64>,
 ) -> Result<()> {
-    let (session, epoch) = {
+    send_frame(state, device_id, msg, expected_epoch, None).await
+}
+
+async fn send_frame(
+    state: &Arc<NetworkState>,
+    device_id: &str,
+    msg: &MeshMessage,
+    expected_epoch: Option<u64>,
+    attachment: Option<&crate::channels::ChannelBytes>,
+) -> Result<()> {
+    let (session, epoch, binary) = {
         let Some(peer) = state.peers.get(device_id) else {
             return Err(Error::Network(format!("peer not found: {device_id}")));
         };
-        if expected_epoch.is_some_and(|expected| expected != peer.epoch)
-            || !can_send(&peer.state.read(), msg)
-        {
+        let guard = peer.state.read();
+        if expected_epoch.is_some_and(|expected| expected != peer.epoch) || !can_send(&guard, msg) {
             return Err(Error::Network(format!(
                 "peer not found in admitted set: {device_id}"
             )));
         }
+        let binary = attachment.is_some() && channel_bytes::supported(&guard.features);
+        drop(guard);
         let session = peer.session.lock().clone();
-        (session, peer.epoch)
+        (session, peer.epoch, binary)
     };
     let session = session.ok_or_else(|| Error::Transport("session not yet established".into()))?;
-    let serialized = serde_json::to_vec(msg).map_err(Error::Serde)?;
+    let serialized = channel_bytes::encode(msg, attachment, binary)?;
     // Count serialized mesh bytes in both directions. TLS overhead belongs
     // to the transport, just like SCTP and DTLS overhead.
     let n = serialized.len();
@@ -3316,39 +3331,25 @@ async fn send_channel_frame(
     peer: &str,
     channel: &str,
     payload: serde_json::Value,
+    data: Option<crate::channels::ChannelBytes>,
 ) -> Result<()> {
-    // Only a shaped topology can ever route around a missing link, so
-    // only a shaped topology pays for keeping a copy. On full mesh the
-    // payload moves — this is the hot path for MJPEG / PCM / file
-    // chunks, and a per-frame clone of a 100 KB frame is real money.
-    let shaped = state.topology_impl.read().prunes();
-    if !shaped {
-        return send_to_peer(
-            state,
-            peer,
-            &MeshMessage::Channel {
-                channel: channel.to_string(),
-                payload,
-            },
-        )
-        .await;
-    }
-    let direct = send_to_peer(
-        state,
-        peer,
-        &MeshMessage::Channel {
-            channel: channel.to_string(),
-            payload: payload.clone(),
-        },
-    )
-    .await;
-    match direct {
-        Ok(()) => Ok(()),
-        // Under a shaped topology "no direct link" is the normal state
-        // for most pairs — hand the frame to the shape's forwarders
-        // instead of surfacing an error the caller can't act on.
+    let msg = MeshMessage::Channel {
+        channel: channel.to_string(),
+        payload,
+    };
+    match send_frame(state, peer, &msg, None, data.as_ref()).await {
         Err(e @ Error::FrameTooLarge { .. }) => Err(e),
-        Err(_) => routing::send_routed(state, peer, channel, &payload).await,
+        Err(_) if state.topology_impl.read().prunes() => {
+            // A forwarder cannot negotiate the final recipient's capabilities.
+            let MeshMessage::Channel { mut payload, .. } = msg else {
+                unreachable!()
+            };
+            if let Some(data) = data {
+                data.restore(&mut payload);
+            }
+            routing::send_routed(state, peer, channel, &payload).await
+        }
+        result => result,
     }
 }
 

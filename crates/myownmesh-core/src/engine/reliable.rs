@@ -328,7 +328,7 @@ pub(crate) async fn on_channel_seq(
         }
     };
     if deliver {
-        super::on_channel_frame(state, peer, channel, payload).await;
+        super::on_channel_frame(state, peer, channel, payload, None).await;
     }
     // Ack our high-water mark either way — a duplicate usually means
     // our previous ack was lost, and re-acking is what stops the

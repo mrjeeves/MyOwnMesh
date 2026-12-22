@@ -27,7 +27,7 @@
 use myownmesh_core::JoinedNetwork;
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::clients::{ClientRegistry, HandlerMode, PendingInbound};
 use super::wire::ServerOut;
@@ -172,7 +172,7 @@ pub fn spawn_channel_pump(
                 );
                 break;
             }
-            let Some(next) = sub.recv().await else {
+            let Some(msg) = sub.recv_raw().await else {
                 debug!(
                     network = %key.0,
                     channel = %key.1,
@@ -180,26 +180,16 @@ pub fn spawn_channel_pump(
                 );
                 break;
             };
-            match next {
-                Ok(msg) => {
-                    let frame = ServerOut::ChannelInbound {
-                        network: key.0.clone(),
-                        from: msg.from,
-                        channel: key.1.clone(),
-                        payload: msg.body,
-                    };
-                    for client_id in subscribers {
-                        if let Some(client) = registry.client(client_id) {
-                            client.send(frame.clone());
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        network = %key.0,
-                        channel = %key.1,
-                        "channel deserialize error: {e}"
-                    );
+            let frame = ServerOut::ChannelInbound {
+                network: key.0.clone(),
+                from: msg.from,
+                channel: key.1.clone(),
+                payload: msg.payload,
+                data: msg.data,
+            };
+            for client_id in subscribers {
+                if let Some(client) = registry.client(client_id) {
+                    client.send(frame.clone());
                 }
             }
         }
@@ -858,6 +848,7 @@ mod tests {
                     from: msg.from,
                     channel: key_for_pump.1.clone(),
                     payload: msg.body,
+                    data: None,
                 };
                 for cid in subscribers {
                     if let Some(c) = registry_for_pump.client(cid) {
@@ -888,6 +879,7 @@ mod tests {
                 from,
                 channel,
                 payload,
+                data: None,
             } => {
                 assert_eq!(network, net_key);
                 assert_eq!(channel, chan_key);
