@@ -167,7 +167,7 @@ pub(crate) async fn on_relay_frame(state: &Arc<NetworkState>, from: &str, payloa
     if for_me {
         // Deliver with the origin as the sender — the application sees
         // who actually said it, not which hub carried it.
-        super::on_channel_frame(state, &origin, w.channel.clone(), w.body.clone()).await;
+        super::on_channel_frame(state, &origin, w.channel.clone(), w.body.clone(), None).await;
     }
     if !broadcast && env.dst == me {
         return true;

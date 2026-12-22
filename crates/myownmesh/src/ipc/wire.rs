@@ -67,6 +67,8 @@ pub enum ServerOut {
         from: String,
         channel: String,
         payload: Value,
+        #[serde(skip)]
+        data: Option<myownmesh_core::channels::ChannelBytes>,
     },
     /// One assembled video access unit from a peer's track lane,
     /// for a client that called `video_subscribe` on the network.
