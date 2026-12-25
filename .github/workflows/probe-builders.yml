@@ -16,7 +16,29 @@ jobs:
     runs-on: [self-hosted, "${{ matrix.label }}"]
     timeout-minutes: 1
     steps:
-      - shell: bash
+      # Windows and both WSL runners share the same commit limit. A
+      # successful ping alone cannot tell whether a full build will fit.
+      - name: Check shared host capacity
+        if: runner.os == 'Windows'
+        id: capacity
+        shell: pwsh
+        run: |
+          try {
+            $freeKiB = (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5 -ErrorAction Stop).FreeVirtualMemory
+            # Reserve 4 GiB per concurrent compiler across the four AMS
+            # and two MoM workers. Physical RAM alone misses commit pressure.
+            if ($freeKiB -ge (24GB / 1KB)) {
+              "ready=true" >> $env:GITHUB_OUTPUT
+            } else {
+              Write-Output "::notice::Low commit headroom. Use hosted Windows and Linux builders."
+            }
+          } catch {
+            Write-Output "::notice::Cannot measure commit headroom. Use hosted Windows and Linux builders."
+          }
+      # The selector reads this step's successful conclusion on Windows.
+      - name: Confirm builder readiness
+        if: runner.os != 'Windows' || steps.capacity.outputs.ready == 'true'
+        shell: bash
         run: |
           # Both Mac targets share this runner. Check translation before
           # assigning Intel test executables to an Apple Silicon host.
