@@ -2,6 +2,7 @@
 //! subscriptions and socket lifecycle. One session per joined venue.
 use crate::{
     event::{self, NostrEvent, NostrIdentity, SIGNALING_EPHEMERAL_KIND, SIGNALING_EVENT_KIND},
+    locality::{public_endpoints, EndpointPolicy, Scope},
     room::derive_room_handle,
     signaling::{SignalingEnvelope, SignalingMessage, SIG_CAP_PTAG},
     TRYSTERO_APP_ID,
@@ -14,6 +15,7 @@ pub struct Venue {
     device: String,
     identity: NostrIdentity,
     seen: VecDeque<String>,
+    endpoints: EndpointPolicy,
 }
 
 impl Venue {
@@ -23,6 +25,7 @@ impl Venue {
             device,
             identity: NostrIdentity::generate(),
             seen: VecDeque::new(),
+            endpoints: EndpointPolicy::default(),
         }
     }
 
@@ -61,6 +64,12 @@ impl Venue {
             _ if to.is_none() => return None,
             _ => {}
         }
+        if to
+            .as_deref()
+            .is_some_and(|peer| self.endpoints.remote(peer, now))
+        {
+            msg = public_endpoints(msg)?;
+        }
         let envelope = SignalingEnvelope {
             from: self.device.clone(),
             to,
@@ -79,7 +88,14 @@ impl Venue {
         if raw.len() > 65536 {
             return None;
         }
-        let (ty, sub, event): (String, String, NostrEvent) = serde_json::from_str(raw).ok()?;
+        #[derive(serde::Deserialize)]
+        struct Delivery {
+            #[serde(flatten)]
+            event: NostrEvent,
+            mom_scope: Option<serde_json::Value>,
+        }
+        let (ty, sub, Delivery { event, mom_scope }): (String, String, Delivery) =
+            serde_json::from_str(raw).ok()?;
         if ty != "EVENT"
             || event.pubkey == self.identity.pubkey_hex()
             || event.created_at.abs_diff(now) > 120
@@ -87,7 +103,6 @@ impl Venue {
                 .tags
                 .iter()
                 .any(|tag| tag.first().is_some_and(|t| t == "r") && tag.get(1) == Some(&self.room))
-            || self.seen.contains(&event.id)
         {
             return None;
         }
@@ -103,6 +118,15 @@ impl Venue {
             || !msg.addressed_to(&self.device)
             || !event.verify()
         {
+            return None;
+        }
+        // A generic relay can win the race. Consume a later route hint
+        // without delivering the signed negotiation a second time.
+        if let Some(scope) = mom_scope.and_then(|v| serde_json::from_value::<Scope>(v).ok()) {
+            self.endpoints
+                .observe(&msg.from, scope, event.created_at, now);
+        }
+        if self.seen.contains(&event.id) {
             return None;
         }
         if self.seen.len() >= 256 {

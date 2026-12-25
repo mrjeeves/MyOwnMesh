@@ -65,6 +65,119 @@ async fn connect_forwarded(
 }
 
 #[tokio::test]
+async fn browser_venue_discovers_nearby_first_and_signs_public_routes_for_remote_peers() {
+    use myownmesh_protocol::{event::NostrEvent, signaling::SignalingMessage::*, venue::Venue};
+    use myownmesh_signaling::nostr::event::now_secs;
+    let relay = SignalingServer::start("127.0.0.1", 0, Limits::default())
+        .await
+        .unwrap();
+    let url = format!("ws://{}", relay.local_addr());
+    let now = now_secs();
+    let mut viewer = Venue::new("studio", "viewer".into());
+    let mut web = connect_forwarded(&url, "203.0.113.42").await;
+    let mut members = vec![];
+    for (room, peer, ip) in [
+        ("studio", "far", "198.51.100.2"),
+        ("other", "hidden", "203.0.113.42"),
+        ("studio", "near", "203.0.113.42"),
+    ] {
+        let venue = Venue::new(room, peer.into());
+        let mut ws = connect_forwarded(&url, ip).await;
+        let raw = venue
+            .publish(
+                None,
+                Announce {
+                    peer_id: peer.into(),
+                    caps: vec![],
+                },
+                now,
+            )
+            .unwrap();
+        ws.send(Message::Text(raw)).await.unwrap();
+        assert_eq!(parse(&next_text(&mut ws).await)[2], true);
+        members.push((venue, ws));
+    }
+    for sub in viewer.subscriptions(now, false) {
+        web.send(Message::Text(sub)).await.unwrap();
+    }
+    for (peer, scope) in [("near", "nearby"), ("far", "remote")] {
+        let frame = next_text(&mut web).await;
+        assert_eq!(parse(&frame)[2]["mom_scope"], scope);
+        assert!(!frame.contains("203.0.113.") && !frame.contains("198.51.100."));
+        assert_eq!(viewer.receive(&frame, now).unwrap().from, peer);
+    }
+    for _ in 0..2 {
+        assert_eq!(parse(&next_text(&mut web).await)[0], "EOSE");
+    }
+
+    let lan = "candidate:1 1 udp 20 192.168.7.8 5555 typ host";
+    let candidate = || Candidate {
+        peer_id: "viewer".into(),
+        candidate: lan.into(),
+        sdp_mid: None,
+        sdp_mline_index: None,
+        username_fragment: None,
+    };
+    assert!(viewer
+        .publish(Some("far".into()), candidate(), now)
+        .is_none());
+    assert!(viewer
+        .publish(Some("near".into()), candidate(), now)
+        .is_some());
+    // An unmodified Nostr relay supplies no hint. Preserve ordinary ICE.
+    let legacy = Venue::new("studio", "viewer".into());
+    assert!(legacy
+        .publish(Some("far".into()), candidate(), now)
+        .is_some());
+    let public = "candidate:2 1 udp 10 192.0.2.6 6000 typ relay";
+    for (peer, include_lan) in [("near", true), ("far", false)] {
+        let raw = viewer
+            .publish(
+                Some(peer.into()),
+                Offer {
+                    peer_id: "viewer".into(),
+                    offer_id: "same-offer".into(),
+                    sdp: format!("v=0\r\na={lan}\r\na={public}\r\n"),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(raw.contains(lan), include_lan);
+        assert!(raw.contains(public));
+        let ev: NostrEvent = serde_json::from_value(parse(&raw)[1].clone()).unwrap();
+        assert!(ev.verify());
+    }
+    // Exercise live delivery (including an early/legacy private candidate).
+    // The browser listens only for negotiation, with no local announcement.
+    for (index, peer) in [(0, "far"), (2, "near")] {
+        let (venue, socket) = &mut members[index];
+        let raw = venue
+            .publish(
+                Some("viewer".into()),
+                Candidate {
+                    peer_id: peer.into(),
+                    candidate: lan.into(),
+                    sdp_mid: None,
+                    sdp_mline_index: None,
+                    username_fragment: None,
+                },
+                now,
+            )
+            .unwrap();
+        let mut frame = parse(&raw);
+        frame[1]["mom_scope"] = json!("remote");
+        socket
+            .send(Message::Text(json!(frame).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(parse(&next_text(socket).await)[2], true);
+    }
+    let raw = next_text(&mut web).await;
+    assert_eq!(parse(&raw)[2]["mom_scope"], "nearby");
+    assert_eq!(viewer.receive(&raw, now).unwrap().from, "near");
+}
+
+#[tokio::test]
 async fn loopback_proxy_limit_counts_forwarded_clients_independently() {
     let limits = Limits {
         max_connections_per_ip: 1,

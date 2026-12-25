@@ -124,6 +124,12 @@ topology and recovery rules across native and WebAssembly clients. A browser hos
 provides WebSockets, WebRTC, clocks and storage. Enable `nostr` and `browser-tls`
 for the signaling codec and hybrid data channel.
 
+Use the same `Venue` for a room's subscriptions, received events and outbound
+messages. With a compatible [self-hosted venue](docs/SERVICES.md), native
+and browser clients can [discover nearby peers first](docs/PROTOCOL.md#nearby-discovery-and-endpoint-selection)
+and omit private ICE addresses for peers on different public networks.
+Ordinary Nostr relays still work without this extension.
+
 ## Platforms
 
 | Build | Supported targets |
