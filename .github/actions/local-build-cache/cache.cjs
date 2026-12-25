@@ -19,8 +19,8 @@ if (!saving) {
   fs.appendFileSync(GITHUB_ENV, 'npm_config_prefer_offline=true\n');
   // A busy Windows workstation can have plenty of physical RAM left but
   // too little commit space for parallel rustc processes. Scope this to
-  // this job. Respect an operator override and leave release builds alone.
-  if (process.platform === 'win32' && scope === 'ci' && workspaces[job].length && !process.env.CARGO_BUILD_JOBS) {
+  // this job. Only lower the worker count. Leave release builds alone.
+  if (process.platform === 'win32' && scope === 'ci' && workspaces[job].length) {
     const shell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const probe = require('node:child_process').spawnSync(shell, [
       '-NoProfile', '-NonInteractive', '-Command', '(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory',
@@ -28,7 +28,9 @@ if (!saving) {
     // Win32_OperatingSystem reports KiB. Fall back to one worker if the
     // system cannot even launch a probe during memory pressure.
     const freeKiB = probe.status === 0 ? Number(probe.stdout.trim()) : 0;
-    if (!Number.isFinite(freeKiB) || freeKiB < 8 * 1024 ** 2) {
+    // Check the ceiling even on runners with a preconfigured worker
+    // count. Leave room for overlapping node and desktop builds.
+    if (!Number.isFinite(freeKiB) || freeKiB < 12 * 1024 ** 2) {
       fs.appendFileSync(GITHUB_ENV, 'CARGO_BUILD_JOBS=1\n');
       console.log('Windows commit headroom low or unavailable. Building one Cargo job at a time.');
     }
