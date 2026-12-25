@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::socket::Subscription;
+use myownmesh_protocol::locality::{public_endpoints, EndpointPolicy, Scope};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -187,6 +188,7 @@ pub fn start(
         )),
         outbound_replay: Mutex::new(std::collections::VecDeque::new()),
         room_caps: Mutex::new(std::collections::HashMap::new()),
+        endpoints: Mutex::new(EndpointPolicy::default()),
         compat_directed,
         announce: config.announce,
     });
@@ -311,6 +313,7 @@ impl Drop for NostrDriverHandle {
 }
 
 struct DriverShared {
+    endpoints: Mutex<EndpointPolicy>,
     identity: NostrIdentity,
     room_handle: String,
     device_id: String,
@@ -1027,6 +1030,35 @@ fn handle_inbound_frame(
             if event.pubkey == shared.identity.pubkey_hex() {
                 return Ok(());
             }
+            let envelope: SignalingEnvelope =
+                serde_json::from_str(&event.content).map_err(|e| e.to_string())?;
+            if !envelope.addressed_to(&shared.device_id) || envelope.from == shared.device_id {
+                return Ok(());
+            }
+            // Another venue may have delivered the same event first. Its
+            // ID suppresses duplicate negotiations, not routing observations.
+            if let Some(scope) = event_value
+                .get("mom_scope")
+                .and_then(|v| serde_json::from_value::<Scope>(v.clone()).ok())
+            {
+                if matches!(
+                    (&envelope.msg, event.kind),
+                    (SignalingMessage::Announce { .. }, SIGNALING_EVENT_KIND)
+                        | (
+                            SignalingMessage::Offer { .. }
+                                | SignalingMessage::Answer { .. }
+                                | SignalingMessage::Candidate { .. },
+                            SIGNALING_EPHEMERAL_KIND
+                        )
+                ) {
+                    shared.endpoints.lock().observe(
+                        &envelope.from,
+                        scope,
+                        event.created_at,
+                        now_secs(),
+                    );
+                }
+            }
             // Cross-relay dedup. The same Nostr event (same sha256
             // `id`) gets delivered by every relay that has it — with
             // `signaling.redundancy` typically 4-5, that's a 4-5×
@@ -1052,20 +1084,6 @@ fn handle_inbound_frame(
                 }
                 seen.push_back(event.id.clone());
             }
-            // Pull our envelope out of the content.
-            let envelope: SignalingEnvelope =
-                serde_json::from_str(&event.content).map_err(|e| e.to_string())?;
-
-            // The signed transport envelope and its embedded payload must name
-            // the same sender. Presence/departure are broadcasts; negotiation
-            // is always explicitly addressed. Accepting an undirected Offer or
-            // an embedded peer_id from another device creates ambiguous peer-map
-            // keys and lets one event mutate another peer's session.
-            if !envelope.addressed_to(&shared.device_id) {
-                trace!(relay = %short(url), "invalid signaling sender or recipient dropped");
-                return Ok(());
-            }
-
             // Enforce the presence/negotiation kind split on receive.
             // This is the receive-side half of the replay fix: a
             // stored-kind event can be replayed from history, so we
@@ -1259,6 +1277,14 @@ async fn run_outbound_pump(shared: Arc<DriverShared>, cancel: Arc<std::sync::ato
             // "directed to me" so the relay stops fanning every pairwise
             // negotiation to the whole room. See `SIG_CAP_PTAG`.
             NostrOutbound::DirectedToPeer { to, msg } => {
+                let msg = if shared.endpoints.lock().remote(&to, now_secs()) {
+                    let Some(filtered) = public_endpoints(msg) else {
+                        continue;
+                    };
+                    filtered
+                } else {
+                    msg
+                };
                 let envelope = SignalingEnvelope {
                     from: shared.device_id.clone(),
                     to: Some(to.clone()),
@@ -1511,9 +1537,84 @@ mod tests {
             )),
             outbound_replay: Mutex::new(std::collections::VecDeque::new()),
             room_caps: Mutex::new(std::collections::HashMap::new()),
+            endpoints: Mutex::new(EndpointPolicy::default()),
             compat_directed: Arc::new(watch::channel(true).0),
             announce: true,
         })
+    }
+
+    #[tokio::test]
+    async fn second_venue_can_narrow_native_publication_without_a_second_dial() {
+        let shared = fixture_shared();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let peer = SignalingEnvelope {
+            from: "phone".into(),
+            to: None,
+            msg: SignalingMessage::Announce {
+                peer_id: "phone".into(),
+                caps: vec![],
+            },
+        };
+        let ev = sign_envelope(
+            &NostrIdentity::generate(),
+            &shared.room_handle,
+            &peer,
+            now_secs(),
+        );
+        let mut frame = serde_json::json!(["EVENT", "test", ev]);
+        let feed = |frame: &Value| {
+            handle_inbound_frame("ws://localhost", &frame.to_string(), &shared, &tx).unwrap()
+        };
+        let mut forged = frame.clone();
+        forged[2]["mom_scope"] = serde_json::json!("remote");
+        forged[2]["sig"] = serde_json::json!("invalid");
+        feed(&forged);
+        assert!(!shared.endpoints.lock().remote("phone", now_secs()));
+        feed(&frame);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NostrInbound::PeerAnnounced { .. })
+        ));
+        frame[2]["mom_scope"] = serde_json::json!("remote");
+        feed(&frame);
+        assert!(rx.try_recv().is_err());
+
+        let (out, inbound) = mpsc::unbounded_channel();
+        *shared.outbound.lock().await = Some(inbound);
+        let mut published = shared.publish_tx.subscribe();
+        let private = "candidate:1 1 udp 5 10.0.0.10 5000 typ host";
+        for to in ["phone", "legacy"] {
+            out.send(NostrOutbound::DirectedToPeer {
+                to: to.into(),
+                msg: SignalingMessage::Candidate {
+                    peer_id: shared.device_id.clone(),
+                    candidate: private.into(),
+                    sdp_mid: None,
+                    sdp_mline_index: None,
+                    username_fragment: None,
+                },
+            })
+            .unwrap();
+            out.send(NostrOutbound::DirectedToPeer {
+                to: to.into(),
+                msg: SignalingMessage::Answer {
+                    peer_id: shared.device_id.clone(),
+                    offer_id: "original".into(),
+                    sdp: format!("v=0\r\na={private}\r\na=ice-ufrag:ok\r\n"),
+                },
+            })
+            .unwrap();
+        }
+        drop(out);
+        run_outbound_pump(shared, Arc::default()).await;
+        let answer = published.try_recv().unwrap();
+        assert!(answer.verify() && answer.content.contains("ice-ufrag:ok"));
+        assert!(!answer.content.contains(private));
+        for _ in 0..2 {
+            let ev = published.try_recv().unwrap();
+            assert!(ev.verify() && ev.content.contains(private) && ev.content.contains("legacy"));
+        }
+        assert!(published.try_recv().is_err());
     }
 
     /// Build a Nostr `EVENT` frame carrying an Announce envelope

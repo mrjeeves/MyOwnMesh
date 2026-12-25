@@ -41,6 +41,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use myownmesh_protocol::locality::{compare_sources, private_candidate, Scope};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -734,23 +735,40 @@ impl HubInner {
         // Candidate replay set: stored matches ∪ live-presence announces,
         // deduped by event id. Presence catches members whose announce
         // aged out of the store — that's the "instant discovery" win.
-        let mut replay: Vec<NostrEvent> = Vec::new();
+        let Some(viewer) = self.conns.get(&conn_id) else {
+            return;
+        };
+        let mut nearby = Vec::new();
+        let mut replay = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for s in &self.stored {
-            if matches_any(&filters, &s.event) && seen.insert(s.event.id.clone()) {
-                replay.push(s.event.clone());
-            }
-        }
-        for room in self.presence.values() {
+        // Only current presence owners have an observed path. Old stored
+        // events may have come from another network or a disconnected peer.
+        for (handle, room) in &self.presence {
             for p in room.values() {
                 if matches_any(&filters, &p.announce) && seen.insert(p.announce.id.clone()) {
-                    replay.push(p.announce.clone());
+                    let scope = self
+                        .conns
+                        .get(&p.conn_id)
+                        .filter(|_| room_subscription(&filters, handle, &p.announce, None))
+                        .and_then(|owner| compare_sources(owner.ip, viewer.ip));
+                    if scope == Some(Scope::Nearby) {
+                        nearby.push((&p.announce, scope));
+                    } else {
+                        replay.push((&p.announce, scope));
+                    }
                 }
             }
         }
-        if replay.len() > MAX_REPLAY_PER_REQ {
-            let drop_n = replay.len() - MAX_REPLAY_PER_REQ;
-            replay.drain(0..drop_n);
+        // Fill remaining space with recent history. Never let a room's old
+        // announcements crowd out a live peer under the replay limit.
+        let mut history = Vec::new();
+        for s in self.stored.iter().rev() {
+            if nearby.len() + replay.len() + history.len() >= MAX_REPLAY_PER_REQ {
+                break;
+            }
+            if matches_any(&filters, &s.event) && seen.insert(s.event.id.clone()) {
+                history.push((&s.event, None));
+            }
         }
 
         let Some(conn) = self.conns.get_mut(&conn_id) else {
@@ -758,12 +776,15 @@ impl HubInner {
         };
         conn.subs.insert(subid.clone(), filters);
         let out = conn.out.clone();
-        let replayed = replay.len();
-        for ev in replay {
-            let ev_value = serde_json::to_value(&ev).unwrap_or(Value::Null);
-            let _ = out.send(WsMessage::Text(
-                json!(["EVENT", subid, ev_value]).to_string(),
-            ));
+        let replayed = (nearby.len() + replay.len() + history.len()).min(MAX_REPLAY_PER_REQ);
+        for (ev, scope) in nearby
+            .into_iter()
+            .chain(replay)
+            .chain(history.into_iter().rev())
+            .take(MAX_REPLAY_PER_REQ)
+        {
+            let ev_value = serde_json::to_value(ev).unwrap_or(Value::Null);
+            deliver(&out, &subid, &ev_value, scope);
         }
         // Only new clients request scoped CLOSE. Keep legacy EOSE frames exact.
         // A socket carries at most eight rooms (two subscriptions per web room).
@@ -838,7 +859,10 @@ impl HubInner {
             prune(&mut self.stored);
         }
 
-        let delivered = fanout(&self.conns, ev_val, &event, None);
+        // Never propagate a sender-supplied locality annotation. Like the
+        // subscription ID, this optional metadata belongs to the delivery.
+        let clean = serde_json::to_value(&event).expect("Nostr event");
+        let delivered = fanout(&self.conns, &clean, &event, Some(conn_id));
         if let Some(conn) = self.conns.get(&conn_id) {
             let _ = conn.out.send(WsMessage::Text(
                 json!(["OK", event.id, true, ""]).to_string(),
@@ -886,29 +910,82 @@ impl HubInner {
     }
 }
 
-/// Fan an event out to every matching subscription on every connection
-/// (optionally skipping one). Returns the number of frames delivered.
+/// Return the number of frames delivered. Source addresses stay on the relay.
 fn fanout(
     conns: &HashMap<u64, ConnEntry>,
     ev_value: &Value,
     ev: &NostrEvent,
-    skip: Option<u64>,
+    sender: Option<u64>,
 ) -> usize {
     let mut delivered = 0usize;
-    for (id, conn) in conns {
-        if Some(*id) == skip {
-            continue;
+    let source = sender.and_then(|id| conns.get(&id));
+    let tag = |name: &str| {
+        ev.tags
+            .iter()
+            .find(|t| t.first().is_some_and(|key| key == name))
+            .and_then(|t| t.get(1))
+            .map(String::as_str)
+    };
+    let room = tag("r");
+    let lan_target = tag("p").filter(|_| {
+        if ev.kind != SIGNALING_EPHEMERAL_KIND {
+            return false;
         }
+        matches!(serde_json::from_str(&ev.content),
+            Ok(crate::SignalingMessage::Candidate { candidate, .. }) if private_candidate(&candidate))
+    });
+    for conn in conns.values() {
+        let scope = source.and_then(|s| compare_sources(s.ip, conn.ip));
         for (subid, filters) in &conn.subs {
-            if matches_any(filters, ev) {
-                let frame = json!(["EVENT", subid, ev_value]).to_string();
-                if conn.out.send(WsMessage::Text(frame)).is_ok() {
-                    delivered += 1;
-                }
+            if !matches_any(filters, ev) {
+                continue;
+            }
+            // A trickled host address can race the first presence hint.
+            // Older clients may have only a room filter plus live presence.
+            let recipient = lan_target.filter(|target| {
+                !conn
+                    .present
+                    .iter()
+                    .any(|(r, d)| Some(r.as_str()) == room && d == target)
+            });
+            let scoped = room.is_some_and(|r| room_subscription(filters, r, ev, recipient));
+            if lan_target.is_some() && (!scoped || scope == Some(Scope::Remote)) {
+                continue;
+            }
+            if deliver(&conn.out, subid, ev_value, scope.filter(|_| scoped)) {
+                delivered += 1;
             }
         }
     }
     delivered
+}
+
+fn room_subscription(
+    filters: &[Value],
+    room: &str,
+    ev: &NostrEvent,
+    recipient: Option<&str>,
+) -> bool {
+    matches!(ev.kind, SIGNALING_EVENT_KIND | SIGNALING_EPHEMERAL_KIND)
+        && filters.iter().any(|f| {
+            f.get("#r").is_some_and(|r| str_list_contains(r, room))
+                && recipient
+                    .is_none_or(|target| f.get("#p").is_some_and(|p| str_list_contains(p, target)))
+                && filter_matches(f, ev)
+        })
+}
+
+fn deliver(
+    out: &mpsc::UnboundedSender<WsMessage>,
+    subid: &str,
+    event: &Value,
+    scope: Option<Scope>,
+) -> bool {
+    let mut frame = json!(["EVENT", subid, event]);
+    if let Some(scope) = scope {
+        frame[2]["mom_scope"] = json!(scope);
+    }
+    out.send(WsMessage::Text(frame.to_string())).is_ok()
 }
 
 /// Extract `(room, device)` from an event if it's a well-formed mesh

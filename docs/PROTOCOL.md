@@ -301,3 +301,48 @@ relay's retention window.
 Full Nostr-driver behavior — relay selection, subscription replay
 on reconnect, transition-only logging — is documented in
 `crates/myownmesh-signaling/src/upstream.rs`.
+
+### Nearby discovery and endpoint selection
+
+When a subscriber explicitly requests a room, the MyOwnMesh venue returns
+current announcements from likely nearby peers first. Other live peers
+follow, then recent history within the existing replay limit. The venue
+compares the source addresses of live WebSocket connections. It uses the
+same address handling as connection accounting, including the supported
+loopback reverse proxy. It sends neither observed address to the other peer.
+
+| Observation | Delivery hint | Outgoing WebRTC addresses |
+| --- | --- | --- |
+| Same public IPv4 or same public IPv6 /64 | `nearby` | Ordinary ICE, including LAN paths |
+| Different public addresses or prefixes in the same family | `remote` | Public host, server-reflexive and TURN paths |
+| Local or mixed-family sources, historical events, or plain Nostr | Absent | Ordinary ICE when no recent observation applies |
+
+The optional `mom_scope` field sits on the delivered event object, outside
+the signed NIP-01 fields. It is computed for each receiving subscription.
+The relay discards publisher-supplied hints. A client verifies the signed
+event, room, message type and recipient before considering a hint. Multiple
+venues can supply observations for the same event without triggering a
+second negotiation. Each room keeps at most 512 observations in memory for
+150 seconds, long enough for a jittered presence interval.
+
+The native driver and browser `myownmesh_protocol::venue::Venue` apply
+the rule **before signing**. For remote peers they omit private and mDNS
+trickle candidates, remove private address lines from offers and answers
+including retries, and mask private related addresses. A compatible venue
+also checks the room and destination of tagged private trickle candidates
+that race ahead of a hint. It never rewrites signed SDP.
+
+These are routing hints. Carrier NAT, VPNs and multiple internet exits
+can make them inaccurate. ICE still tests connectivity. The identity
+handshake, approval and membership rules apply to every connection.
+This is not an address confidentiality guarantee. Legacy clients, direct
+dials before an observation and unextended venues can still send ordinary
+ICE details. Keep using trusted signaling infrastructure for sensitive rooms.
+
+Browser hosts should pass the complete event object to `Venue::receive`,
+keep one codec per room, and skip the send if `Venue::publish` returns
+`None`. No additional browser API, lookup service or specific domain is
+required. A self-hosted venue supports the extension. A plain Nostr
+relay can still introduce peers using standard signaling. Native mDNS
+remains independent. Two fresh browsers still need a shared reachable
+venue or an out-of-band exchange of WebRTC offers and answers.

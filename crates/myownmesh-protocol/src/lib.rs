@@ -10,6 +10,8 @@ pub mod exchange;
 pub mod hybrid;
 pub mod identity;
 pub mod liveness;
+#[cfg(feature = "nostr")]
+pub mod locality;
 pub mod network_state;
 pub mod protocol;
 pub mod recovery;
