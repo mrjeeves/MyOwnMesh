@@ -473,6 +473,7 @@ fn attach_nostr_with(
     // wait for signaling to actually come back before it offers (see
     // `network_watch::on_network_change`).
     state.set_relay_connected_signal(handle.connected_signal());
+    state.traffic.attach_venues(handle.venue_stats());
     handle
 }
 

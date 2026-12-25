@@ -80,6 +80,25 @@ impl Lane {
     }
 }
 
+// Inclusive upper bounds in milliseconds. The final bucket is overflow.
+// Storage and update costs are independent of lifetime and number of peers.
+const OPEN_MS: [u64; 14] = [
+    50,
+    100,
+    250,
+    500,
+    750,
+    1000,
+    1500,
+    2000,
+    3000,
+    5000,
+    8000,
+    15000,
+    30000,
+    u64::MAX,
+];
+
 /// Live counters for one network. Held on `NetworkState`; written from
 /// the frame chokepoints and the signaling handler.
 #[derive(Default)]
@@ -111,6 +130,14 @@ pub struct TrafficCounters {
     media_offers: AtomicU64,
     unanswered_timeouts: AtomicU64,
     activations: AtomicU64,
+    opened: [AtomicU64; OPEN_MS.len()],
+    started: AtomicU64,
+    direct: AtomicU64,
+    turn: AtomicU64,
+    recovered: AtomicU64,
+    replayed_answers: AtomicU64,
+    venues:
+        parking_lot::Mutex<Option<std::sync::Arc<myownmesh_signaling::nostr::driver::VenueStats>>>,
     reliable_refused: AtomicU64,
     reliable_expired: AtomicU64,
 }
@@ -124,6 +151,45 @@ pub(super) enum OfferKind {
 }
 
 impl TrafficCounters {
+    pub(super) fn attach_venues(
+        &self,
+        stats: std::sync::Arc<myownmesh_signaling::nostr::driver::VenueStats>,
+    ) {
+        *self.venues.lock() = Some(stats);
+    }
+
+    pub(super) fn record_start(&self) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn record_replayed_answer(&self) {
+        self.replayed_answers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_open(
+        &self,
+        elapsed_ms: u64,
+        pair: Option<crate::transport::SelectedCandidatePair>,
+        recovery: bool,
+    ) {
+        use crate::transport::IceCandidateKind::{Relay, Unknown};
+        self.opened[OPEN_MS.partition_point(|&bound| bound < elapsed_ms)]
+            .fetch_add(1, Ordering::Relaxed);
+        if recovery {
+            self.recovered.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(pair) = pair {
+            match (pair.local, pair.remote) {
+                (Relay, _) | (_, Relay) => {
+                    self.turn.fetch_add(1, Ordering::Relaxed);
+                }
+                (Unknown, _) | (_, Unknown) => {}
+                _ => {
+                    self.direct.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     pub(super) fn record_discovery(&self) {
         self.discoveries.fetch_add(1, Ordering::Relaxed);
     }
@@ -203,6 +269,20 @@ impl TrafficCounters {
 
     /// A serializable point-in-time read of every counter.
     pub fn snapshot(&self) -> TrafficSnapshot {
+        let buckets = self.opened.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let opens: u64 = buckets.iter().sum();
+        let percentile = |p: u64| {
+            if opens == 0 {
+                return None;
+            }
+            let mut cumulative = 0;
+            let target = opens.saturating_mul(p).div_ceil(100);
+            OPEN_MS.into_iter().zip(buckets).find_map(|(bound, count)| {
+                cumulative += count;
+                (cumulative >= target && bound != u64::MAX).then_some(bound)
+            })
+        };
+        let venues = self.venues.lock();
         TrafficSnapshot {
             keepalive_tx: self.keepalive_tx.read(),
             keepalive_rx: self.keepalive_rx.read(),
@@ -228,6 +308,16 @@ impl TrafficCounters {
                 media_offers: self.media_offers.load(Ordering::Relaxed),
                 unanswered_timeouts: self.unanswered_timeouts.load(Ordering::Relaxed),
                 activations: self.activations.load(Ordering::Relaxed),
+                starts: self.started.load(Ordering::Relaxed),
+                opens,
+                open_p50_ms: percentile(50),
+                open_p95_ms: percentile(95),
+                direct_opens: self.direct.load(Ordering::Relaxed),
+                turn_opens: self.turn.load(Ordering::Relaxed),
+                recovery_opens: self.recovered.load(Ordering::Relaxed),
+                replayed_answers: self.replayed_answers.load(Ordering::Relaxed),
+                fallback_admissions: venues.as_ref().map_or(0, |v| v.admissions()),
+                fallback_negotiations: venues.as_ref().map_or(0, |v| v.negotiations()),
             },
             reliable_pending_bytes: 0,
             reliable_byte_limit: super::reliable::BYTE_LIMIT as u64,
@@ -260,6 +350,17 @@ pub struct RecoverySnapshot {
     pub media_offers: u64,
     pub unanswered_timeouts: u64,
     pub activations: u64,
+    pub starts: u64,
+    pub opens: u64,
+    /// Histogram upper bounds. None for no samples or overflow (>30 s).
+    pub open_p50_ms: Option<u64>,
+    pub open_p95_ms: Option<u64>,
+    pub direct_opens: u64,
+    pub turn_opens: u64,
+    pub recovery_opens: u64,
+    pub replayed_answers: u64,
+    pub fallback_admissions: u64,
+    pub fallback_negotiations: u64,
 }
 
 /// The status-surface shape — everything an operator (or a topology
@@ -308,6 +409,30 @@ pub struct TrafficSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_stats_count_unknown_routes_separately_and_read_old_snapshots() {
+        use crate::transport::{IceCandidateKind::*, SelectedCandidatePair};
+        let c = TrafficCounters::default();
+        for i in 1..=20 {
+            c.record_start();
+            c.record_open(
+                i * 100,
+                (i < 20).then_some(SelectedCandidatePair {
+                    local: Host,
+                    remote: if i == 1 { Relay } else { Host },
+                }),
+                i == 1,
+            );
+        }
+        let r = c.snapshot().recovery;
+        assert_eq!((r.starts, r.opens, r.recovery_opens), (20, 20, 1));
+        assert_eq!((r.direct_opens, r.turn_opens), (18, 1));
+        assert_eq!((r.open_p50_ms, r.open_p95_ms), (Some(1000), Some(2000)));
+        let old: RecoverySnapshot = serde_json::from_str(r#"{"activations":3}"#).unwrap();
+        assert_eq!(old.activations, 3);
+        assert_eq!(old.open_p95_ms, None);
+    }
 
     #[test]
     fn older_status_without_queue_metrics_deserializes() {

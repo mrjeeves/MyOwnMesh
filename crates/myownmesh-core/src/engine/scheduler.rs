@@ -68,11 +68,11 @@ pub const RECONNECT_RETRY_BACKOFF_MS: &[u64] = &[2_000, 4_000, 8_000, 15_000];
 /// genuinely dead one is still reclaimed without waiting out webrtc-rs's
 /// ~30 s internal timer. A successful connect opens its channel in 1-2 s
 /// regardless, so this only ever bounds a *failure*.
-pub const DATA_CHANNEL_OPEN_TIMEOUT_MS: u64 = 30_000;
+pub use myownmesh_protocol::recovery::DATA_CHANNEL_OPEN_TIMEOUT_MS;
 
 /// Replay a lost initial offer before the 30-second connect watchdog rebuilds
 /// the session. Each replay includes the current set of gathered candidates.
-pub const INITIAL_OFFER_REPLAY_MS: u64 = 8_000;
+pub use myownmesh_protocol::recovery::INITIAL_OFFER_REPLAY_MS;
 
 /// How long a **local offer build** (create_offer + set_local_description —
 /// pure local computation, no network round-trip) may take before the engine

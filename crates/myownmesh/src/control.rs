@@ -92,6 +92,7 @@ pub enum Request {
     /// network's summary. Fails if either the `id` or `network_id`
     /// already exists in the running daemon.
     NetworkAdd {
+        #[serde(deserialize_with = "new_network_config")]
         config: NetworkConfig,
     },
     /// Remove a network: take it out of the registry, `leave()` the
@@ -1780,6 +1781,26 @@ async fn dispatch(state: &Arc<ControlState>, req: Request) -> Response {
     }
 }
 
+// Only a newly authored network with no explicit preference gets a new
+// default. Loading config.json, restoring saved networks and updates use
+// NetworkConfig's existing deserializer, including its legacy default.
+fn new_network_config<'de, D: serde::Deserializer<'de>>(de: D) -> Result<NetworkConfig, D::Error> {
+    let raw = serde_json::Value::deserialize(de)?;
+    let implicit = raw.pointer("/signaling/public_fallback").is_none();
+    let mut config: NetworkConfig =
+        serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+    if implicit
+        && config
+            .signaling
+            .servers
+            .iter()
+            .any(|url| !matches!(url.as_str(), "wss://myownmesh.com" | "wss://myownmesh.com/"))
+    {
+        config.signaling.public_fallback = false;
+    }
+    Ok(config)
+}
+
 /// Join a fresh network through the live mesh, attach signaling,
 /// register the result, and persist the new config to disk. Each
 /// step that mutates daemon-visible state is reversible up to the
@@ -2822,6 +2843,37 @@ mod media_frame_tests {
     /// The `network_connect_peer` op is what a daemon-client embedder sends to
     /// dial one peer on a Silent network. Pin its wire tag + shape: it must
     /// decode from the exact JSON a client writes, and round-trip.
+    #[test]
+    fn private_default_is_scoped_to_new_custom_networks() {
+        let mut raw = serde_json::to_value(NetworkConfig::from_network_id("test", "work")).unwrap();
+        let added = |config: &serde_json::Value| {
+            let Request::NetworkAdd { config } =
+                serde_json::from_value(serde_json::json!({"op":"network_add","config":config}))
+                    .unwrap()
+            else {
+                panic!()
+            };
+            config.signaling.public_fallback
+        };
+        raw["signaling"]
+            .as_object_mut()
+            .unwrap()
+            .remove("public_fallback");
+        assert!(added(&raw));
+        raw["signaling"]["servers"] = serde_json::json!(["wss://studio.example"]);
+        assert!(!added(&raw));
+        assert!(
+            serde_json::from_value::<NetworkConfig>(raw.clone())
+                .unwrap()
+                .signaling
+                .public_fallback
+        );
+        for choice in [false, true] {
+            raw["signaling"]["public_fallback"] = serde_json::json!(choice);
+            assert_eq!(added(&raw), choice);
+        }
+    }
+
     #[test]
     fn network_connect_peer_request_round_trips() {
         let json = r#"{"op":"network_connect_peer","network":"cec-support","peer":"peerpubkey"}"#;

@@ -56,7 +56,7 @@ const REOFFER_MIN_INTERVAL_MS: u64 = 2_000;
 
 /// Bound early trickle candidates per peer. A missing/malformed remote SDP
 /// must not turn candidate traffic into an unbounded queue.
-const MAX_PENDING_REMOTE_CANDIDATES: usize = 256;
+use myownmesh_protocol::recovery::{self, MAX_PENDING_REMOTE_CANDIDATES};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -633,12 +633,17 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
                 )
                 .await
                 {
-                    if peer_epoch_matches(state, &device_id, epoch) {
-                        let _ = state.signaling_tx.send(SignalingOutbound::Answer {
-                            device_id,
-                            offer_id,
-                            sdp,
-                        });
+                    if peer_epoch_matches(state, &device_id, epoch)
+                        && state
+                            .signaling_tx
+                            .send(SignalingOutbound::Answer {
+                                device_id,
+                                offer_id,
+                                sdp,
+                            })
+                            .is_ok()
+                    {
+                        state.traffic.record_replayed_answer();
                     }
                 }
                 return;
@@ -647,20 +652,30 @@ async fn handle_signaling_inbound(state: &Arc<NetworkState>, sig: SignalingInbou
             // answerer retrying by ID). Resolve only crossed initial offers.
             // The usual lower-ID offer wins. Never replace an established
             // transport, ICE restart or media negotiation for this reason.
-            let crossed = state.peers.get(&device_id).and_then(|peer| {
+            let crossed = state.peers.get(&device_id).map(|peer| {
                 let data = peer.state.read();
-                (data.pending_offer_id.is_some()
-                    && !data.remote_description_set
-                    && !data.data_channel_open)
-                    .then_some(peer.epoch)
+                (
+                    peer.epoch,
+                    recovery::incoming_offer(
+                        state.identity.public_id(),
+                        &device_id,
+                        data.pending_offer_id.is_some(),
+                        data.remote_description_set,
+                        data.data_channel_open,
+                    ),
+                )
             });
-            if let Some(epoch) = crossed {
-                if state.identity.public_id() < device_id.as_str()
-                    || RTCSessionDescription::offer(sdp.clone()).is_err()
-                    || !drop_peer_if_epoch(state, &device_id, epoch, DropReason::IceFailed).await
-                {
-                    return;
+            match crossed {
+                Some((_, recovery::InitialOffer::Ignore)) => return,
+                Some((epoch, recovery::InitialOffer::Yield)) => {
+                    if RTCSessionDescription::offer(sdp.clone()).is_err()
+                        || !drop_peer_if_epoch(state, &device_id, epoch, DropReason::IceFailed)
+                            .await
+                    {
+                        return;
+                    }
                 }
+                _ => {}
             }
             // If we didn't already start an answerer, do so now.
             let role = Role::Answerer;
@@ -1106,10 +1121,11 @@ async fn replay_initial_offer(state: &Arc<NetworkState>, device_id: &str) {
         let mut data = peer.state.write();
         let offer_id = data.pending_offer_id.clone()?;
         let last_sent = data.last_offer_sent_at?;
-        if data.data_channel_open
-            || data.remote_description_set
-            || last_sent.elapsed() < Duration::from_millis(scheduler::INITIAL_OFFER_REPLAY_MS)
-        {
+        if !recovery::replay_due(
+            last_sent.elapsed().as_millis() as u64,
+            data.remote_description_set,
+            data.data_channel_open,
+        ) {
             return None;
         }
         data.last_offer_sent_at = Some(Instant::now());
@@ -1761,6 +1777,7 @@ async fn ensure_peer_session(state: &Arc<NetworkState>, device_id: String, role:
     {
         let mut data = peer.state.write();
         data.session_started_at = Some(Instant::now());
+        state.traffic.record_start();
         if let Some(previous) = &previous {
             // ICE can arrive between discovery and SDP. Its username
             // fragment will be checked when the offer is applied.
@@ -2290,8 +2307,22 @@ async fn handle_transport_event(
             // The reliable "transport is up" milestone — record it so the
             // connect-timeout watchdog knows this session made it, and stops
             // counting it as a connecting peer that might need rebuilding.
+            let recovering = state.has_reconnect_intent(&device_id);
             if let Some(peer) = state.peers.get(&device_id) {
-                peer.state.write().data_channel_open = true;
+                if peer.epoch != epoch {
+                    return;
+                }
+                let mut data = peer.state.write();
+                if !data.data_channel_open {
+                    data.data_channel_open = true;
+                    if let Some(start) = data.session_started_at {
+                        state.traffic.record_open(
+                            start.elapsed().as_millis() as u64,
+                            data.selected_pair,
+                            recovering,
+                        );
+                    }
+                }
             }
             // The link is back — retire any reconnect intent we were driving
             // for this peer so the tick stops re-offering it.
