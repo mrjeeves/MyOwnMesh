@@ -926,10 +926,9 @@ impl NetworkState {
         };
         let mut discovery = self.discovery.lock();
         let entry = discovery.entry(device_id.to_owned()).or_default();
-        const BACKOFF_SECS: [u64; 5] = [2, 8, 30, 60, 120];
-        let delay = BACKOFF_SECS[entry.unanswered_attempts.min(BACKOFF_SECS.len() - 1)];
+        let delay = myownmesh_protocol::recovery::unanswered_delay_ms(entry.unanswered_attempts);
         entry.unanswered_attempts = entry.unanswered_attempts.saturating_add(1);
-        let until = now + Duration::from_secs(delay);
+        let until = now + Duration::from_millis(delay);
         entry.unanswered_until = Some(until);
         intent.next_retry_at = until;
         intent.pending_sighting = false;

@@ -1774,8 +1774,7 @@ impl PeerSession {
         let remote = self.pc.remote_description().await?;
         let active_ufrags = sdp_ice_ufrags(&remote.sdp);
         if remote.sdp_type != RTCSdpType::Offer
-            || sdp_fingerprint(sdp) != sdp_fingerprint(&remote.sdp)
-            || sdp_ice_ufrags(sdp) != active_ufrags
+            || !myownmesh_protocol::recovery::same_offer_generation(&remote.sdp, sdp)
         {
             return None;
         }

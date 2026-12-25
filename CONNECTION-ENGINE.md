@@ -232,6 +232,54 @@ attempt. If two initial offers cross, the lower device ID keeps its offer
 and the higher ID answers. This rule excludes working connections, media
 renegotiation and in-place ICE restarts.
 
+### Venue failures
+
+A Venue is a signaling surface at a connection point. Two Nostr paths
+on the same host are two Venues. Each owns its subscription, admission
+and retry state. Mesh membership owns the authenticated peer transport.
+STUN and TURN help ICE find a usable path, independently of discovery.
+
+The native driver and browser use the policy in
+[recovery.rs](crates/myownmesh-protocol/src/recovery.rs). An initial
+offer reuses its ID and gathered candidates every eight seconds within
+the original 30-second opening budget. A matching answerer can resend
+its answer only for that transport generation. A different fingerprint,
+ICE credential or media identifier invalidates that replay.
+
+When public fallback is allowed, the primary set must be unavailable
+for 20 seconds before the supervisor can start public Nostr Venues.
+The browser uses a shorter grace for transient lookups. An upgrade
+alone proves nothing. A primary must acknowledge the room and remain
+admitted continuously for ten seconds before fallback retires. The
+native supervisor samples on its existing three-second tick.
+
+If only one peer loses the primary, the other might never enter
+fallback. To cover this case, configure a common active Venue reachable
+by both, within the redundancy and denylist limits. Prefer a trusted
+second endpoint. A public relay can read signaling metadata, including
+identifiers and ICE addresses. It cannot supply TURN if your only
+TURN server is down. A new custom network submitted via `network_add`
+defaults public fallback off when omitted. Existing saved configurations
+retain their defaults. Send `signaling.public_fallback` explicitly when
+creating a network for a specific deployment.
+
+### Reproduce a failure
+
+Run these from the repository root. They need no public relay.
+
+```sh
+cargo test --locked -p myownmesh-protocol --features nostr --test venue_failures
+cargo test --locked -p myownmesh-signaling --lib asymmetric_outage
+cargo test --locked -p myownmesh-core --lib replayed_offer_recovers
+cargo test --locked -p myownmesh-core --test pinned_support
+cargo test --locked -p myownmesh-core --test topology_recovery -- --ignored --test-threads=1
+```
+
+The simulator drives 512 independent recovery policies through 72
+virtual hours, then tests signed offer and answer loss separately.
+The socket and WebRTC tests exercise real transports. Virtual time
+does not establish long-running resource usage or relay capacity.
+
 ### Reading the counters
 
 Each network's `traffic.recovery` snapshot reports `discoveries` (first
@@ -243,6 +291,18 @@ candidates. `activations` counts transitions to mutually approved Active
 on this endpoint, including incoming connections. These counters stay
 local. See [relay counters](docs/SERVICES.md#3-verify-traffic-is-actually-arriving) for publications observed
 by the server.
+
+Compare `starts` to `opens` for channel establishment, then `activations`
+for authentication and mutual approval. Attempts in progress count as
+starts. `open_p50_ms` and `open_p95_ms` are histogram upper bounds from
+session creation to channel open. Missing values mean no samples or a
+percentile beyond 30 seconds. `direct_opens` and `turn_opens` exclude
+unknown pairs. `recovery_opens` requires a pending reconnect intent.
+`replayed_answers` counts answers requeued for the same offer.
+`fallback_admissions` and `fallback_negotiations` count admitted fallback
+subscriptions and first accepted copies of directed messages on them
+during the current driver lifetime. An accepted message alone cannot
+establish that fallback caused a successful connection.
 
 ## Tunables
 

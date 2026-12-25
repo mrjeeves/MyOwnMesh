@@ -22,7 +22,7 @@ pub const DEFAULT_RELAY_URLS: &[&str] = &["wss://myownmesh.com"];
 /// configured/primary relay is unreachable (see `signaling.public_fallback`,
 /// on by default). Steady state never touches these — a supervisor spins
 /// them up only after the primary set has been down for a grace window and
-/// spins them down again the moment a primary recovers, so presence isn't
+/// spins them down again after a primary stays stable, so presence isn't
 /// leaked to public infrastructure in normal operation. The per-app-id
 /// shuffle still produces Trystero-compatible picks for anyone who falls
 /// back to the same set.

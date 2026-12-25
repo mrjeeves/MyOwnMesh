@@ -8,7 +8,7 @@ on:
         default: false
     outputs:
       available:
-        description: JSON list of local labels that answered the probe
+        description: JSON list of local labels with capacity to build
         value: ${{ jobs.select.outputs.available }}
   # Test routing without running the CI or release build.
   workflow_dispatch:
@@ -69,12 +69,23 @@ jobs:
           while (( SECONDS < deadline )); do
             sleep 2
             if ! jobs=$(api "runs/$id/jobs"); then continue; fi
-            ready=$(jq -c '[.jobs[] | select(.conclusion == "success") | .name]' <<<"$jobs")
+            # Both FRANK6 labels need a positive capacity signal from the
+            # Windows host. An old, missing or skipped check means hosted.
+            # The independent Mac remains eligible throughout.
+            ready=$(jq -c '
+              [.jobs[] | select(.conclusion == "success")] as $up
+              | any($up[]; .name == "mom-win-x64" and
+                  any(.steps[]?; .name == "Ready for builds" and .conclusion == "success")) as $capacity
+              | [$up[] | select(.name == "mom-mac-arm64" or $capacity) | .name]
+            ' <<<"$jobs")
             if jq -e '(.jobs | length) == 3 and all(.jobs[]; .status == "completed")' <<<"$jobs" >/dev/null; then
               trap - EXIT
               break
             fi
           done
+          if ! jq -e 'index("mom-win-x64")' <<<"$ready" >/dev/null; then
+            echo "Windows host capacity unconfirmed. Using hosted Windows and Linux runners." >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "available=$ready" >> "$GITHUB_OUTPUT"
       - name: Show routing decision
         env:

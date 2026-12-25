@@ -12,6 +12,7 @@ pub mod identity;
 pub mod liveness;
 pub mod network_state;
 pub mod protocol;
+pub mod recovery;
 pub mod room;
 pub mod roster;
 pub mod signaling;

@@ -121,9 +121,10 @@ pub fn start(
         pool_storage
     };
     let denylist = &config.denylist;
+    let mut unique = std::collections::BTreeSet::new();
     let filtered: Vec<&str> = pool
         .into_iter()
-        .filter(|u| !super::denylist::is_denied(u, denylist))
+        .filter(|u| !super::denylist::is_denied(u, denylist) && unique.insert(VenueKey::nostr(u)))
         .collect();
     let selected = select_top_n(&config.app_id, &filtered, config.redundancy);
 
@@ -131,14 +132,19 @@ pub fn start(
     // moved): the built-in public relays, minus the denylist and anything
     // already in the primary set. These are NOT connected in steady state
     // — a supervisor brings them up only after every primary has been down
-    // for a grace window, and drops them again the moment one recovers, so
+    // for a grace window, and drops them again once one stays stable, so
     // presence isn't leaked to public infrastructure during normal
     // operation. Off entirely when `public_fallback` is false.
     let fallback_urls: Vec<String> = if config.public_fallback {
         super::defaults::FALLBACK_RELAY_URLS
             .iter()
             .map(|s| s.to_string())
-            .filter(|u| !super::denylist::is_denied(u, denylist) && !selected.contains(u))
+            .filter(|u| {
+                !super::denylist::is_denied(u, denylist)
+                    && !selected
+                        .iter()
+                        .any(|url| VenueKey::nostr(url) == VenueKey::nostr(u))
+            })
             .collect()
     } else {
         Vec::new()
@@ -170,7 +176,8 @@ pub fn start(
         identity,
         room_handle,
         device_id: config.device_id.clone(),
-        relays: Mutex::new(Vec::new()),
+        venues: Arc::default(),
+        primary: selected.iter().cloned().collect(),
         outbound: tokio::sync::Mutex::new(Some(outbound_rx)),
         publish_tx,
         force_reconnect: force_reconnect.clone(),
@@ -183,21 +190,13 @@ pub fn start(
         compat_directed,
         announce: config.announce,
     });
-    {
-        let mut relays = shared.relays.lock();
-        for url in &selected {
-            relays.push(RelayHandle {
-                url: url.clone(),
-                connected: false,
-            });
-        }
-    }
-
     let mut cancellers = Vec::new();
 
-    // Count of primary relays with a live session; the fallback
-    // supervisor watches this to decide when to step in.
-    let primary_live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Only a continuously admitted subscription can retire fallback.
+    let primary_live = Arc::new(PrimaryVenues {
+        start: std::time::Instant::now(),
+        recovery: Mutex::default(),
+    });
 
     // Spawn one connection task per primary relay.
     for url in selected {
@@ -258,6 +257,7 @@ pub fn start(
     }
 
     NostrDriverHandle {
+        venues: shared.venues.clone(),
         cancellers,
         force_reconnect,
         relay_connected,
@@ -267,12 +267,17 @@ pub fn start(
 /// Handle returned by [`start`]. Drop or call [`Self::stop`] to
 /// signal every spawned task to exit.
 pub struct NostrDriverHandle {
+    venues: Arc<VenueStats>,
     cancellers: Vec<Arc<std::sync::atomic::AtomicBool>>,
     force_reconnect: Arc<watch::Sender<u64>>,
     relay_connected: Arc<watch::Sender<u64>>,
 }
 
 impl NostrDriverHandle {
+    pub fn venue_stats(&self) -> Arc<VenueStats> {
+        self.venues.clone()
+    }
+
     pub fn stop(self) {
         for c in &self.cancellers {
             c.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -309,7 +314,8 @@ struct DriverShared {
     identity: NostrIdentity,
     room_handle: String,
     device_id: String,
-    relays: Mutex<Vec<RelayHandle>>,
+    venues: Arc<VenueStats>,
+    primary: std::collections::HashSet<String>,
     outbound: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<NostrOutbound>>>,
     publish_tx: broadcast::Sender<Arc<NostrEvent>>,
     /// Generation counter for forced reconnects. Bumping it wakes
@@ -446,10 +452,23 @@ use myownmesh_protocol::liveness::{jittered_ms, RelayRetryState, RELAY_STABLE_SE
 /// there with the rest of the tuning surface.
 use crate::upstream::SEEN_EVENT_CAPACITY;
 
-#[allow(dead_code)]
-struct RelayHandle {
-    url: String,
-    connected: bool,
+/// Session aggregates only. No peer, endpoint, address or signaling text.
+#[derive(Default)]
+pub struct VenueStats {
+    fallback_admissions: std::sync::atomic::AtomicU64,
+    fallback_negotiations: std::sync::atomic::AtomicU64,
+}
+
+impl VenueStats {
+    pub fn admissions(&self) -> u64 {
+        self.fallback_admissions
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// First accepted copy of directed signaling, after fan-out deduplication.
+    pub fn negotiations(&self) -> u64 {
+        self.fallback_negotiations
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 fn record_relay_failure(state: &mut RelayRetryState, url: &str, reason: &str) {
@@ -466,7 +485,7 @@ async fn run_relay(
     shared: Arc<DriverShared>,
     inbound_tx: mpsc::UnboundedSender<NostrInbound>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    live: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    live: Option<Arc<PrimaryVenues>>,
 ) {
     let mut retry = RelayRetryState::default();
     // Receiver for forced reconnects. `borrow_and_update` marks the
@@ -561,58 +580,37 @@ async fn run_relay(
 /// How often the fallback supervisor samples primary-relay health.
 const FALLBACK_POLL_MS: u64 = 3_000;
 
-/// How long *every* primary relay must be continuously unreachable before
-/// the public fallback is brought up. Long enough that a routine
-/// reconnect or a brief blip doesn't leak presence to public relays;
-/// short enough that a real outage recovers in seconds.
-const FALLBACK_ACTIVATION_GRACE_MS: u64 = 20_000;
+use myownmesh_protocol::recovery::{
+    StandbyAction, VenueKey, VenueRecovery, FALLBACK_ACTIVATION_GRACE_MS,
+};
 
-/// What the fallback supervisor should do on a given tick. A pure
-/// function of the inputs so the policy is unit-testable without spawning
-/// relays.
-#[derive(Debug, PartialEq)]
-enum FallbackAction {
-    /// Primary down past the grace and fallback isn't up — start it.
-    Activate,
-    /// A primary returned while fallback was up — stop it.
-    StandDown,
-    /// Nothing to change this tick.
-    Hold,
+struct PrimaryVenues {
+    start: std::time::Instant,
+    recovery: Mutex<VenueRecovery>,
 }
 
-fn fallback_action(primary_live: usize, fallback_active: bool, down_for_ms: u64) -> FallbackAction {
-    if primary_live > 0 {
-        if fallback_active {
-            FallbackAction::StandDown
-        } else {
-            FallbackAction::Hold
-        }
-    } else if !fallback_active && down_for_ms >= FALLBACK_ACTIVATION_GRACE_MS {
-        FallbackAction::Activate
-    } else {
-        FallbackAction::Hold
+impl PrimaryVenues {
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
     }
 }
 
 /// Supervises the public-relay fallback. Steady state: idle, sampling
 /// `primary_live`. When every primary relay has been down for
 /// [`FALLBACK_ACTIVATION_GRACE_MS`] it spawns a `run_relay` task per
-/// fallback URL; when a primary returns it cancels them. So the public
-/// relays only ever carry traffic when the configured/primary set can't —
-/// presence stays off public infrastructure in normal operation.
+/// fallback URL. Keep them through a short overlap while a primary
+/// demonstrates stability, then release every fallback subscription.
 async fn run_fallback_supervisor(
     urls: Vec<String>,
     shared: Arc<DriverShared>,
     inbound_tx: mpsc::UnboundedSender<NostrInbound>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    primary_live: Arc<std::sync::atomic::AtomicUsize>,
+    primary_live: Arc<PrimaryVenues>,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
-    use std::time::Instant;
 
     // Cancel tokens for the fallback relay tasks currently running.
     let mut active: Vec<Arc<std::sync::atomic::AtomicBool>> = Vec::new();
-    let mut down_since: Option<Instant> = None;
 
     loop {
         if cancel.load(SeqCst) {
@@ -622,18 +620,13 @@ async fn run_fallback_supervisor(
             return;
         }
 
-        let live = primary_live.load(SeqCst);
-        if live == 0 {
-            down_since.get_or_insert_with(Instant::now);
-        } else {
-            down_since = None;
-        }
-        let down_for_ms = down_since
-            .map(|t| t.elapsed().as_millis() as u64)
-            .unwrap_or(0);
-
-        match fallback_action(live, !active.is_empty(), down_for_ms) {
-            FallbackAction::Activate => {
+        let decision = primary_live.recovery.lock().action(
+            !active.is_empty(),
+            primary_live.now(),
+            FALLBACK_ACTIVATION_GRACE_MS,
+        );
+        match decision {
+            StandbyAction::Activate => {
                 warn!(
                     count = urls.len(),
                     "primary signaling unreachable — bringing up public fallback relays"
@@ -649,14 +642,14 @@ async fn run_fallback_supervisor(
                     });
                 }
             }
-            FallbackAction::StandDown => {
+            StandbyAction::Retire => {
                 info!("primary signaling recovered — standing down public fallback relays");
                 for c in &active {
                     c.store(true, SeqCst);
                 }
                 active.clear();
             }
-            FallbackAction::Hold => {}
+            StandbyAction::Hold => {}
         }
 
         sleep(Duration::from_millis(FALLBACK_POLL_MS)).await;
@@ -689,7 +682,7 @@ struct RelaySessionReport {
 
 struct RelaySessionLifecycle<'a> {
     retry: &'a mut RelayRetryState,
-    live: Option<&'a Arc<std::sync::atomic::AtomicUsize>>,
+    live: Option<&'a Arc<PrimaryVenues>>,
 }
 
 impl RelaySessionReport {
@@ -835,7 +828,9 @@ async fn run_relay_session(
                             .relay_connected
                             .send_modify(|g| *g = g.wrapping_add(1));
                         if let Some(c) = lifecycle.live {
-                            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            c.recovery.lock().admitted(VenueKey::nostr(url), c.now());
+                        } else {
+                            shared.venues.fallback_admissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     _ => {}
@@ -901,7 +896,7 @@ async fn run_relay_session(
     let admitted = admitted_at.is_some();
     if admitted {
         if let Some(c) = lifecycle.live {
-            c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            c.recovery.lock().lost(&VenueKey::nostr(url), c.now());
         }
     }
     RelaySessionReport {
@@ -1134,6 +1129,12 @@ fn handle_inbound_frame(
                         );
                         return Ok(());
                     }
+                    if !shared.primary.contains(url) {
+                        shared
+                            .venues
+                            .fallback_negotiations
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = inbound_tx.send(NostrInbound::Message {
                         from: envelope.from,
                         msg: other,
@@ -1313,40 +1314,127 @@ mod tests {
     use crate::nostr::event::NostrIdentity;
 
     #[test]
-    fn fallback_holds_while_a_primary_is_up() {
-        // Primary connected, fallback not running → leave it alone.
-        assert_eq!(fallback_action(2, false, 0), FallbackAction::Hold);
+    fn fallback_waits_for_outage_and_stable_readmission() {
+        let mut venues = VenueRecovery::default();
+        let grace = FALLBACK_ACTIVATION_GRACE_MS;
+        let venue = VenueKey::nostr("wss://a");
+        assert_eq!(venues.action(false, grace - 1, grace), StandbyAction::Hold);
+        assert_eq!(venues.action(false, grace, grace), StandbyAction::Activate);
+        assert_eq!(venues.action(true, grace * 2, grace), StandbyAction::Hold);
+        venues.admitted(venue.clone(), grace * 2);
         assert_eq!(
-            fallback_action(1, false, FALLBACK_ACTIVATION_GRACE_MS * 10),
-            FallbackAction::Hold
+            venues.action(true, grace * 2 + 1, grace),
+            StandbyAction::Hold
         );
+        venues.lost(&venue, grace * 2 + 2);
+        venues.admitted(venue, grace * 3);
+        assert_eq!(
+            venues.action(true, grace * 3 + RELAY_STABLE_SESSION_MS, grace),
+            StandbyAction::Retire
+        );
+        assert_eq!(venues.action(false, grace * 4, grace), StandbyAction::Hold);
     }
 
-    #[test]
-    fn fallback_waits_out_the_grace_then_activates() {
-        // All primaries down, but not yet past the grace → hold…
-        assert_eq!(fallback_action(0, false, 0), FallbackAction::Hold);
+    // The isolated peer lost its primary. Its sibling still has a path
+    // to the same Nostr endpoint. Exercise both real sockets, subscriptions,
+    // signed events, deduplication and retirement, without public traffic.
+    #[tokio::test]
+    async fn asymmetric_outage_meets_on_nostr_and_retires_after_stable_return() {
+        use crate::server::{Limits, SignalingServer};
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Instant,
+        };
+        let relay = SignalingServer::start("127.0.0.1", 0, Limits::default())
+            .await
+            .unwrap();
+        let url = format!("ws://{}", relay.local_addr());
+        let left = fixture_shared();
+        let mut right = fixture_shared();
+        Arc::get_mut(&mut right).unwrap().device_id = "right-device".into();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (right_tx, _right_rx) = mpsc::unbounded_channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(PrimaryVenues {
+            start: Instant::now()
+                - Duration::from_millis(FALLBACK_ACTIVATION_GRACE_MS + RELAY_STABLE_SESSION_MS),
+            recovery: Mutex::default(),
+        });
+        let supervisor = tokio::spawn(run_fallback_supervisor(
+            vec![url.clone()],
+            left.clone(),
+            tx,
+            cancelled.clone(),
+            clock.clone(),
+        ));
+        let other = tokio::spawn(run_relay(
+            url,
+            right.clone(),
+            right_tx,
+            cancelled.clone(),
+            Some(Arc::new(PrimaryVenues {
+                start: Instant::now(),
+                recovery: Mutex::default(),
+            })),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while left.venues.admissions() == 0 || *right.relay_connected.borrow() == 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+            let msg = SignalingMessage::Offer {
+                peer_id: right.device_id.clone(),
+                offer_id: "same".into(),
+                sdp: "opaque".into(),
+            };
+            let envelope = SignalingEnvelope {
+                from: right.device_id.clone(),
+                to: Some(left.device_id.clone()),
+                msg,
+            };
+            let event = Arc::new(sign_envelope(
+                &right.identity,
+                &right.room_handle,
+                &envelope,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            ));
+            right.publish_tx.send(event.clone()).unwrap();
+            right.publish_tx.send(event).unwrap();
+            while let Some(message) = rx.recv().await {
+                if let NostrInbound::Message { from, .. } = message {
+                    assert_eq!(from, right.device_id);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("directed negotiation over the fallback Venue");
+        assert_eq!(left.venues.negotiations(), 1);
+        let key = VenueKey::nostr("wss://primary.example");
+        clock.recovery.lock().admitted(key.clone(), clock.now());
+        sleep(Duration::from_millis(FALLBACK_POLL_MS + 100)).await;
         assert_eq!(
-            fallback_action(0, false, FALLBACK_ACTIVATION_GRACE_MS - 1),
-            FallbackAction::Hold
+            left.publish_tx.receiver_count(),
+            1,
+            "brief return retains fallback"
         );
-        // …then activate once the grace elapses.
-        assert_eq!(
-            fallback_action(0, false, FALLBACK_ACTIVATION_GRACE_MS),
-            FallbackAction::Activate
-        );
-    }
-
-    #[test]
-    fn fallback_stands_down_when_a_primary_returns() {
-        // Fallback running and a primary comes back → tear it down.
-        assert_eq!(fallback_action(1, true, 999_999), FallbackAction::StandDown);
-    }
-
-    #[test]
-    fn fallback_holds_while_active_and_primary_still_down() {
-        // Already covering the outage; don't respawn every tick.
-        assert_eq!(fallback_action(0, true, 999_999), FallbackAction::Hold);
+        clock.recovery.lock().lost(&key, clock.now());
+        clock
+            .recovery
+            .lock()
+            .admitted(key, clock.now() - RELAY_STABLE_SESSION_MS);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while left.publish_tx.receiver_count() != 0 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("stable return retires fallback");
+        cancelled.store(true, Ordering::SeqCst);
+        supervisor.await.unwrap();
+        other.await.unwrap();
     }
 
     fn test_event(signer: &NostrIdentity, n: u8) -> Arc<NostrEvent> {
@@ -1412,7 +1500,8 @@ mod tests {
             identity,
             room_handle: "test-room".into(),
             device_id: "self-device".into(),
-            relays: Mutex::new(Vec::new()),
+            venues: Arc::default(),
+            primary: Default::default(),
             outbound: tokio::sync::Mutex::new(Some(out_rx)),
             publish_tx,
             force_reconnect: Arc::new(watch::channel(0u64).0),
