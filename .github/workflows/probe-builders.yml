@@ -36,7 +36,7 @@ jobs:
             Write-Output "::notice::Cannot measure commit headroom. Use hosted Windows and Linux builders."
           }
       # The selector reads this step's successful conclusion on Windows.
-      - name: Confirm builder readiness
+      - name: Ready for builds
         if: runner.os != 'Windows' || steps.capacity.outputs.ready == 'true'
         shell: bash
         run: |
