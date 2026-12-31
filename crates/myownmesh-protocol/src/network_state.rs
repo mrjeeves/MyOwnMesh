@@ -1293,6 +1293,39 @@ mod tests {
             .unwrap()
         }
         #[test]
+        fn limiting_and_restoring_use_the_protected_role_rule() {
+            let key = owner_key();
+            let s = enable(&closed_state(), &key);
+            let target = fixture_key(2).1;
+            let action = ApprovalAction::RoleGrant {
+                target: target.clone(),
+                role: Role::Limited,
+            };
+            let bare = signed_action(
+                &s,
+                1,
+                TransitionVariant::RoleGrant {
+                    target: target.clone(),
+                    role: Role::Limited,
+                },
+                9,
+            );
+            assert!(replay(&s, bare).is_err());
+            let limited = replay(&s, approved(&s, &key, action)).unwrap();
+            let bare = signed_action(
+                &limited,
+                1,
+                TransitionVariant::RoleRevoke {
+                    target: target.clone(),
+                },
+                10,
+            );
+            assert!(replay(&limited, bare).is_err());
+            let lift = ApprovalAction::RoleRevoke { target };
+            assert!(replay(&limited, approved(&limited, &key, lift)).is_ok());
+        }
+
+        #[test]
         fn opt_in_preserves_exact_member_history_and_requires_new_removals_to_be_signed() {
             let mut s = closed_state();
             let key = owner_key();

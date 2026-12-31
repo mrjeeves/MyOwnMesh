@@ -183,10 +183,12 @@ impl NetworkState {
             }
             ApprovalMode::Approval
         } else if current == Role::Controller
+            || (current == Role::Limited
+                && matches!(t.variant, TransitionVariant::RoleRevoke { .. }))
             || matches!(
                 t.variant,
                 TransitionVariant::RoleGrant {
-                    role: Role::Controller,
+                    role: Role::Controller | Role::Limited,
                     ..
                 }
             )
