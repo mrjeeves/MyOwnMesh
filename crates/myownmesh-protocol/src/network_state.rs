@@ -102,6 +102,10 @@ impl NetworkKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    /// Closed-network endpoint. May receive sessions and reply, but never
+    /// inherits permission to initiate control of other fleet devices.
+    /// Applications can still authorize a specific share or support grant.
+    Limited,
     /// No roster-edit authority. May *propose* additions to an
     /// owner/controller for co-signature.
     #[default]
@@ -120,17 +124,24 @@ impl Role {
     /// quorum checks ("can `granter` grant `target`?").
     pub fn rank(self) -> u8 {
         match self {
+            Role::Limited => 0,
             Role::Member => 1,
             Role::Controller => 2,
             Role::Owner => 3,
         }
     }
 
+    /// Consult only for a verified member of this closed network. This
+    /// concerns ambient application access, not transport or explicit grants.
+    pub fn inherits_fleet_access(self) -> bool {
+        matches!(self, Role::Member | Role::Controller | Role::Owner)
+    }
+
     /// True if a peer holding `self` has authority to grant `target`
     /// in a closed network. Members can grant nothing. Otherwise
     /// the rank must be ≥ the target rank.
     pub fn can_grant(self, target: Role) -> bool {
-        if self == Role::Member {
+        if !matches!(self, Role::Owner | Role::Controller) {
             return false;
         }
         self.rank() >= target.rank()
@@ -246,6 +257,7 @@ pub fn transition_payload(network_id: &str, variant: &TransitionVariant) -> Vec<
             "role_grant|target={}|role={}",
             target,
             match role {
+                Role::Limited => "limited",
                 Role::Member => "member",
                 Role::Controller => "controller",
                 Role::Owner => "owner",
@@ -468,6 +480,17 @@ impl NetworkState {
     pub fn role_of(&self, pubkey: &str) -> Role {
         self.roles.get(pubkey).copied().unwrap_or(Role::Member)
     }
+
+    /// Application-level default for a verified and projected closed
+    /// network. Unlike role_of, a missing device never defaults to Member.
+    /// A false result still permits a separately authorized capability.
+    pub fn inherits_fleet_access(&self, peer: &str) -> bool {
+        self.kind == NetworkKind::Closed
+            && self
+                .roles
+                .get(peer)
+                .is_some_and(|role| role.inherits_fleet_access())
+    }
 }
 
 // ---- split-id derivation -------------------------------------------
@@ -678,7 +701,8 @@ pub fn verify_quorum(state_before: &NetworkState, transition: &Transition) -> Re
         }
         (
             TransitionVariant::RoleGrant {
-                role: Role::Member, ..
+                role: Role::Member | Role::Limited,
+                ..
             },
             NetworkKind::Closed,
         ) => {
@@ -687,6 +711,17 @@ pub fn verify_quorum(state_before: &NetworkState, transition: &Transition) -> Re
                     "grant member needs ≥ 1 controller or owner signature".into(),
                 ));
             }
+        }
+        (
+            TransitionVariant::RoleGrant {
+                role: Role::Limited,
+                ..
+            },
+            NetworkKind::Open | NetworkKind::Silent,
+        ) => {
+            return Err(Error::Protocol(
+                "limited roles require a closed network".into(),
+            ));
         }
         (TransitionVariant::RoleGrant { .. }, NetworkKind::Open | NetworkKind::Silent) => {
             // Roles are cosmetic on open networks. Any member signs.
@@ -707,7 +742,7 @@ pub fn verify_quorum(state_before: &NetworkState, transition: &Transition) -> Re
                         ));
                     }
                 }
-                Role::Controller | Role::Member => {
+                Role::Controller | Role::Member | Role::Limited => {
                     if !signers.iter().any(|s| controllers_and_owners.contains(s)) {
                         return Err(Error::Protocol(
                             "revoke controller/member needs ≥ 1 controller or owner signature"
@@ -734,7 +769,7 @@ pub fn verify_quorum(state_before: &NetworkState, transition: &Transition) -> Re
                         ));
                     }
                 }
-                Role::Controller | Role::Member => {
+                Role::Controller | Role::Member | Role::Limited => {
                     if !signers.iter().any(|s| controllers_and_owners.contains(s)) {
                         return Err(Error::Protocol(
                             "evict controller/member needs ≥ 1 controller or owner signature"
@@ -932,6 +967,9 @@ fn member_entry_key(t: &Transition) -> String {
 /// member-tier change (admit/remove of a plain member) rather than a
 /// governance-tier one (kind change, owner/manager grant, owner/manager
 /// removal, or split). Drives [`split_member_tier`].
+// Limited is an explicit governance restriction. Ordinary unordered member
+// grants (including delayed admissions) cannot overwrite it. Only an explicit
+// role change can lift it. Eviction also fences earlier member grants.
 fn is_member_tier(variant: &TransitionVariant, target_role: Role) -> bool {
     match variant {
         TransitionVariant::RoleGrant {
@@ -1126,6 +1164,65 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
 
+    #[test]
+    fn limited_endpoint_survives_projection_without_inheriting_control() {
+        let s = closed_state();
+        let kvm = fixture_key(2).1;
+        let grant = |role| {
+            signed_action(
+                &s,
+                1,
+                TransitionVariant::RoleGrant {
+                    target: kvm.clone(),
+                    role,
+                },
+                3,
+            )
+        };
+        assert_eq!(
+            serde_json::to_string(&Role::Limited).unwrap(),
+            "\"limited\""
+        );
+        assert!(!Role::Limited.inherits_fleet_access());
+        assert!(Role::Member.inherits_fleet_access());
+        assert!(!s.inherits_fleet_access(&kvm));
+        assert!(s.inherits_fleet_access(&fixture_key(1).1));
+        assert!(!Role::Limited.can_grant(Role::Limited));
+        assert!(!Role::Member.can_grant(Role::Limited));
+        assert!(Role::Controller.can_grant(Role::Limited));
+        let ordinary = grant(Role::Member);
+        let mut log = s.transitions.clone();
+        log.push(grant(Role::Limited));
+        let mut replay = verify_log(&s.network_id, &log).unwrap();
+        replay.project_members(&[], std::slice::from_ref(&ordinary), 10);
+        assert_eq!(replay.roles.get(&kvm), Some(&Role::Limited));
+        assert!(!replay.inherits_fleet_access(&kvm));
+        assert!(replay.role_witness(&[], &ordinary.variant, &kvm).is_none());
+        let promote = signed_action(
+            &replay,
+            1,
+            TransitionVariant::RoleRevoke {
+                target: kvm.clone(),
+            },
+            4,
+        );
+        let mut lifted = apply_transition(replay.clone(), &promote);
+        lifted.project_members(&[], std::slice::from_ref(&ordinary), 10);
+        assert_eq!(lifted.roles.get(&kvm), Some(&Role::Member));
+        let evict = signed_action(
+            &replay,
+            1,
+            TransitionVariant::Evict {
+                target: kvm.clone(),
+            },
+            4,
+        );
+        log.push(evict);
+        let mut gone = verify_log(&s.network_id, &log).unwrap();
+        assert!(gone.project_members(&[], &[ordinary], 10).contains(&kvm));
+        assert!(!gone.roles.contains_key(&kvm));
+        assert!(!gone.inherits_fleet_access(&kvm));
+    }
     mod owner_approval {
         use super::*;
         use data_encoding::BASE64;

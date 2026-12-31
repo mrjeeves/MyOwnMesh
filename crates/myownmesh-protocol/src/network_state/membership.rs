@@ -200,7 +200,7 @@ impl NetworkState {
     pub fn check_authority(&self, t: &Transition) -> Result<()> {
         if let TransitionVariant::RoleGrant {
             target,
-            role: Role::Controller,
+            role: Role::Controller | Role::Limited,
         } = &t.variant
         {
             if self.role_of(target) == Role::Owner
@@ -242,7 +242,7 @@ impl NetworkState {
         }
         if let TransitionVariant::RoleGrant {
             target,
-            role: Role::Controller | Role::Owner,
+            role: Role::Controller | Role::Owner | Role::Limited,
         } = &t.variant
         {
             if self.transitions.iter().any(|previous| {
@@ -414,7 +414,7 @@ pub fn merge_governance(
         if !matches!(
             action.variant,
             TransitionVariant::RoleGrant {
-                role: Role::Owner | Role::Controller,
+                role: Role::Owner | Role::Controller | Role::Limited,
                 ..
             } | TransitionVariant::RoleRevoke { .. }
                 | TransitionVariant::Evict { .. }

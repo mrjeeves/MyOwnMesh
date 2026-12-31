@@ -77,7 +77,7 @@ pub enum GovernanceCmd {
         #[arg(long)]
         mfa_code: Option<String>,
     },
-    /// Propose granting `target` a role: `member` | `controller` | `owner`.
+    /// Propose granting `target` a role: `limited` | `member` | `controller` | `owner`.
     GrantRole {
         network: String,
         target: String,
@@ -409,10 +409,11 @@ fn parse_kind(s: &str) -> Result<myownmesh_core::NetworkKind> {
 /// Parse a CLI role argument.
 fn parse_role(s: &str) -> Result<myownmesh_core::Role> {
     match s.to_ascii_lowercase().as_str() {
+        "limited" => Ok(myownmesh_core::Role::Limited),
         "member" => Ok(myownmesh_core::Role::Member),
         "controller" => Ok(myownmesh_core::Role::Controller),
         "owner" => Ok(myownmesh_core::Role::Owner),
-        other => bail!("invalid role '{other}' — expected member | controller | owner"),
+        other => bail!("invalid role '{other}' — expected limited | member | controller | owner"),
     }
 }
 

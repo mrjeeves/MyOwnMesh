@@ -42,3 +42,11 @@ Other actions use `role_grant` with a target and role, `role_revoke` or `evict` 
 Policy transitions commit to the previous history and exact retained member records. Controller and owner edits bind to their governance history. Membership edits bind to the policy, authority term and removal receipts. Replay checks signatures without expiring historical entries. Divergent protected branches fail closed. Coordinate concurrent policy edits and reconcile stale devices before issuing more changes.
 
 The first policy is authorized by the existing owner's identity. Until that first enrollment, keep local daemon access restricted. The policy does not protect a lost device profile, guarantee availability or prevent a separate network from being created. A new peer needs the correct history from a trusted source. Installing a newer daemon does not enroll AMS keys or migrate existing custody MFA.
+
+## Limited endpoints
+
+Limited is an independent opt-in role for a device such as a KVM. A controller or owner can grant it on a closed network. The device remains reachable, can reply and has no roster authority. Granting ordinary membership again does not lift an existing restriction. Explicitly revoke the Limited role to return to prior member access, or evict to end membership.
+
+Use the projected NetworkState::inherits_fleet_access(peer) for automatic application privileges. Check the actual authenticated requester. The role_of helper defaults absent entries to Member and cannot establish membership. A Limited endpoint can still receive an explicit device share or Support grant. Eviction preserves separately issued device grants until revoked or expired. No application share may confer membership.
+
+MyOwnMesh transports messages. Receivers such as AMS must distinguish control requests from responses and enforce the grant on each resource. Update every receiver before assigning this role. Legacy clients cannot verify the new role. The role does not switch on owner policy or change existing members.

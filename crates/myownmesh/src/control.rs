@@ -1022,7 +1022,9 @@ async fn dispatch(state: &Arc<ControlState>, req: Request) -> Response {
         },
         Request::RosterList { network } => match state.registry.get(&network) {
             Some(net) => match net.roster_list().await {
-                Ok(list) => Response::ok(serde_json::json!({ "roster": list })),
+                Ok(list) => {
+                    Response::ok(serde_json::json!({ "roster": list, "supports_limited": true }))
+                }
                 Err(e) => Response::err(e.to_string()),
             },
             None => Response::err(format!("unknown network: {network}")),

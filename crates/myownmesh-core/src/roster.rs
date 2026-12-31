@@ -164,6 +164,7 @@ const ROSTER_MERKLE_V: &str = "v1";
 
 fn role_tag(r: crate::network_state::Role) -> &'static str {
     match r {
+        crate::network_state::Role::Limited => "limited",
         crate::network_state::Role::Member => "member",
         crate::network_state::Role::Controller => "controller",
         crate::network_state::Role::Owner => "owner",
