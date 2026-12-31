@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+web-time = "1.1"
 
 rustls = { workspace = true, optional = true }
 ring = { version = "0.17.14", features = ["wasm32_unknown_unknown_js"], optional = true }

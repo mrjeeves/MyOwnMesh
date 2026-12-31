@@ -135,32 +135,48 @@ certificate chain rooted at the founder:
 
 | Section | What it holds | Who signs | Convergence |
 |---|---|---|---|
-| **governance log** (`transitions`) | kind changes, **owner** + **manager** (controller) grants/revokes/evicts, splits | ≥ 1 **owner** for an owner grant/revoke; ≥ 1 **controller or owner** for a manager grant/revoke (flat peer authority, single-signer) | strict-prefix-extend: a peer can only *extend* the shared prefix, never rewrite the genesis (and the owner it elected) |
-| **member log** (`member_log`) | per-member admit/remove entries | any one owner/manager (≥1 authority) | **union-merge**: every distinct entry from either side is kept, deduped by content; latest-per-device wins (removals are tombstones) |
+| **governance log** (`transitions`) | Network policy, owners, managers and splits | An owner for owner changes, a manager or owner for manager changes | Verify the shared founder and replay compatible branches of role changes |
+| **member log** (`member_log`) | Ordinary member admissions and removals | A manager or owner | Merge verified decisions. A concurrent removal wins over an admission that did not observe it |
 
-This is the cert chain in motion: the **owner** is the root and issues
-**managers** (governance log); a **manager** issues **members** (member
-log). Every member re-verifies the whole chain from genesis —
-`verify_log` for the governance log, `verify_member_log` for the member
-log — so authority over the *messenger* is never authority over the
-*data*. The data itself must be signed by the right tier: a member who
-gossips a roster entry, or a manager who tries to grant `controller` in
-the member log, produces something every honest peer ignores.
+**What happens after a disconnect?** Devices compare a digest of their
+histories as well as the roster and counts. A matching count alone cannot
+detect two owners making different changes offline. Peers check both
+histories independently and replay compatible role changes in a deterministic
+order. They refuse a different founding history, incompatible policy changes
+or removals that cannot be verified together. An explicit re-admission can
+restore access once its author has seen the removal.
 
-**Why two logs.** Owner and manager changes are rare and sit at the
-root/intermediate tiers of the cert chain, so the governance log is a
-single strict-prefix chain and a fork is rejected outright. (Authority
-there is still flat and single-signer — any owner mints owners, any
-manager mints managers — the strict-prefix shape is about ordering the
-rare high-tier changes, not about requiring a quorum.) Member changes are
-frequent and **multi-writer**: two managers, each
-offline, can admit different members at the same time. A strict-prefix
-log would fork on that and neither side would adopt the other; the
-union-merged member log keeps both admissions and converges with no
-fork. Per-device identity keys throughout — being admitted to a role
-adds *your* pubkey to that tier's authorized signer set and you sign
-with your own key, so there are no shared secrets to leak or rotate and
-every change is attributable to a specific device.
+**What happens when a manager steps down?** Upgraded writers add a signed
+`witness` to role changes. It binds the network, action, timestamp and
+signer's grant of authority. A demotion or eviction also confirms the exact
+member decisions by that manager that the deciding authority has verified.
+These decisions survive the change in authority. A former manager cannot
+authorize a new action by supplying an earlier clock time. An action unseen
+by the deciding authority may need a current owner to confirm it again.
+
+**Upgrading.** Membership entries must have the right shape, an authorized
+signature and a timestamp no more than five minutes ahead of the local
+clock. Startup checks saved entries too. The original action signatures
+are retained for older readers. Older builds cannot enforce the additional
+checks and may discard the witness when forwarding history. Legacy-only
+records lack signed ordering information and retain the existing
+equal-second admission rule. Review prior removals after upgrading, especially
+if the manager was already demoted. Reissue uncertain decisions from a
+current owner. Upgrade all writers before relying on removal precedence.
+
+**For Rust integrators.** The optional wire fields have Serde defaults.
+Update struct literals for `Transition`, `Proposal`, the proposal and
+acknowledgment messages (`witness`), and `NetworkStateBroadcast`
+(`history_root`). Use `merge_governance` with the trusted local history and
+then `project_members` with both member logs. Persist the resulting verified
+state. The low-level `merge_member_logs` helper only deduplicates records.
+Use `witness_role_change` for new decisions. When keys stay in an external
+keystore, prepare the evidence with `role_witness`, sign the bytes from
+`RoleWitness::payload`, and supply the returned signature alongside
+the ordinary action signature.
+
+Membership has no expiration in this version. A disconnected verifier
+cannot enforce a removal until it receives the signed evidence.
 
 Members that can't write to the roster can still **propose** an addition
 and surface it as an Approval-tab entry on every controller/owner; the
@@ -174,18 +190,13 @@ carries the kind (`closed`) and the initial owner list, both signed
 under `SIGN_DOMAIN_TAG_STATE = "myownmesh-network-state-v1:"` by
 the founder.
 
-From that point forward:
+One current owner can appoint another owner. A manager or owner can
+appoint another manager or admit a member. A role removal requires the
+corresponding authority. Evicting a manager also removes ordinary network
+access. Demotion alone leaves the person a member.
 
-- New `controller` (manager) grants need ≥1 `owner` signature, and
-  ride the **governance log**.
-- New `owner` grants need every current owner's signature, on the
-  governance log.
-- **Member admits ride the member log**: a single owner/manager signs
-  the admit and the union-merged member log converges it to everyone —
-  see [Closed networks](#closed-networks-a-two-log-cert-chain).
-- Removals of any role need the same authority as additions of that
-  role (a member removal is a tombstone in the member log; an
-  owner/manager removal rides the governance log).
+For recovery, keep a second owner on an independently secured device.
+An owner has full authority over network membership.
 
 ## Network-kind transitions
 

@@ -62,12 +62,17 @@ pub struct NetworkStateBroadcast {
     /// roster. Receivers compare to their own; equal roots = caught
     /// up, unequal = trigger a `RosterRequest`.
     pub roster_root: String,
+    /// Filled by upgraded senders so equal-length forks trigger reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_root: Option<String>,
 }
 
 /// "I propose this transition." Signed by the proposer; one of the
 /// signatures in the eventual ratified [`crate::Transition`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkStateProposeMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<crate::network_state::RoleWitness>,
     /// Random per-proposal id. Receivers track by this so an ack
     /// targeting an unknown id is dropped.
     pub proposal_id: String,
@@ -90,6 +95,8 @@ pub struct NetworkStateProposeMessage {
 /// satisfied (or, on a single deny, gives up).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkStateAckMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<crate::network_state::RoleWitness>,
     pub proposal_id: String,
     pub signer: String,
     pub decision: AckDecision,

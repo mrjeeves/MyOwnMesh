@@ -26,6 +26,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
+mod membership;
+pub use membership::{history_root, merge_governance, RoleWitness};
+
 /// Domain-separation tag prefixed to every signed state-transition
 /// payload. Distinct from [`crate::SIGN_DOMAIN_TAG`] so a signature
 /// from one protocol step (e.g. the per-peer handshake) cannot be
@@ -38,6 +41,21 @@ pub const SIGN_DOMAIN_TAG_STATE: &str = "myownmesh-network-state-v1:";
 /// and the multi-writer `member_log`. A v1 file still loads — [`load`] migrates
 /// it via [`split_member_tier`] — so the bump is a forward, not a break.
 pub const NETWORK_STATE_VERSION: u32 = 2;
+
+/// Allow modest clock drift and several same-second edits, without letting
+/// an outlier set a permanent high-water mark for a device.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
+
+pub fn unix_seconds() -> u64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn timestamp_allowed(at: u64, now: u64) -> bool {
+    at <= now.saturating_add(MAX_CLOCK_SKEW_SECS)
+}
 
 // ---- kinds + roles --------------------------------------------------
 
@@ -122,6 +140,9 @@ impl Role {
 /// re-verify the authority chain back to the founder.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Transition {
+    /// Additional signed ordering and authority evidence from upgraded writers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<RoleWitness>,
     /// Unix-seconds at which the proposer floated this transition.
     pub at: u64,
     pub variant: TransitionVariant,
@@ -283,6 +304,8 @@ pub fn transition_payload(network_id: &str, variant: &TransitionVariant) -> Vec<
 /// it).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Proposal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<RoleWitness>,
     /// Random per-proposal id. Used to dedupe acks; the engine drops
     /// any ack referencing an unknown id.
     pub id: String,
@@ -331,16 +354,15 @@ pub struct NetworkState {
     /// authority; absence defaults to `Member`.
     pub roles: std::collections::BTreeMap<String, Role>,
     /// Append-only signed **governance** log: kind changes, owner and manager
-    /// (controller) grants/revokes/evicts, and splits. Strict-prefix-extend on
-    /// adoption — the slow-changing root + intermediate tiers of the cert
-    /// chain. Most recent last.
+    /// (controller) grants/revokes/evicts, and splits. A common founder is
+    /// required. Compatible concurrent role changes are replayed on merge.
     pub transitions: Vec<Transition>,
     /// Signed **member** log: per-entry admits (`RoleGrant{Member}`) and
     /// removals (`RoleRevoke`/`Evict`) of plain members, each authored by a
     /// single owner/manager. Multi-writer: union-merged on adoption so
     /// distributed managers can admit concurrently (offline) without forking —
     /// the leaf tier of the cert chain. Projected via [`verify_member_log`];
-    /// merged via [`merge_member_logs`]. `#[serde(default)]` so a pre-split
+    /// merged via [`NetworkState::verified_members`]. `#[serde(default)]` so a pre-split
     /// (legacy single-log) state still loads, then [`split_member_tier`]
     /// migrates it.
     #[serde(default)]
@@ -385,7 +407,10 @@ impl NetworkState {
     /// restore and gossip. A repeated event can mask a new grant or eviction
     /// when comparing lengths, so compare the signed entries themselves.
     pub fn merge_members(&mut self, incoming: &[Transition]) -> bool {
-        let merged = merge_member_logs(&self.member_log, incoming);
+        let Ok(verified) = verify_log(&self.network_id, &self.transitions) else {
+            return false;
+        };
+        let merged = verified.verified_members(&self.member_log, incoming, unix_seconds());
         if merged == self.member_log {
             return false;
         }
@@ -393,9 +418,43 @@ impl NetworkState {
         true
     }
 
-    /// Role for a peer in this network. Returns [`Role::Member`]
-    /// when the peer is not in the `roles` map (the default for
-    /// open networks and for un-promoted members on closed ones).
+    /// Call on a verified governance projection. Filter *both* inputs, since
+    /// older versions persisted unverified data. A rejected record must not
+    /// enter ordering, deduplication, disk state or subsequent gossip.
+    pub fn verified_members(
+        &self,
+        local: &[Transition],
+        incoming: &[Transition],
+        now: u64,
+    ) -> Vec<Transition> {
+        let mut by_key = std::collections::BTreeMap::new();
+        for entry in local.iter().chain(incoming) {
+            // Resolve exact duplicates only against previously accepted rows.
+            // An invalid record can never reserve a slot ahead of a valid one.
+            let key = member_entry_key(entry);
+            if let std::collections::btree_map::Entry::Vacant(slot) = by_key.entry(key) {
+                if self.accepts_member(entry, now) {
+                    slot.insert(entry.clone());
+                }
+            }
+        }
+        // A pre-witness peer can echo the v1 representation. Counting that
+        // as a new removal would undo an explicit re-admission.
+        let legacy_copies: Vec<_> = by_key
+            .values()
+            .filter(|e| e.witness.is_some())
+            .map(|e| {
+                let mut legacy = e.clone();
+                legacy.witness = None;
+                member_entry_key(&legacy)
+            })
+            .collect();
+        for key in legacy_copies {
+            by_key.remove(&key);
+        }
+        by_key.into_values().collect()
+    }
+
     pub fn role_of(&self, pubkey: &str) -> Role {
         self.roles.get(pubkey).copied().unwrap_or(Role::Member)
     }
@@ -462,6 +521,9 @@ pub fn verify_transition_signatures(network_id: &str, transition: &Transition) -
     }
     if transition.signers.is_empty() {
         return Err(Error::Protocol("transition has no signers".to_string()));
+    }
+    if let Some(witness) = &transition.witness {
+        witness.verify(network_id, transition)?;
     }
     let payload = transition_payload(network_id, &transition.variant);
     for (signer, sig) in transition.signers.iter().zip(&transition.signatures) {
@@ -817,9 +879,27 @@ pub fn apply_transition(mut state: NetworkState, t: &Transition) -> NetworkState
 /// out from under a node that already holds one.
 pub fn verify_log(network_id: &str, transitions: &[Transition]) -> Result<NetworkState> {
     let mut state = NetworkState::empty_for(network_id);
+    let now = unix_seconds();
     for t in transitions {
+        if !timestamp_allowed(t.at, now) {
+            return Err(Error::Protocol(
+                "governance timestamp exceeds clock tolerance".into(),
+            ));
+        }
+        if matches!(
+            t.variant,
+            TransitionVariant::RoleGrant {
+                role: Role::Member,
+                ..
+            }
+        ) {
+            return Err(Error::Protocol(
+                "member grant outside the member log".into(),
+            ));
+        }
         verify_transition_signatures(network_id, t)?;
         verify_quorum(&state, t)?;
+        state.check_authority(t)?;
         state = apply_transition(state, t);
     }
     Ok(state)
@@ -854,7 +934,11 @@ fn is_member_tier(variant: &TransitionVariant, target_role: Role) -> bool {
 
 /// The pubkey a member-tier transition acts on, if it is one.
 fn member_entry_target(t: &Transition) -> Option<&str> {
-    match &t.variant {
+    action_target(&t.variant)
+}
+
+fn action_target(variant: &TransitionVariant) -> Option<&str> {
+    match variant {
         TransitionVariant::RoleGrant { target, .. }
         | TransitionVariant::RoleRevoke { target }
         | TransitionVariant::Evict { target } => Some(target.as_str()),
@@ -890,36 +974,25 @@ pub fn proposal_timestamp(
     };
     let newest = member_log
         .iter()
+        .filter(|t| timestamp_allowed(t.at, now))
         .filter(|t| member_entry_target(t) == Some(target.as_str()))
         .map(|t| t.at)
         .max()
         .unwrap_or(0);
-    let next = newest.checked_add(1).ok_or_else(|| {
-        Error::Other("cannot order a change after the maximum membership timestamp".into())
-    })?;
-    Ok(now.max(next))
+    // Do not let a decision right at the allowed clock boundary prohibit
+    // removal. Signed concurrent removals take precedence at that boundary.
+    Ok(now
+        .max(newest.saturating_add(1))
+        .min(now.saturating_add(MAX_CLOCK_SKEW_SECS)))
 }
 
 /// Project the member-tier log against the governance state, returning the set
 /// of devices that currently hold membership.
 ///
-/// The member tier is **multi-writer**: any current owner or manager
-/// (controller) may author an admit (`RoleGrant{Member}`) or a removal
-/// (`RoleRevoke`/`Evict`) of a member, each entry individually signed by its
-/// author. Entries from every author merge by union; for a given device the
-/// latest entry (by `at`, then [`member_entry_key`]) wins, so an admit and a
-/// later removal converge to "removed" regardless of the order two peers
-/// received them — the property a strict-prefix log can't give concurrent
-/// writers.
-///
-/// Authority is evaluated against the *current* governance roles: an entry
-/// counts only if at least one of its signers is presently an owner or manager,
-/// and only `Member` may be granted here (owner/manager grants live in the
-/// owner-signed governance log). Any entry that fails its signature, authority,
-/// or shape check is silently skipped — never counted, but also never able to
-/// poison the rest of the set, so one malformed entry can't deny-of-service the
-/// whole membership. Skipped entries stay in the log and are re-evaluated as
-/// governance converges (e.g. once the manager who authored them is known).
+/// Member admissions and removals are multi-writer. An upgraded admission
+/// must name the removals it supersedes. See [`RoleWitness`].
+/// Only validated entries participate in ordering or storage. A bad record
+/// does not prevent unrelated decisions from converging.
 pub fn verify_member_log(
     gov: &NetworkState,
     member_log: &[Transition],
@@ -944,84 +1017,26 @@ pub fn member_log_removed(
 ) -> std::collections::BTreeSet<String> {
     member_log_verdict(gov, member_log, network_id)
         .into_iter()
-        .filter(|(_, p)| !*p)
+        .filter(|(key, present)| !*present && gov.role_of(key) == Role::Member)
         .map(|(k, _)| k)
         .collect()
 }
 
-/// The member-tier verdict: device → currently a member (`true`) or explicitly
-/// removed (`false`). Only entries that verify and are authored by a current
-/// owner/manager count; for each device the latest such entry (by `at`, then a
-/// stable key) wins. A device with no authorised member-tier entry does not
-/// appear at all.
+/// Device → present (`true`) or removed (`false`), including authority
+/// evictions even if a peer omits the duplicate from the member tier.
 pub fn member_log_verdict(
     gov: &NetworkState,
     member_log: &[Transition],
     network_id: &str,
 ) -> std::collections::BTreeMap<String, bool> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let authorities: BTreeSet<&str> = gov
-        .roles
-        .iter()
-        .filter(|(_, r)| matches!(r, Role::Controller | Role::Owner))
-        .map(|(k, _)| k.as_str())
-        .collect();
-
-    // Deterministic order: by timestamp, then tombstones *before* grants,
-    // then a stable per-entry key. The middle term is the tie-break that
-    // matters: the fold below is last-writer-wins, so at an equal `at` the
-    // grant is applied after the tombstone and membership survives. Live
-    // authoring stamps member-tier entries strictly past the newest existing
-    // entry, so an evict that *means* to remove a member always lands later
-    // than the grant it removes — an equal-stamp pair only arises from legacy
-    // logs where a re-admit raced its evict inside one wall-clock second (or
-    // the authors' clocks were skewed), and there the re-admit was the later
-    // intent. Letting the tombstone win that tie is what silently stranded
-    // devices out of every fleet roster on upgrade (remote control refused
-    // fleet-wide while video kept streaming).
-    let is_member_grant = |t: &&Transition| {
-        matches!(
-            t.variant,
-            TransitionVariant::RoleGrant {
-                role: Role::Member,
-                ..
-            }
-        )
-    };
-    let mut ordered: Vec<&Transition> = member_log.iter().collect();
-    ordered.sort_by(|a, b| {
-        a.at.cmp(&b.at)
-            .then_with(|| is_member_grant(a).cmp(&is_member_grant(b)))
-            .then_with(|| member_entry_key(a).cmp(&member_entry_key(b)))
-    });
-
-    let mut present: BTreeMap<String, bool> = BTreeMap::new();
-    for t in ordered {
-        // Skip anything that doesn't cleanly verify — fail-safe, never fatal.
-        if verify_transition_signatures(network_id, t).is_err() {
-            continue;
-        }
-        if !t.signers.iter().any(|s| authorities.contains(s.as_str())) {
-            continue;
-        }
-        match &t.variant {
-            TransitionVariant::RoleGrant {
-                target,
-                role: Role::Member,
-            } => {
-                present.insert(target.clone(), true);
-            }
-            TransitionVariant::RoleRevoke { target } | TransitionVariant::Evict { target } => {
-                present.insert(target.clone(), false);
-            }
-            // A controller/owner grant, kind change, or split is not a
-            // member-tier change — ignored here (those ride the governance log).
-            _ => {}
-        }
+    if network_id != gov.network_id {
+        return Default::default();
     }
-    present
+    let verified = gov.verified_members(&[], member_log, unix_seconds());
+    gov.verified_verdict(&verified)
 }
 
+/// Structural union only. For untrusted input use [`NetworkState::verified_members`].
 /// Union-merge two member-tier logs: keep every distinct entry from either
 /// side, deduped by [`member_entry_key`]. Commutative and idempotent, so two
 /// managers' concurrent admissions converge without the fork a strict-prefix
@@ -1208,6 +1223,7 @@ mod tests {
         };
         let sig = sign_transition("net-1", &variant, &sk);
         let t = Transition {
+            witness: None,
             at: 0,
             variant,
             signers: vec![pk],
@@ -1229,6 +1245,7 @@ mod tests {
         // Same signers + sigs, but the variant has been swapped.
         // The signed payload no longer matches — sig should fail.
         let tampered = Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::KindChange {
                 to: NetworkKind::Open,
@@ -1253,6 +1270,7 @@ mod tests {
             &sk,
         );
         let t = Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::KindChange {
                 to: NetworkKind::Closed,
@@ -1292,6 +1310,7 @@ mod tests {
         let (_, pk) = fixture_key(7);
         let state = NetworkState::empty_for("net-1");
         let t = Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::KindChange {
                 to: NetworkKind::Closed,
@@ -1314,6 +1333,7 @@ mod tests {
         let state = NetworkState::empty_for("net-1");
 
         let close = |signers: Vec<String>| Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::KindChange {
                 to: NetworkKind::Closed,
@@ -1352,6 +1372,7 @@ mod tests {
         };
         let payload = transition_payload(net, &variant);
         let genesis = Transition {
+            witness: None,
             at: 1,
             variant,
             signers: vec![alice.clone(), bob.clone()],
@@ -1391,6 +1412,7 @@ mod tests {
         let signed = |variant: TransitionVariant, at: u64| {
             let payload = transition_payload(net, &variant);
             Transition {
+                witness: None,
                 at,
                 signatures: vec![crate::signing::sign_with(&owner_sk, &payload)],
                 signers: vec![owner.clone()],
@@ -1450,6 +1472,7 @@ mod tests {
         let signed = |variant: TransitionVariant, at: u64| {
             let payload = transition_payload(net, &variant);
             Transition {
+                witness: None,
                 at,
                 signatures: vec![crate::signing::sign_with(&owner_sk, &payload)],
                 signers: vec![owner.clone()],
@@ -1505,6 +1528,7 @@ mod tests {
         state.roles.insert(controller.clone(), Role::Controller);
 
         let grant_controller = |signer: &str| Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::RoleGrant {
                 target: candidate.clone(),
@@ -1537,6 +1561,7 @@ mod tests {
         state.roles.insert(controller.clone(), Role::Controller);
 
         let grant_owner = |signers: Vec<String>| Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::RoleGrant {
                 target: candidate.clone(),
@@ -1557,6 +1582,7 @@ mod tests {
         let (_, pk) = fixture_key(7);
         let s = NetworkState::empty_for("net-1");
         let t = Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::KindChange {
                 to: NetworkKind::Closed,
@@ -1582,6 +1608,7 @@ mod tests {
 
         // A member-only signer can't evict.
         let t_bad = Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::Evict {
                 target: target.clone(),
@@ -1593,6 +1620,7 @@ mod tests {
 
         // The owner can — single-signer, the fleet's lost-device kick.
         let t_ok = Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::Evict { target },
             signers: vec![owner],
@@ -1624,6 +1652,7 @@ mod tests {
             verify_quorum(
                 &state,
                 &Transition {
+                    witness: None,
                     at: 0,
                     variant: TransitionVariant::Evict {
                         target: target.to_string(),
@@ -1667,6 +1696,7 @@ mod tests {
         s.kind = NetworkKind::Closed;
         s.roles.insert("alice".into(), Role::Controller);
         let t = Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::Evict {
                 target: "alice".into(),
@@ -1686,6 +1716,7 @@ mod tests {
         let mut s = NetworkState::empty_for("net-1");
         s.kind = NetworkKind::Closed;
         let t = Transition {
+            witness: None,
             at: 0,
             variant: TransitionVariant::RoleGrant {
                 target: "alice".into(),
@@ -1728,6 +1759,7 @@ mod tests {
             to: NetworkKind::Closed,
         };
         let t0 = Transition {
+            witness: None,
             at: 1,
             variant: v0.clone(),
             signers: vec![owner.clone()],
@@ -1739,6 +1771,7 @@ mod tests {
             role: Role::Controller,
         };
         let t1 = Transition {
+            witness: None,
             at: 2,
             variant: v1.clone(),
             signers: vec![owner.clone()],
@@ -1792,6 +1825,7 @@ mod tests {
         };
         // Quorum only — signature validity is a separate check.
         let by = |signer: &str| Transition {
+            witness: None,
             at: 5,
             variant: v.clone(),
             signers: vec![signer.to_string()],
@@ -1811,6 +1845,7 @@ mod tests {
             to: crate::config::TopologyMode::FullMesh,
         };
         let t = Transition {
+            witness: None,
             at: 1,
             variant: v,
             signers: vec![anyone],
@@ -1832,6 +1867,7 @@ mod tests {
             to: NetworkKind::Closed,
         };
         let t0 = Transition {
+            witness: None,
             at: 1,
             variant: v0.clone(),
             signers: vec![owner.clone()],
@@ -1840,6 +1876,7 @@ mod tests {
         let mode = hubs_mode(&[&hub_a, &owner], Some(2));
         let v1 = TransitionVariant::TopologyChange { to: mode.clone() };
         let t1 = Transition {
+            witness: None,
             at: 2,
             variant: v1.clone(),
             signers: vec![owner.clone()],
@@ -1853,6 +1890,7 @@ mod tests {
             to: crate::config::TopologyMode::FullMesh,
         };
         let t2 = Transition {
+            witness: None,
             at: 3,
             variant: v2.clone(),
             signers: vec![mallory.clone()],
@@ -1915,6 +1953,7 @@ mod tests {
             role: Role::Member,
         };
         Transition {
+            witness: None,
             at,
             signers: vec![author_pk.to_string()],
             signatures: vec![sign_transition(net, &v, author_sk)],
@@ -1933,6 +1972,7 @@ mod tests {
             target: target.to_string(),
         };
         Transition {
+            witness: None,
             at,
             signers: vec![author_pk.to_string()],
             signatures: vec![sign_transition(net, &v, author_sk)],
@@ -1960,6 +2000,7 @@ mod tests {
         let admit = member_grant(net, &a, &owner_sk, &owner, 100);
         let demote = TransitionVariant::RoleRevoke { target: a.clone() };
         let revoke = Transition {
+            witness: None,
             at: 101,
             variant: demote.clone(),
             signers: vec![manager],
@@ -1994,7 +2035,338 @@ mod tests {
             102
         );
         log[0].at = u64::MAX;
-        assert!(proposal_timestamp(100, &evict, &gov.roles, &log).is_err());
+        assert_eq!(
+            proposal_timestamp(100, &evict, &gov.roles, &log).unwrap(),
+            102
+        );
+    }
+
+    fn signed_action(
+        state: &NetworkState,
+        seed: u8,
+        variant: TransitionVariant,
+        at: u64,
+    ) -> Transition {
+        let (key, signer) = fixture_key(seed);
+        Transition {
+            witness: state.witness_role_change(&state.member_log, &variant, at, &signer, &key),
+            signatures: vec![sign_transition(&state.network_id, &variant, &key)],
+            signers: vec![signer],
+            at,
+            variant,
+        }
+    }
+
+    fn closed_state() -> NetworkState {
+        let empty = NetworkState::empty_for("authority-test");
+        let founder = signed_action(
+            &empty,
+            1,
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            1,
+        );
+        verify_log(&empty.network_id, &[founder]).unwrap()
+    }
+
+    fn promote(state: &mut NetworkState, seed: u8, role: Role) {
+        let target = fixture_key(seed).1;
+        let action = signed_action(state, 1, TransitionVariant::RoleGrant { target, role }, 2);
+        state.transitions.push(action);
+        *state = verify_log(&state.network_id, &state.transitions).unwrap();
+    }
+
+    #[test]
+    fn membership_filters_before_storage_projection_and_ordering() {
+        let mut state = closed_state();
+        let target = fixture_key(2).1;
+        let grant = TransitionVariant::RoleGrant {
+            target: target.clone(),
+            role: Role::Member,
+        };
+        let good = signed_action(&state, 1, grant.clone(), 3);
+        let mut unsigned = good.clone();
+        unsigned.signatures.clear();
+        let mut retimed = good.clone();
+        retimed.at += 1;
+        let outsider = signed_action(&state, 3, grant.clone(), 6);
+        let future = signed_action(&state, 1, grant, u64::MAX);
+        let invalid = vec![unsigned, retimed, outsider, future];
+        assert!(!state.merge_members(&invalid));
+        state.member_log = invalid;
+        assert!(state.merge_members(std::slice::from_ref(&good)));
+        assert_eq!(state.member_log, vec![good]);
+        let evict = TransitionVariant::Evict {
+            target: target.clone(),
+        };
+        assert_eq!(
+            proposal_timestamp(3, &evict, &state.roles, &state.member_log).unwrap(),
+            4
+        );
+        assert!(state.merge_members(&[signed_action(&state, 1, evict, 4)]));
+        assert!(member_log_removed(&state, &state.member_log, &state.network_id).contains(&target));
+    }
+
+    #[test]
+    fn membership_demotion_preserves_prior_decisions_but_rejects_late_ones() {
+        let mut state = closed_state();
+        promote(&mut state, 2, Role::Controller);
+        let former = fixture_key(2).1;
+        let target = fixture_key(3).1;
+        let victim = fixture_key(4).1;
+        let admit = signed_action(
+            &state,
+            1,
+            TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Member,
+            },
+            3,
+        );
+        let remove = signed_action(
+            &state,
+            2,
+            TransitionVariant::Evict {
+                target: target.clone(),
+            },
+            4,
+        );
+        let manager_grant = signed_action(
+            &state,
+            2,
+            TransitionVariant::RoleGrant {
+                target: victim.clone(),
+                role: Role::Member,
+            },
+            5,
+        );
+        let unobserved = signed_action(
+            &state,
+            2,
+            TransitionVariant::Evict {
+                target: victim.clone(),
+            },
+            4,
+        );
+        assert!(state.merge_members(&[admit, remove, manager_grant]));
+        let demote = signed_action(
+            &state,
+            1,
+            TransitionVariant::RoleRevoke { target: former },
+            6,
+        );
+        state.transitions.push(demote);
+        let mut replay = verify_log(&state.network_id, &state.transitions).unwrap();
+        assert!(replay.merge_members(&state.member_log));
+        assert_eq!(replay.member_log, state.member_log);
+        assert!(!replay.merge_members(&[unobserved]));
+        let verdict = member_log_verdict(&replay, &replay.member_log, &replay.network_id);
+        assert_eq!(verdict.get(&target), Some(&false));
+        assert_eq!(verdict.get(&victim), Some(&true));
+    }
+
+    #[test]
+    fn membership_concurrent_grant_loses_until_explicit_readmission() {
+        let mut state = closed_state();
+        promote(&mut state, 2, Role::Owner);
+        let target = fixture_key(3).1;
+        let grant = TransitionVariant::RoleGrant {
+            target: target.clone(),
+            role: Role::Member,
+        };
+        let concurrent = signed_action(&state, 2, grant.clone(), 20);
+        let evict = signed_action(
+            &state,
+            1,
+            TransitionVariant::Evict {
+                target: target.clone(),
+            },
+            10,
+        );
+        let mut stripped = concurrent.clone();
+        stripped.witness = None;
+        state.merge_members(&[concurrent, evict, stripped]);
+        assert!(member_log_removed(&state, &state.member_log, &state.network_id).contains(&target));
+        let readmit = signed_action(&state, 2, grant, 21);
+        state.merge_members(&[readmit]);
+        assert!(verify_member_log(&state, &state.member_log, &state.network_id).contains(&target));
+    }
+
+    #[test]
+    fn membership_legacy_forwarding_cannot_undo_a_verified_readmission() {
+        let mut state = closed_state();
+        promote(&mut state, 2, Role::Controller);
+        let target = fixture_key(3).1;
+        let evict = signed_action(
+            &state,
+            1,
+            TransitionVariant::Evict {
+                target: target.clone(),
+            },
+            4,
+        );
+        let mut legacy = evict.clone();
+        legacy.witness = None;
+        state.merge_members(&[evict]);
+        let readmit = signed_action(
+            &state,
+            1,
+            TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Member,
+            },
+            5,
+        );
+        state.merge_members(&[readmit]);
+        assert!(!state.merge_members(&[legacy]));
+        assert!(verify_member_log(&state, &state.member_log, &state.network_id).contains(&target));
+        let mut older = state.transitions.clone();
+        for change in &mut older {
+            change.witness = None;
+        }
+        for (left, right) in [(&older, &state.transitions), (&state.transitions, &older)] {
+            assert_eq!(
+                merge_governance(&state.network_id, left, right)
+                    .unwrap()
+                    .transitions,
+                state.transitions
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_cosigned_removal_survives_the_authoritys_demotion() {
+        let mut state = closed_state();
+        promote(&mut state, 2, Role::Controller);
+        let (manager_key, manager) = fixture_key(2);
+        let target = fixture_key(3).1;
+        let mut removal = signed_action(
+            &state,
+            4,
+            TransitionVariant::Evict {
+                target: target.clone(),
+            },
+            3,
+        );
+        removal.signers.push(manager.clone());
+        removal.signatures.push(sign_transition(
+            &state.network_id,
+            &removal.variant,
+            &manager_key,
+        ));
+        assert!(state.merge_members(&[removal]));
+        let demotion = signed_action(
+            &state,
+            1,
+            TransitionVariant::RoleRevoke { target: manager },
+            4,
+        );
+        state.transitions.push(demotion);
+        let replay = verify_log(&state.network_id, &state.transitions).unwrap();
+        assert!(
+            member_log_removed(&replay, &state.member_log, &state.network_id).contains(&target)
+        );
+    }
+
+    #[test]
+    fn concurrent_manager_removals_keep_the_confirmed_eviction() {
+        let mut state = closed_state();
+        promote(&mut state, 2, Role::Owner);
+        promote(&mut state, 3, Role::Controller);
+        let manager = fixture_key(3).1;
+        let target = fixture_key(4).1;
+        let eviction = signed_action(
+            &state,
+            3,
+            TransitionVariant::Evict {
+                target: target.clone(),
+            },
+            3,
+        );
+        state.merge_members(&[eviction]);
+        let branch = |owner| {
+            let mut log = state.transitions.clone();
+            log.push(signed_action(
+                &state,
+                owner,
+                TransitionVariant::Evict {
+                    target: manager.clone(),
+                },
+                4,
+            ));
+            log
+        };
+        let a = branch(1);
+        let b = branch(2);
+        let merged = merge_governance(&state.network_id, &a, &b).unwrap();
+        assert_eq!(
+            merged.transitions,
+            merge_governance(&state.network_id, &b, &a)
+                .unwrap()
+                .transitions
+        );
+        let removed = member_log_removed(&merged, &state.member_log, &state.network_id);
+        assert!(removed.contains(&target));
+        assert!(removed.contains(&manager));
+    }
+
+    #[test]
+    fn membership_owner_forks_reconcile_in_both_directions() {
+        let mut state = closed_state();
+        promote(&mut state, 2, Role::Owner);
+        promote(&mut state, 3, Role::Controller);
+        let manager = fixture_key(3).1;
+        let other = fixture_key(4).1;
+        let mut left = state.transitions.clone();
+        let mut right = left.clone();
+        left.push(signed_action(
+            &state,
+            1,
+            TransitionVariant::Evict {
+                target: manager.clone(),
+            },
+            5,
+        ));
+        right.push(signed_action(
+            &state,
+            2,
+            TransitionVariant::RoleGrant {
+                target: other.clone(),
+                role: Role::Controller,
+            },
+            6,
+        ));
+        let readmit = signed_action(
+            &state,
+            3,
+            TransitionVariant::RoleGrant {
+                target: manager.clone(),
+                role: Role::Member,
+            },
+            99,
+        );
+        let a = merge_governance(&state.network_id, &left, &right).unwrap();
+        let b = merge_governance(&state.network_id, &right, &left).unwrap();
+        assert_eq!(a.transitions, b.transitions);
+        assert_eq!(a.roles.get(&other), Some(&Role::Controller));
+        assert!(!a.roles.contains_key(&manager));
+        assert!(member_log_removed(&a, &[readmit], &state.network_id).contains(&manager));
+        assert_eq!(
+            a.transitions,
+            merge_governance(&state.network_id, &a.transitions, &right)
+                .unwrap()
+                .transitions
+        );
+        let other_root = signed_action(
+            &state,
+            2,
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            1,
+        );
+        assert!(merge_governance(&state.network_id, &left, &[other_root]).is_err());
     }
 
     #[test]
@@ -2055,6 +2427,7 @@ mod tests {
             role: Role::Controller,
         };
         let t = Transition {
+            witness: None,
             at: 10,
             signers: vec![owner.clone()],
             signatures: vec![sign_transition(net, &v, &owner_sk)],
@@ -2089,6 +2462,7 @@ mod tests {
             to: NetworkKind::Closed,
         };
         let t0 = Transition {
+            witness: None,
             at: 1,
             signers: vec![owner.clone()],
             signatures: vec![sign_transition(net, &v0, &owner_sk)],
@@ -2124,6 +2498,7 @@ mod tests {
             to: NetworkKind::Closed,
         };
         let t0 = Transition {
+            witness: None,
             at: 1,
             variant: v0.clone(),
             signers: vec![owner.clone()],
@@ -2135,6 +2510,7 @@ mod tests {
             role: Role::Owner,
         };
         let t1 = Transition {
+            witness: None,
             at: 2,
             variant: v1,
             signers: vec![owner],
@@ -2154,6 +2530,7 @@ mod tests {
             to: NetworkKind::Closed,
         };
         let t0 = Transition {
+            witness: None,
             at: 1,
             variant: v0.clone(),
             signers: vec![owner],
@@ -2164,6 +2541,7 @@ mod tests {
             role: Role::Controller,
         };
         let t1 = Transition {
+            witness: None,
             at: 2,
             variant: v1.clone(),
             signers: vec![attacker],
