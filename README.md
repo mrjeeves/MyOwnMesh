@@ -3,7 +3,7 @@
 
 <div align="center">
 
-[Install](#install) · [Embed in Rust](docs/QUICKSTART.md) · [Self-host](docs/SERVICES.md) · [Relay status](https://myownmesh.net/status/) · [Documentation](#more) · [Releases](https://github.com/mrjeeves/MyOwnMesh/releases)
+[Install](#install) · [Embed in Rust](docs/QUICKSTART.md) · [Self-host](docs/SERVICES.md) · [Relay status](https://myownmesh.net/status/) · [Owner approvals](docs/OWNER-APPROVAL.md) · [Documentation](#more) · [Releases](https://github.com/mrjeeves/MyOwnMesh/releases)
 
 [![CI](https://github.com/mrjeeves/MyOwnMesh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mrjeeves/MyOwnMesh/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

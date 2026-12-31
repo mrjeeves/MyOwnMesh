@@ -1490,6 +1490,7 @@ dependencies = [
  "pin-project-lite",
  "rand 0.8.6",
  "rand_core 0.6.4",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

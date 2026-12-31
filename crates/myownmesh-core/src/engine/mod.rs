@@ -274,7 +274,20 @@ async fn handle_command(state: &Arc<NetworkState>, cmd: NetworkCmd) -> bool {
             label,
             reply,
         } => {
-            let result = state.approve_roster(&device_id, &label).await;
+            let blocked = {
+                let gov = state.governance_state.read();
+                gov.owner_policy().is_some()
+                    && !gov
+                        .roles
+                        .contains_key(crate::signing::pubkey_part(&device_id))
+            };
+            let result = if blocked {
+                Err(crate::error::Error::Protocol(
+                    "change the protected signed roster first".into(),
+                ))
+            } else {
+                state.approve_roster(&device_id, &label).await
+            };
             // A successful approval changed our roster — advertise the new
             // membership so other members converge (the same path the
             // mutual-confirmation handshake takes, here for the explicit
@@ -285,7 +298,20 @@ async fn handle_command(state: &Arc<NetworkState>, cmd: NetworkCmd) -> bool {
             let _ = reply.send(result);
         }
         NetworkCmd::RemoveRoster { device_id, reply } => {
-            let result = state.remove_roster(&device_id).await;
+            let blocked = {
+                let gov = state.governance_state.read();
+                gov.owner_policy().is_some()
+                    && gov
+                        .roles
+                        .contains_key(crate::signing::pubkey_part(&device_id))
+            };
+            let result = if blocked {
+                Err(crate::error::Error::Protocol(
+                    "change the protected signed roster first".into(),
+                ))
+            } else {
+                state.remove_roster(&device_id).await
+            };
             let _ = reply.send(result);
         }
         NetworkCmd::DropPeer { device_id, reason } => {
@@ -376,11 +402,18 @@ async fn handle_command(state: &Arc<NetworkState>, cmd: NetworkCmd) -> bool {
 
         // ---- governance ops ----
         NetworkCmd::ProposeTransition {
+            approval,
             variant,
             mfa_code,
             reply,
         } => {
-            let result = governance::propose(state, variant, mfa_code.as_deref()).await;
+            let result = match approval {
+                Some(proof) => {
+                    governance::propose_checked(state, variant, Some(proof), mfa_code.as_deref())
+                        .await
+                }
+                None => governance::propose(state, variant, mfa_code.as_deref()).await,
+            };
             let _ = reply.send(result);
         }
         NetworkCmd::SignProposal {

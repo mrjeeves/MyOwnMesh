@@ -55,6 +55,7 @@ dirs = { workspace = true }
 if-addrs = "0.15"
 
 [dev-dependencies]
+ring = "0.17.14"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }

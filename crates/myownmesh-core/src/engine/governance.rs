@@ -141,6 +141,14 @@ pub async fn propose(
     variant: TransitionVariant,
     mfa_code: Option<&str>,
 ) -> Result<String> {
+    propose_checked(state, variant, None, mfa_code).await
+}
+pub(super) async fn propose_checked(
+    state: &Arc<EngineState>,
+    variant: TransitionVariant,
+    approval: Option<(u64, network_state::OwnerSeal)>,
+    mfa_code: Option<&str>,
+) -> Result<String> {
     // Idempotency short-circuit — placed *before* the custody gate, because
     // re-asserting an already-applied grant authorizes nothing and must never
     // spend an MFA code. A `RoleGrant` whose target already sits at that exact
@@ -161,10 +169,7 @@ pub async fn propose(
     // act. If this device enrolled a second factor for this network, a fresh
     // code is required here; otherwise this is a no-op. Composes with — does
     // not replace — the cryptographic owner-quorum checked at ratification.
-    crate::custody::require(&state.network_id, mfa_code)?;
     let self_pubkey = state.identity.public_id().to_string();
-    let signature =
-        network_state::sign_transition(&state.network_id, &variant, state.identity.signing_key());
     let id = new_proposal_id();
     // A member change is identified in part by its timestamp. Send exactly
     // what we persist, even when the clock advances during the save or the
@@ -174,16 +179,40 @@ pub async fn propose(
         let now = now_unix();
         let verified = network_state::verify_log(&state.network_id, &gov.transitions)?;
         let members = verified.verified_members(&gov.member_log, &[], now);
-        let at = network_state::proposal_timestamp(now, &variant, &verified.roles, &members)?;
-        let witness = verified.witness_role_change(
+        let at = if let Some((at, _)) = &approval {
+            if *at > now || now - *at > 120 {
+                return Err(Error::Protocol("owner approval expired".into()));
+            }
+            *at
+        } else {
+            network_state::proposal_timestamp(now, &variant, &verified.roles, &members)?
+        };
+        let mut witness = verified.witness_role_change(
             &members,
             &variant,
             at,
             &self_pubkey,
             state.identity.signing_key(),
         );
+        if let (Some(w), Some((_, seal))) = (&mut witness, approval) {
+            w.approval = Some(seal);
+            w.signature = crate::signing::sign_with(
+                state.identity.signing_key(),
+                &w.payload(&state.network_id, &variant, at),
+            );
+        }
+        verified.check_owner_approval(&Transition {
+            at,
+            variant: variant.clone(),
+            witness: witness.clone(),
+            signers: vec![self_pubkey.clone()],
+            signatures: vec![],
+        })?;
         (at, witness)
     };
+    crate::custody::require(&state.network_id, mfa_code)?;
+    let signature =
+        network_state::sign_transition(&state.network_id, &variant, state.identity.signing_key());
     let proposal = Proposal {
         witness: witness.clone(),
         id: id.clone(),
@@ -252,6 +281,14 @@ pub async fn sign_proposal(
         // Custody lock: co-signing is authoring. Gate here — after the
         // proposal is known valid and unsigned by us — so a one-time recovery
         // code is never spent on a sign that wouldn't have happened anyway.
+        let p = &gov.pending[idx];
+        gov.check_owner_approval(&Transition {
+            at: p.created_at,
+            variant: p.variant.clone(),
+            witness: p.witness.clone(),
+            signers: p.signers.clone(),
+            signatures: p.signatures.clone(),
+        })?;
         crate::custody::require(&state.network_id, mfa_code)?;
         let variant = gov.pending[idx].variant.clone();
         let signature = network_state::sign_transition(
@@ -496,7 +533,9 @@ pub async fn on_propose(state: &Arc<EngineState>, peer_id: &str, msg: NetworkSta
     // proposal out of pending and into the authoritative state.
     let added = {
         let mut gov = state.governance_state.write();
-        if candidate.witness.is_some() && gov.check_authority(&candidate).is_err() {
+        if gov.check_owner_approval(&candidate).is_err()
+            || candidate.witness.is_some() && gov.check_authority(&candidate).is_err()
+        {
             return;
         }
         if gov.pending.iter().any(|p| p.id == msg.proposal_id) {
@@ -1628,6 +1667,108 @@ pub async fn broadcast_state(state: &Arc<EngineState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn owner_gate_rejects_unapproved_daemon_operations_and_accepts_a_bound_receipt() {
+        use data_encoding::BASE64;
+        use network_state::{ApprovalAction, ApprovalMode, OwnerKey, OwnerPolicy, OwnerSeal};
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        let state = crate::engine::build_test_state("owner-consent");
+        let actor = state.identity.public_id().to_string();
+        let target = crate::identity::Identity::ephemeral()
+            .public_id()
+            .to_string();
+        propose(
+            &state,
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+        let bytes = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(alg, bytes.as_ref(), &rng).unwrap();
+        let policy = OwnerPolicy {
+            manager_keys: Default::default(),
+            keys: [(
+                actor.clone(),
+                OwnerKey {
+                    key: BASE64.encode(key.public_key().as_ref()),
+                    code: true,
+                },
+            )]
+            .into(),
+            managers: ApprovalMode::Approval,
+            add: ApprovalMode::Allow,
+            remove: ApprovalMode::Code,
+        };
+        let seal = |action| {
+            let (mut t, r) = snapshot(&state)
+                .prepare_approval(&actor, &action, now_unix())
+                .unwrap();
+            let seal = OwnerSeal {
+                signer: actor.clone(),
+                signature: BASE64.encode(key.sign(&rng, r.payload.as_bytes()).unwrap().as_ref()),
+            };
+            if let TransitionVariant::OwnerPolicy { change } = &mut t.variant {
+                change.seal = seal.clone()
+            }
+            (t.variant, Some((r.at, seal)))
+        };
+        let (change, proof) = seal(ApprovalAction::SetPolicy { policy });
+        propose_checked(&state, change, proof, None).await.unwrap();
+        assert!(snapshot(&state).owner_policy().is_some());
+        propose(
+            &state,
+            TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Member,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(propose(
+            &state,
+            TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Controller
+            },
+            None
+        )
+        .await
+        .is_err());
+        assert!(propose(
+            &state,
+            TransitionVariant::Evict {
+                target: target.clone()
+            },
+            None
+        )
+        .await
+        .is_err());
+        let (evict, proof) = seal(ApprovalAction::Evict {
+            target: target.clone(),
+        });
+        assert!(propose_checked(
+            &state,
+            TransitionVariant::Evict {
+                target: "other".into()
+            },
+            proof.clone(),
+            None
+        )
+        .await
+        .is_err());
+        propose_checked(&state, evict, proof, None).await.unwrap();
+        assert!(log_evicted(&state, &target));
+        let (disable, proof) = seal(ApprovalAction::DisablePolicy);
+        propose_checked(&state, disable, proof, None).await.unwrap();
+        assert!(snapshot(&state).owner_policy().is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn eviction_does_not_close_a_link_before_it_can_carry_the_signed_proof() {
