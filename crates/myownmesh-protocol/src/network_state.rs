@@ -1237,6 +1237,7 @@ mod tests {
         }
         fn policy(key: &EcdsaKeyPair) -> OwnerPolicy {
             OwnerPolicy {
+                manager_keys: Default::default(),
                 keys: [(
                     fixture_key(1).1,
                     OwnerKey {
@@ -1251,7 +1252,15 @@ mod tests {
             }
         }
         fn approved(s: &NetworkState, key: &EcdsaKeyPair, action: ApprovalAction) -> Transition {
-            let (device, author) = fixture_key(1);
+            approved_by(s, key, action, 1)
+        }
+        fn approved_by(
+            s: &NetworkState,
+            key: &EcdsaKeyPair,
+            action: ApprovalAction,
+            seed: u8,
+        ) -> Transition {
+            let (device, author) = fixture_key(seed);
             let (mut t, r) = s.prepare_approval(&author, &action, 8).unwrap();
             let proof = OwnerSeal {
                 signer: author,
@@ -1292,6 +1301,55 @@ mod tests {
             )
             .unwrap()
         }
+        #[test]
+        fn manager_credential_only_signs_the_enrolled_devices_selected_changes() {
+            let owner = owner_key();
+            let manager = owner_key();
+            let initial = closed_state();
+            let actor = fixture_key(2).1;
+            let grant = signed_action(
+                &initial,
+                1,
+                TransitionVariant::RoleGrant {
+                    target: actor.clone(),
+                    role: Role::Controller,
+                },
+                4,
+            );
+            let s = replay(&initial, grant).unwrap();
+            let mut p = policy(&owner);
+            p.add = ApprovalMode::Manager;
+            p.manager_keys
+                .insert(actor.clone(), BASE64.encode(manager.public_key().as_ref()));
+            let s = replay(
+                &s,
+                approved(&s, &owner, ApprovalAction::SetPolicy { policy: p }),
+            )
+            .unwrap();
+            let target = fixture_key(3).1;
+            let change = |role| ApprovalAction::RoleGrant {
+                target: target.clone(),
+                role,
+            };
+            let add = approved_by(&s, &manager, change(Role::Member), 2);
+            assert_eq!(s.verified_members(&[], &[add], 10).len(), 1);
+            let wrong = approved_by(&s, &owner, change(Role::Member), 2);
+            assert!(s.verified_members(&[], &[wrong], 10).is_empty());
+            let unauthorized = approved_by(&s, &manager, change(Role::Controller), 2);
+            assert!(replay(&s, unauthorized).is_err());
+            assert!(s.prepare_approval(&actor, &change(Role::Owner), 8).is_err());
+            assert!(s
+                .prepare_approval(&actor, &ApprovalAction::DisablePolicy, 8)
+                .is_err());
+            assert!(s
+                .prepare_approval(
+                    &fixture_key(1).1,
+                    &ApprovalAction::Evict { target: actor },
+                    8
+                )
+                .is_err());
+        }
+
         #[test]
         fn limiting_and_restoring_use_the_protected_role_rule() {
             let key = owner_key();

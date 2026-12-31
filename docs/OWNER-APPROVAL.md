@@ -6,7 +6,7 @@ Every existing network keeps its current behavior. A direct owner of a **closed*
 
 The signed network history records the owner's decision. Ordinary role checks and local custody MFA still apply. Approval adds an independent P-256 signature to selected roster actions. A client with access to the daemon can request a transition. It cannot produce this second signature using the daemon identity alone.
 
-- The owner sets separate rules for adding members, removing members and changing controllers (managers). Choose `allow` for normal role checks, `approval` for an enrolled owner, or `code` for an enrolled owner with an authenticator.
+- The owner sets separate rules for adding members, removing members and changing controllers (managers). Choose `allow` for normal role checks, `approval` for an enrolled owner, `code` for an enrolled owner with an authenticator, or `manager` for the requesting controller to sign the action with its owner-approved device key.
 - Changes to owners, keys, rules or the protection setting always need owner authorization once enabled. Revoke an enrolled owner's approval key before demoting that owner. Keep a second enrolled owner and test recovery.
 - Reopening a protected network requires an explicit signed opt-out first. Routine traffic, discovery and unrelated networks do not require a second factor.
 
@@ -42,6 +42,12 @@ Other actions use `role_grant` with a target and role, `role_revoke` or `evict` 
 Policy transitions commit to the previous history and exact retained member records. Controller and owner edits bind to their governance history. Membership edits bind to the policy, authority term and removal receipts. Replay checks signatures without expiring historical entries. Divergent protected branches fail closed. Coordinate concurrent policy edits and reconcile stale devices before issuing more changes.
 
 The first policy is authorized by the existing owner's identity. Until that first enrollment, keep local daemon access restricted. The policy does not protect a lost device profile, guarantee availability or prevent a separate network from being created. A new peer needs the correct history from a trusted source. Installing a newer daemon does not enroll AMS keys or migrate existing custody MFA.
+
+## Manager enrollment
+
+An owner can include a `manager_keys` map in the signed policy. Each entry maps a current controller ID to its own base64 P-256 public key. Leave it empty by default. A Manager PIN unlocks a device signing key in the client. Only that public key and action signatures reach the mesh.
+
+Selecting `manager` on an action requires the requesting controller to sign that action with its own enrolled key. Owners still use their owner key. A manager cannot sign for another manager, authorize changes to owners, enroll keys, change rules or disable protection. Remove the enrollment with a signed policy edit before changing the registered controller's role or evicting it. Changes to or from Limited use the manager-change rule. Eviction of a Limited device uses the removal rule.
 
 ## Limited endpoints
 

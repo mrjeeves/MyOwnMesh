@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum ApprovalMode {
     Allow,
     Approval,
+    Manager,
     Code,
 }
 
@@ -24,6 +25,9 @@ pub struct OwnerKey {
 #[serde(deny_unknown_fields)]
 pub struct OwnerPolicy {
     pub keys: BTreeMap<String, OwnerKey>,
+    /// Only registered controllers can sign their own Manager-mode actions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manager_keys: BTreeMap<String, String>,
     pub add: ApprovalMode,
     pub remove: ApprovalMode,
     pub managers: ApprovalMode,
@@ -71,8 +75,8 @@ fn denied() -> Error {
 fn encode<T: Serialize>(value: T) -> String {
     serde_json::to_string(&value).expect("serializable approval")
 }
-fn public_key(k: &OwnerKey) -> Result<Vec<u8>> {
-    let bytes = BASE64.decode(k.key.as_bytes()).map_err(|_| denied())?;
+fn public_key(k: &str) -> Result<Vec<u8>> {
+    let bytes = BASE64.decode(k.as_bytes()).map_err(|_| denied())?;
     if bytes.len() != 65 || bytes[0] != 4 {
         return Err(denied());
     }
@@ -89,7 +93,15 @@ impl OwnerPolicy {
         }
         let mut unique = BTreeSet::new();
         for (owner, k) in &self.keys {
-            if state.role_of(owner) != Role::Owner || !unique.insert(public_key(k)?) {
+            if state.role_of(owner) != Role::Owner || !unique.insert(public_key(&k.key)?) {
+                return Err(denied());
+            }
+        }
+        if self.manager_keys.len() > 32 {
+            return Err(denied());
+        }
+        for (manager, key) in &self.manager_keys {
+            if state.role_of(manager) != Role::Controller || !unique.insert(public_key(key)?) {
                 return Err(denied());
             }
         }
@@ -99,13 +111,23 @@ impl OwnerPolicy {
         &self,
         state: &NetworkState,
         mode: ApprovalMode,
+        actor: &str,
         seal: &OwnerSeal,
         payload: &str,
     ) -> Result<()> {
-        let k = self.keys.get(&seal.signer).ok_or_else(denied)?;
-        if state.role_of(&seal.signer) != Role::Owner || (mode == ApprovalMode::Code && !k.code) {
-            return Err(denied());
-        }
+        let k = if mode == ApprovalMode::Manager && state.role_of(actor) == Role::Controller {
+            if seal.signer != actor {
+                return Err(denied());
+            }
+            self.manager_keys.get(actor).ok_or_else(denied)?
+        } else {
+            let k = self.keys.get(&seal.signer).ok_or_else(denied)?;
+            if state.role_of(&seal.signer) != Role::Owner || (mode == ApprovalMode::Code && !k.code)
+            {
+                return Err(denied());
+            }
+            &k.key
+        };
         let sig = BASE64
             .decode(seal.signature.as_bytes())
             .map_err(|_| denied())?;
@@ -170,6 +192,11 @@ impl NetworkState {
         } else {
             self.role_of(target)
         };
+        // Remove an enrollment explicitly before a role change so restoring
+        // a controller later cannot resurrect their prior signing permission.
+        if !member && policy.manager_keys.contains_key(target) {
+            return Err(denied());
+        }
         let mode = if current == Role::Owner
             || matches!(
                 t.variant,
@@ -239,7 +266,7 @@ impl NetworkState {
                 .owner_policy()
                 .or(change.policy.as_ref())
                 .ok_or_else(denied)?;
-            return keys.verify(self, ApprovalMode::Approval, &change.seal, &payload);
+            return keys.verify(self, ApprovalMode::Approval, actor, &change.seal, &payload);
         }
         let Some(policy) = self.owner_policy() else {
             return Ok(());
@@ -270,6 +297,7 @@ impl NetworkState {
         policy.verify(
             self,
             request.mode,
+            &w.author,
             w.approval.as_ref().ok_or_else(denied)?,
             &request.payload,
         )
@@ -291,10 +319,13 @@ impl NetworkState {
             return false;
         };
         req.mode == ApprovalMode::Allow
-            || t.witness
-                .as_ref()
-                .and_then(|w| w.approval.as_ref())
-                .is_some_and(|s| policy.verify(self, req.mode, s, &req.payload).is_ok())
+            || t.witness.as_ref().is_some_and(|w| {
+                w.approval.as_ref().is_some_and(|s| {
+                    policy
+                        .verify(self, req.mode, &w.author, s, &req.payload)
+                        .is_ok()
+                })
+            })
     }
     /// The caller supplies only the requested action. Rebuild all other
     /// fields against the current verified log, including on submission.

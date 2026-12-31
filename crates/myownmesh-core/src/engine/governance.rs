@@ -1692,6 +1692,7 @@ mod tests {
         let bytes = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
         let key = EcdsaKeyPair::from_pkcs8(alg, bytes.as_ref(), &rng).unwrap();
         let policy = OwnerPolicy {
+            manager_keys: Default::default(),
             keys: [(
                 actor.clone(),
                 OwnerKey {
