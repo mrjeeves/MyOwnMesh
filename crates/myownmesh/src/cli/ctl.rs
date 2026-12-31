@@ -53,6 +53,20 @@ pub enum CtlCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum GovernanceCmd {
+    /// Return an owner review payload for an action JSON file. Does not change state.
+    PrepareApproval {
+        network: String,
+        action: std::path::PathBuf,
+    },
+    /// Apply a reviewed action using its detached signature JSON file.
+    SubmitApproval {
+        network: String,
+        action: std::path::PathBuf,
+        at: u64,
+        seal: std::path::PathBuf,
+        #[arg(long)]
+        mfa_code: Option<String>,
+    },
     /// Show governance state (kind, roles, transition log, pending).
     State { network: String },
     /// Propose a kind change. `to` is `open` or `closed`.
@@ -295,6 +309,25 @@ pub async fn run(cmd: CtlCmd) -> Result<()> {
         CtlCmd::Roster(RosterCmd::Remove { network, device_id }) => {
             Request::RosterRemove { network, device_id }
         }
+        CtlCmd::Governance(GovernanceCmd::PrepareApproval { network, action }) => {
+            Request::GovernancePrepareApproval {
+                network,
+                action: serde_json::from_slice(&std::fs::read(action)?)?,
+            }
+        }
+        CtlCmd::Governance(GovernanceCmd::SubmitApproval {
+            network,
+            action,
+            at,
+            seal,
+            mfa_code,
+        }) => Request::GovernanceSubmitApproval {
+            network,
+            action: serde_json::from_slice(&std::fs::read(action)?)?,
+            at,
+            seal: serde_json::from_slice(&std::fs::read(seal)?)?,
+            mfa_code,
+        },
         CtlCmd::Governance(GovernanceCmd::State { network }) => {
             Request::GovernanceState { network }
         }

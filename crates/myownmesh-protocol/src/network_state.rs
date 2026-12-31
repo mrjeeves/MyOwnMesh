@@ -26,6 +26,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
+mod approval;
+pub use approval::{
+    ApprovalAction, ApprovalMode, ApprovalRequest, OwnerKey, OwnerPolicy, OwnerSeal, PolicyChange,
+};
 mod membership;
 pub use membership::{history_root, merge_governance, RoleWitness};
 
@@ -163,6 +167,8 @@ pub struct Transition {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransitionVariant {
+    /// Opt in, replace, or explicitly turn off a closed mesh's owner policy.
+    OwnerPolicy { change: Box<PolicyChange> },
     /// Change the network's governance kind.
     KindChange { to: NetworkKind },
     /// Grant or change a peer's role.
@@ -221,6 +227,10 @@ pub fn transition_payload(network_id: &str, variant: &TransitionVariant) -> Vec<
     // string. Each variant gets a distinct prefix so a future variant
     // can never alias an older one.
     let variant_str = match variant {
+        TransitionVariant::OwnerPolicy { change } => format!(
+            "owner_policy|{}",
+            serde_json::to_string(change).expect("serializable owner policy")
+        ),
         TransitionVariant::KindChange { to } => format!(
             "kind_change|to={}",
             match to {
@@ -574,6 +584,7 @@ pub fn verify_transition_signatures(network_id: &str, transition: &Transition) -
 pub fn verify_quorum(state_before: &NetworkState, transition: &Transition) -> Result<()> {
     use std::collections::BTreeSet;
 
+    state_before.check_owner_approval(transition)?;
     let signers: BTreeSet<&str> = transition.signers.iter().map(|s| s.as_str()).collect();
 
     let owners: BTreeSet<&str> = state_before
@@ -777,6 +788,7 @@ pub fn verify_quorum(state_before: &NetworkState, transition: &Transition) -> Re
             ));
         }
 
+        (TransitionVariant::OwnerPolicy { .. }, _) => {}
         (TransitionVariant::Unknown, _) => {
             // A variant from a newer build. We can't reconstruct its
             // canonical payload, so we can't verify authority over it —
@@ -844,7 +856,7 @@ pub fn apply_transition(mut state: NetworkState, t: &Transition) -> NetworkState
         // Unreachable through verified paths (the quorum table refuses
         // Unknown), but apply stays total: record the entry, mutate
         // nothing.
-        TransitionVariant::Unknown => {}
+        TransitionVariant::OwnerPolicy { .. } | TransitionVariant::Unknown => {}
     }
     state.transitions.push(t.clone());
     state
@@ -1092,6 +1104,7 @@ pub fn split_member_tier(state: &mut NetworkState) {
             // they fall through to the governance vec below.
             TransitionVariant::Split { .. }
             | TransitionVariant::TopologyChange { .. }
+            | TransitionVariant::OwnerPolicy { .. }
             | TransitionVariant::Unknown => {}
         }
         if member_tier {
@@ -1112,6 +1125,203 @@ pub fn split_member_tier(state: &mut NetworkState) {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+
+    mod owner_approval {
+        use super::*;
+        use data_encoding::BASE64;
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        fn owner_key() -> EcdsaKeyPair {
+            let rng = SystemRandom::new();
+            let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+            let bytes = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+            EcdsaKeyPair::from_pkcs8(alg, bytes.as_ref(), &rng).unwrap()
+        }
+        fn policy(key: &EcdsaKeyPair) -> OwnerPolicy {
+            OwnerPolicy {
+                keys: [(
+                    fixture_key(1).1,
+                    OwnerKey {
+                        key: BASE64.encode(key.public_key().as_ref()),
+                        code: true,
+                    },
+                )]
+                .into(),
+                managers: ApprovalMode::Approval,
+                add: ApprovalMode::Allow,
+                remove: ApprovalMode::Code,
+            }
+        }
+        fn approved(s: &NetworkState, key: &EcdsaKeyPair, action: ApprovalAction) -> Transition {
+            let (device, author) = fixture_key(1);
+            let (mut t, r) = s.prepare_approval(&author, &action, 8).unwrap();
+            let proof = OwnerSeal {
+                signer: author,
+                signature: BASE64.encode(
+                    key.sign(&SystemRandom::new(), r.payload.as_bytes())
+                        .unwrap()
+                        .as_ref(),
+                ),
+            };
+            if let TransitionVariant::OwnerPolicy { change } = &mut t.variant {
+                change.seal = proof;
+            } else {
+                let witness = t.witness.as_mut().unwrap();
+                witness.approval = Some(proof);
+                witness.signature = crate::signing::sign_with(
+                    &device,
+                    &witness.payload(&s.network_id, &t.variant, t.at),
+                );
+            }
+            t.signatures = vec![sign_transition(&s.network_id, &t.variant, &device)];
+            t
+        }
+        fn replay(s: &NetworkState, t: Transition) -> Result<NetworkState> {
+            let mut log = s.transitions.clone();
+            log.push(t);
+            verify_log(&s.network_id, &log)
+        }
+        fn enable(s: &NetworkState, key: &EcdsaKeyPair) -> NetworkState {
+            replay(
+                s,
+                approved(
+                    s,
+                    key,
+                    ApprovalAction::SetPolicy {
+                        policy: policy(key),
+                    },
+                ),
+            )
+            .unwrap()
+        }
+        #[test]
+        fn opt_in_preserves_exact_member_history_and_requires_new_removals_to_be_signed() {
+            let mut s = closed_state();
+            let key = owner_key();
+            let target = fixture_key(2).1;
+            let grant = signed_action(
+                &s,
+                1,
+                TransitionVariant::RoleGrant {
+                    target: target.clone(),
+                    role: Role::Member,
+                },
+                3,
+            );
+            let late = signed_action(
+                &s,
+                1,
+                TransitionVariant::Evict {
+                    target: target.clone(),
+                },
+                2,
+            );
+            assert!(s.owner_policy().is_none());
+            s.project_members(&[], std::slice::from_ref(&grant), 10);
+            let mut protected = enable(&s, &key);
+            protected.project_members(&s.member_log, &[late], 10);
+            assert_eq!(protected.member_log, vec![grant]);
+            assert!(protected.roles.contains_key(&target));
+            let evict = approved(
+                &protected,
+                &key,
+                ApprovalAction::Evict {
+                    target: target.clone(),
+                },
+            );
+            let mut tampered = evict.clone();
+            tampered.witness.as_mut().unwrap().approval = None;
+            protected.project_members(&s.member_log, &[tampered], 10);
+            assert!(protected.roles.contains_key(&target));
+            protected.project_members(&s.member_log, &[evict], 10);
+            assert!(!protected.roles.contains_key(&target));
+        }
+        #[test]
+        fn replay_requires_owner_consent_for_changes_downgrade_and_disabling() {
+            let key = owner_key();
+            let old = closed_state();
+            let s = enable(&old, &key);
+            let target = fixture_key(2).1;
+            let grant = TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Controller,
+            };
+            assert!(replay(&old, signed_action(&old, 1, grant.clone(), 7)).is_ok());
+            assert!(replay(&s, signed_action(&s, 1, grant, 7)).is_err());
+            assert!(replay(
+                &s,
+                signed_action(
+                    &s,
+                    1,
+                    TransitionVariant::KindChange {
+                        to: NetworkKind::Open
+                    },
+                    7
+                )
+            )
+            .is_err());
+            let approval = approved(
+                &s,
+                &key,
+                ApprovalAction::RoleGrant {
+                    target: target.clone(),
+                    role: Role::Controller,
+                },
+            );
+            let promoted = replay(&s, approval.clone()).unwrap();
+            assert!(replay(&promoted, approval).is_err());
+            assert_eq!(promoted.roles.get(&target), Some(&Role::Controller));
+            assert!(replay(&promoted, approved(&s, &key, ApprovalAction::DisablePolicy)).is_err());
+            assert!(replay(
+                &s,
+                approved(&s, &owner_key(), ApprovalAction::DisablePolicy)
+            )
+            .is_err());
+            let unprotected =
+                replay(&s, approved(&s, &key, ApprovalAction::DisablePolicy)).unwrap();
+            assert!(unprotected.owner_policy().is_none());
+            assert!(replay(&unprotected, s.transitions.last().unwrap().clone()).is_err());
+        }
+        #[test]
+        fn manager_cannot_enroll_or_lower_owner_requirements() {
+            let key = owner_key();
+            let mut old = closed_state();
+            promote(&mut old, 2, Role::Controller);
+            let s = enable(&old, &key);
+            assert!(s
+                .prepare_approval(&fixture_key(2).1, &ApprovalAction::DisablePolicy, 5)
+                .is_err());
+            let mut invalid = policy(&key);
+            invalid.keys.values_mut().next().unwrap().code = false;
+            assert!(s
+                .prepare_approval(
+                    &fixture_key(1).1,
+                    &ApprovalAction::SetPolicy { policy: invalid },
+                    5
+                )
+                .is_err());
+            let member = signed_action(
+                &s,
+                2,
+                TransitionVariant::RoleGrant {
+                    target: fixture_key(3).1,
+                    role: Role::Member,
+                },
+                5,
+            );
+            assert_eq!(s.verified_members(&[], &[member], 10).len(), 1);
+            let demote = signed_action(
+                &s,
+                2,
+                TransitionVariant::RoleRevoke {
+                    target: fixture_key(1).1,
+                },
+                5,
+            );
+            assert!(replay(&s, demote).is_err());
+        }
+    }
 
     fn fixture_key(seed: u8) -> (SigningKey, String) {
         let sk = SigningKey::from_bytes(&[seed; 32]);

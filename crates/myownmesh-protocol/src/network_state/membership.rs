@@ -17,6 +17,8 @@ pub struct RoleWitness {
     /// Exact leaf decisions endorsed when changing a manager's authority.
     #[serde(default)]
     pub confirmed: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<OwnerSeal>,
     pub signature: String,
 }
 
@@ -49,6 +51,19 @@ fn is_authority_removal(variant: &TransitionVariant) -> bool {
 impl RoleWitness {
     /// Canonical bytes for embedders that keep the signing key in a platform keystore.
     pub fn payload(&self, network: &str, variant: &TransitionVariant, at: u64) -> Vec<u8> {
+        if let Some(seal) = &self.approval {
+            return serde_json::to_vec(&(
+                "myownmesh-role-witness-v2",
+                network,
+                variant,
+                at,
+                &self.authority,
+                &self.replaces,
+                &self.confirmed,
+                seal,
+            ))
+            .expect("serializable role witness");
+        }
         serde_json::to_vec(&(
             "myownmesh-role-witness-v1",
             network,
@@ -137,6 +152,7 @@ impl NetworkState {
             authority: self.authority(signer)?,
             replaces: BTreeSet::new(),
             confirmed: BTreeSet::new(),
+            approval: None,
             signature: String::new(),
         };
         if matches!(variant, TransitionVariant::RoleGrant { .. }) {
@@ -274,7 +290,9 @@ impl NetworkState {
                     .as_ref()
                     .is_some_and(|w| w.confirmed.contains(&decision_id(entry)))
             });
-        (authorized || confirmed) && verify_transition_signatures(&self.network_id, entry).is_ok()
+        (authorized || confirmed)
+            && self.accepts_protected_member(entry)
+            && verify_transition_signatures(&self.network_id, entry).is_ok()
     }
 
     /// Project once after admission. A concurrent removal wins over a grant
@@ -383,6 +401,13 @@ pub fn merge_governance(
     let mut state = verify_log(network, &local[..shared])?;
     if state.kind != NetworkKind::Closed {
         return Err(Error::Protocol("no shared closed governance root".into()));
+    }
+    // A protected branch may never silently discard an owner approval,
+    // re-order it against a different parent, or downgrade to legacy rules.
+    if ours.owner_policy().is_some() || theirs.owner_policy().is_some() {
+        return Err(Error::Protocol(
+            "divergent protected governance history".into(),
+        ));
     }
     let mut pending = BTreeMap::new();
     for action in local[shared..].iter().chain(&incoming[shared..]) {

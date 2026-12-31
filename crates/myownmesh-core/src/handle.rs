@@ -346,10 +346,48 @@ impl JoinedNetwork {
         variant: crate::network_state::TransitionVariant,
         mfa_code: Option<String>,
     ) -> Result<String> {
+        self.send_transition(variant, None, mfa_code).await
+    }
+
+    /// Request the exact bytes an owner should review and sign.
+    pub async fn prepare_approval(
+        &self,
+        action: &crate::network_state::ApprovalAction,
+    ) -> Result<crate::network_state::ApprovalRequest> {
+        let actor = self.state.identity.public_id().to_string();
+        let s = self.governance_state().await?;
+        let (_, request) =
+            s.prepare_approval(&actor, action, crate::network_state::unix_seconds())?;
+        Ok(request)
+    }
+    pub async fn submit_approval(
+        &self,
+        action: &crate::network_state::ApprovalAction,
+        at: u64,
+        seal: crate::network_state::OwnerSeal,
+        mfa_code: Option<String>,
+    ) -> Result<String> {
+        let actor = self.state.identity.public_id().to_string();
+        let s = self.governance_state().await?;
+        let (mut t, _) = s.prepare_approval(&actor, action, at)?;
+        if let crate::network_state::TransitionVariant::OwnerPolicy { change } = &mut t.variant {
+            change.seal = seal.clone();
+        }
+        self.send_transition(t.variant, Some((at, seal)), mfa_code)
+            .await
+    }
+
+    async fn send_transition(
+        &self,
+        variant: crate::network_state::TransitionVariant,
+        approval: Option<(u64, crate::network_state::OwnerSeal)>,
+        mfa_code: Option<String>,
+    ) -> Result<String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.state
             .cmd_tx
             .send(NetworkCmd::ProposeTransition {
+                approval,
                 variant,
                 mfa_code,
                 reply,

@@ -239,6 +239,18 @@ pub enum Request {
     GovernanceState {
         network: String,
     },
+    GovernancePrepareApproval {
+        network: String,
+        action: myownmesh_core::network_state::ApprovalAction,
+    },
+    GovernanceSubmitApproval {
+        network: String,
+        action: myownmesh_core::network_state::ApprovalAction,
+        at: u64,
+        seal: myownmesh_core::network_state::OwnerSeal,
+        #[serde(default)]
+        mfa_code: Option<String>,
+    },
     /// Float a kind-change proposal (`open → closed` or
     /// `closed → open`). Engine signs with the local identity,
     /// broadcasts to peers, attempts immediate ratification if the
@@ -1196,6 +1208,28 @@ async fn dispatch(state: &Arc<ControlState>, req: Request) -> Response {
         }
 
         // ---- governance ----
+        Request::GovernancePrepareApproval { network, action } => {
+            match state.registry.get(&network) {
+                Some(net) => match net.prepare_approval(&action).await {
+                    Ok(request) => Response::ok(serde_json::json!(request)),
+                    Err(e) => Response::err(e.to_string()),
+                },
+                None => Response::err(format!("unknown network: {network}")),
+            }
+        }
+        Request::GovernanceSubmitApproval {
+            network,
+            action,
+            at,
+            seal,
+            mfa_code,
+        } => match state.registry.get(&network) {
+            Some(net) => match net.submit_approval(&action, at, seal, mfa_code).await {
+                Ok(id) => Response::ok(serde_json::json!({"proposal_id":id})),
+                Err(e) => Response::err(e.to_string()),
+            },
+            None => Response::err(format!("unknown network: {network}")),
+        },
         Request::GovernanceState { network } => match state.registry.get(&network) {
             Some(net) => match net.governance_state().await {
                 Ok(s) => {

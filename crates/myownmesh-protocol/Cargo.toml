@@ -9,7 +9,7 @@ description = "Portable MyOwnMesh wire protocol, governance and peer state"
 [features]
 nostr = ["dep:secp256k1", "dep:hex", "dep:getrandom"]
 native-tls = ["dep:rustls", "rustls/aws_lc_rs"]
-browser-tls = ["dep:rustls", "dep:rustls-pq-addon", "dep:ring", "dep:rustls-pki-types"]
+browser-tls = ["dep:rustls", "dep:rustls-pq-addon", "dep:rustls-pki-types"]
 
 [dependencies]
 hex = { workspace = true, optional = true }
@@ -25,6 +25,6 @@ thiserror.workspace = true
 web-time = "1.1"
 
 rustls = { workspace = true, optional = true }
-ring = { version = "0.17.14", features = ["wasm32_unknown_unknown_js"], optional = true }
+ring = { version = "0.17.14", features = ["wasm32_unknown_unknown_js"] }
 rustls-pq-addon = { version = "=0.0.2", default-features = false, features = ["x25519"], optional = true }
 rustls-pki-types = { version = "1", features = ["web"], optional = true }

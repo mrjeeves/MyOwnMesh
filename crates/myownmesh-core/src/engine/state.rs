@@ -308,6 +308,7 @@ pub enum NetworkCmd {
     /// `network_state_v1`. Reply carries the new proposal id so
     /// the caller can correlate acks.
     ProposeTransition {
+        approval: Option<(u64, crate::network_state::OwnerSeal)>,
         variant: crate::network_state::TransitionVariant,
         /// Per-device custody second factor, if the network requires one on
         /// this device. `None` when no custody lock is enrolled.
