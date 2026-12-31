@@ -169,11 +169,23 @@ pub async fn propose(
     // A member change is identified in part by its timestamp. Send exactly
     // what we persist, even when the clock advances during the save or the
     // preceding change forced the next timestamp past the wall clock.
-    let created_at = {
+    let (created_at, witness) = {
         let gov = state.governance_state.read();
-        network_state::proposal_timestamp(now_unix(), &variant, &gov.roles, &gov.member_log)?
+        let now = now_unix();
+        let verified = network_state::verify_log(&state.network_id, &gov.transitions)?;
+        let members = verified.verified_members(&gov.member_log, &[], now);
+        let at = network_state::proposal_timestamp(now, &variant, &verified.roles, &members)?;
+        let witness = verified.witness_role_change(
+            &members,
+            &variant,
+            at,
+            &self_pubkey,
+            state.identity.signing_key(),
+        );
+        (at, witness)
     };
     let proposal = Proposal {
+        witness: witness.clone(),
         id: id.clone(),
         created_at,
         proposer: self_pubkey.clone(),
@@ -191,6 +203,7 @@ pub async fn propose(
     }
 
     let msg = MeshMessage::NetworkStatePropose(NetworkStateProposeMessage {
+        witness,
         proposal_id: id.clone(),
         variant,
         proposer: self_pubkey,
@@ -223,7 +236,7 @@ pub async fn sign_proposal(
     mfa_code: Option<&str>,
 ) -> Result<()> {
     let self_pubkey = state.identity.public_id().to_string();
-    let (variant, signature) = {
+    let (witness, signature) = {
         let mut gov = state.governance_state.write();
         let idx = gov
             .pending
@@ -246,23 +259,32 @@ pub async fn sign_proposal(
             &variant,
             state.identity.signing_key(),
         );
+        if gov.pending[idx].witness.is_none() {
+            gov.pending[idx].witness = gov.witness_role_change(
+                &gov.member_log,
+                &variant,
+                gov.pending[idx].created_at,
+                &self_pubkey,
+                state.identity.signing_key(),
+            );
+        }
         gov.pending[idx].signers.push(self_pubkey.clone());
         gov.pending[idx].signatures.push(signature.clone());
         network_state::save(&gov)?;
-        (variant, signature)
+        (gov.pending[idx].witness.clone(), signature)
     };
 
     let msg = MeshMessage::NetworkStateAck(NetworkStateAckMessage {
         proposal_id: proposal_id.to_string(),
         signer: self_pubkey,
         decision: AckDecision::Sign,
+        witness,
         at: now_unix(),
         signature,
     });
     broadcast(state, msg).await;
 
     let _ = try_ratify(state, proposal_id).await;
-    let _ = variant; // silence unused if try_ratify path doesn't read it
     Ok(())
 }
 
@@ -302,6 +324,7 @@ pub async fn deny_proposal(state: &Arc<EngineState>, proposal_id: &str) -> Resul
         proposal_id: proposal_id.to_string(),
         signer: self_pubkey,
         decision: AckDecision::Deny,
+        witness: None,
         at: now_unix(),
         signature,
     });
@@ -396,6 +419,7 @@ pub async fn spawn_split(state: &Arc<EngineState>, proposal_id: &str) -> Result<
         // index. The parent's kind stays Open — the split is
         // additive, not a kind change on the parent.
         let transition = Transition {
+            witness: None,
             at: now_unix(),
             variant: split_variant,
             signers: vec![self_pubkey.clone()],
@@ -433,6 +457,9 @@ pub async fn spawn_split(state: &Arc<EngineState>, proposal_id: &str) -> Result<
 /// signature; if valid + not already known, add to pending so the
 /// local user can sign or deny.
 pub async fn on_propose(state: &Arc<EngineState>, peer_id: &str, msg: NetworkStateProposeMessage) {
+    if !network_state::timestamp_allowed(msg.created_at, now_unix()) {
+        return;
+    }
     // Reject if the claimed proposer's pubkey isn't the one that
     // actually owns the data channel. A peer can't author a
     // proposal "as" someone else.
@@ -450,23 +477,33 @@ pub async fn on_propose(state: &Arc<EngineState>, peer_id: &str, msg: NetworkSta
         return;
     }
     // Verify the proposer actually signed the canonical payload.
-    let payload = network_state::transition_payload(&state.network_id, &msg.variant);
-    let ok = crate::signing::verify(&msg.proposer, &payload, &msg.signature).unwrap_or(false);
-    if !ok {
+    let candidate = Transition {
+        at: msg.created_at,
+        variant: msg.variant.clone(),
+        signers: vec![msg.proposer.clone()],
+        signatures: vec![msg.signature.clone()],
+        witness: msg.witness.clone(),
+    };
+    if network_state::verify_transition_signatures(&state.network_id, &candidate).is_err() {
         diag(
             state,
             crate::events::DiagLevel::Warn,
-            format!("rejecting unsigned/forged proposal {}", msg.proposal_id),
+            "rejecting unverified proposal",
         );
         return;
     }
-
+    // A member may request a co-signature. Only try_ratify can move a
+    // proposal out of pending and into the authoritative state.
     let added = {
         let mut gov = state.governance_state.write();
+        if candidate.witness.is_some() && gov.check_authority(&candidate).is_err() {
+            return;
+        }
         if gov.pending.iter().any(|p| p.id == msg.proposal_id) {
             false
         } else {
             gov.pending.push(Proposal {
+                witness: msg.witness.clone(),
                 id: msg.proposal_id.clone(),
                 created_at: msg.created_at,
                 proposer: msg.proposer.clone(),
@@ -562,6 +599,25 @@ pub async fn on_ack(state: &Arc<EngineState>, peer_id: &str, msg: NetworkStateAc
         match msg.decision {
             AckDecision::Sign => {
                 if !gov.pending[idx].signers.iter().any(|s| s == &msg.signer) {
+                    if gov.pending[idx].witness.is_none() && msg.witness.is_some() {
+                        let candidate = Transition {
+                            at: gov.pending[idx].created_at,
+                            variant: gov.pending[idx].variant.clone(),
+                            witness: msg.witness.clone(),
+                            signers: vec![msg.signer.clone()],
+                            signatures: vec![msg.signature.clone()],
+                        };
+                        if network_state::verify_transition_signatures(
+                            &state.network_id,
+                            &candidate,
+                        )
+                        .is_err()
+                            || gov.check_authority(&candidate).is_err()
+                        {
+                            return;
+                        }
+                        gov.pending[idx].witness = msg.witness.clone();
+                    }
                     gov.pending[idx].signers.push(msg.signer.clone());
                     gov.pending[idx].signatures.push(msg.signature.clone());
                 }
@@ -588,6 +644,9 @@ pub async fn on_ack(state: &Arc<EngineState>, peer_id: &str, msg: NetworkStateAc
 /// the proposer's signature over the new network's `Split`
 /// payload, then record the split in our parent network's state.
 pub async fn on_split(state: &Arc<EngineState>, peer_id: &str, msg: NetworkStateSplitMessage) {
+    if !network_state::timestamp_allowed(msg.at, now_unix()) {
+        return;
+    }
     let peer_pubkey = pk(peer_id);
     if msg.proposer != peer_pubkey {
         diag(
@@ -624,6 +683,7 @@ pub async fn on_split(state: &Arc<EngineState>, peer_id: &str, msg: NetworkState
             return;
         }
         let transition = Transition {
+            witness: None,
             at: msg.at,
             variant: split_variant,
             signers: vec![msg.proposer.clone()],
@@ -671,12 +731,15 @@ pub async fn on_state_broadcast(
     peer_id: &str,
     msg: NetworkStateBroadcast,
 ) {
-    let (local_kind, local_count, local_member_count) = {
+    let (local_kind, local_count, local_member_count, histories_differ) = {
         let gov = state.governance_state.read();
         (
             gov.kind,
             gov.transitions.len() as u32,
             gov.member_log.len() as u32,
+            msg.history_root.as_ref().is_some_and(|root| {
+                *root != network_state::history_root(&gov.transitions, &gov.member_log)
+            }),
         )
     };
     if local_kind != msg.kind || local_count != msg.transitions_count {
@@ -711,6 +774,7 @@ pub async fn on_state_broadcast(
     let membership_differs =
         crate::roster::membership_root(&state.roster.read()) != msg.roster_root;
     if membership_differs
+        || histories_differ
         || msg.transitions_count > local_count
         || msg.member_log_count > local_member_count
     {
@@ -1053,34 +1117,6 @@ pub(super) async fn adopt_deny_proof(
     refresh_self_evicted(state);
 }
 
-/// Re-derive the full role projection from both logs: owners and managers from
-/// the verified **governance** log, plus the union-merged **member** set as
-/// `Member`. With a member tier, the governance log alone no longer carries
-/// members, so this is the single source of truth for `gov.roles`. A governance
-/// log that fails to verify (never expected for our own ratified state) falls
-/// back to no governance roles rather than panicking.
-fn project_roles(
-    network_id: &str,
-    transitions: &[Transition],
-    member_log: &[Transition],
-) -> std::collections::BTreeMap<String, Role> {
-    let gov = network_state::verify_log(network_id, transitions)
-        .unwrap_or_else(|_| network_state::NetworkState::empty_for(network_id));
-    let mut roles = gov.roles.clone();
-    for m in network_state::verify_member_log(&gov, member_log, network_id) {
-        roles.entry(m).or_insert(Role::Member);
-    }
-    roles
-}
-
-/// The operative roster is a cache of the closed network's verified signed
-/// state, plus any not-yet-signed/manual approvals. A crash or failed write can
-/// leave that cache behind the governance log, so every load and governance
-/// exchange reconciles these invariants:
-///
-/// * every effective signed role is rostered with the same role;
-/// * every effective signed tombstone is absent (except our own local row);
-/// * unrelated roster-only approvals are preserved.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct RosterProjectionRepair {
     pub added: Vec<String>,
@@ -1095,33 +1131,14 @@ impl RosterProjectionRepair {
     }
 }
 
-fn verified_projection(
-    network_id: &str,
-    governance: &network_state::NetworkState,
-) -> Result<(
-    std::collections::BTreeMap<String, Role>,
-    std::collections::BTreeSet<String>,
-)> {
-    let verified = network_state::verify_log(network_id, &governance.transitions)?;
-    let mut roles = verified.roles.clone();
-    for member in network_state::verify_member_log(&verified, &governance.member_log, network_id) {
-        roles.entry(member).or_insert(Role::Member);
-    }
-    let removed = network_state::member_log_removed(&verified, &governance.member_log, network_id);
-    Ok((roles, removed))
-}
-
-/// Whether `device_id` is an active member of a closed network's verified
-/// signed projection. Callers use this before applying any legacy/local roster
-/// mutation: the cache may add manual approvals, but it may never subtract a
-/// membership the signed log still grants.
 pub(super) fn signed_projection_contains(
     network_id: &str,
     governance: &network_state::NetworkState,
     device_id: &str,
 ) -> Result<bool> {
-    let (roles, _) = verified_projection(network_id, governance)?;
-    Ok(roles.contains_key(&pk(device_id)))
+    let mut verified = network_state::verify_log(network_id, &governance.transitions)?;
+    verified.project_members(&governance.member_log, &[], now_unix());
+    Ok(verified.roles.contains_key(&pk(device_id)))
 }
 
 /// Session keys may carry a display suffix while signed membership always uses
@@ -1162,126 +1179,67 @@ pub(super) fn reconcile_signed_projection(
     roster: &mut crate::roster::Roster,
     self_pubkey: &str,
 ) -> Result<RosterProjectionRepair> {
-    let (roles, removed) = verified_projection(network_id, governance)?;
-    let governance_roles_updated = governance.roles != roles;
-    if governance_roles_updated {
-        governance.roles = roles.clone();
-    }
-    let mut repair = mirror_roles_to_roster(&roles, roster, &removed, self_pubkey);
-    // Normalize old logs even if their projection already matches the roster.
-    let log_updated = governance.merge_members(&[]);
-    repair.governance_updated = governance_roles_updated || log_updated;
+    let mut verified = network_state::verify_log(network_id, &governance.transitions)?;
+    let now = now_unix();
+    let removed = verified.project_members(&governance.member_log, &[], now);
+    let mut repair = mirror_roles_to_roster(&verified.roles, roster, &removed, self_pubkey);
+    let pending = governance.pending.len();
+    governance
+        .pending
+        .retain(|p| network_state::timestamp_allowed(p.created_at, now));
+    repair.governance_updated = governance.roles != verified.roles
+        || governance.member_log != verified.member_log
+        || pending != governance.pending.len();
+    governance.roles = verified.roles;
+    governance.member_log = verified.member_log;
     Ok(repair)
 }
 
-/// Adopt a peer's two signed logs, converging both tiers of the cert chain.
-///
-/// The **governance** log (kind changes, owner/manager grants and removals,
-/// splits) is verified from genesis ([`crate::network_state::verify_log`]) and
-/// adopted only when it **extends** ours — shares our prefix and is strictly
-/// longer — so a peer can add a grant or the founder election we hadn't seen
-/// but can never rewrite our genesis (and the owner it elected) out from under
-/// us. A divergent log is rejected whole, leaving our state untouched.
-///
-/// The **member** log (per-member admits/removals) is **union-merged**
-/// ([`crate::network_state::merge_member_logs`]) — commutative, so two
-/// managers' concurrent offline admissions both survive instead of forking the
-/// way a strict-prefix log would. Either tier may change independently; if
-/// either does we reproject the full role map from both logs, mirror it into
-/// the roster, and re-gossip so it ripples on. We keep our in-flight pending
-/// proposals throughout.
+/// Verify both histories under a shared founder, reconcile concurrent role
+/// decisions and derive the roster from the combined evidence. A peer's
+/// unsigned roster never grants membership on a closed network.
 async fn adopt_transition_log(
     state: &Arc<EngineState>,
     peer_id: &str,
     incoming_gov: &[Transition],
     incoming_members: &[Transition],
 ) {
-    // Governance log: decide adoption (verified, fork-guarded) without holding
-    // the write lock across verify_log.
-    let rebuilt: Option<network_state::NetworkState> = {
-        let extends = {
-            let gov = state.governance_state.read();
-            let longer = incoming_gov.len() > gov.transitions.len();
-            let shares_prefix = incoming_gov
-                .iter()
-                .zip(gov.transitions.iter())
-                .all(|(a, b)| a.variant == b.variant && same_signer_set(a, b));
-            if longer && !shares_prefix {
-                diag(
-                    state,
-                    crate::events::DiagLevel::Warn,
-                    format!(
-                        "rejecting forked governance log from {}",
-                        &peer_id[..peer_id.len().min(12)]
-                    ),
-                );
-            }
-            longer && shares_prefix
-        };
-        if extends {
-            match network_state::verify_log(&state.network_id, incoming_gov) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    diag(
-                        state,
-                        crate::events::DiagLevel::Warn,
-                        format!(
-                            "rejecting invalid governance log from {}: {e}",
-                            &peer_id[..peer_id.len().min(12)]
-                        ),
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    };
-
-    // Apply both tiers under the write lock; reproject + mirror if either moved.
     let (changed, roles, removed, adopted_topology) = {
+        // Verify and apply against the same snapshot. A concurrent local
+        // ratification must never be overwritten by a stale prefix check.
         let mut gov = state.governance_state.write();
-        let mut changed = false;
-        let mut adopted_topology = None;
-
-        if let Some(rebuilt) = rebuilt {
-            // Re-check length in case it raced another adopter.
-            if rebuilt.transitions.len() > gov.transitions.len() {
-                gov.kind = rebuilt.kind;
-                gov.transitions = rebuilt.transitions;
-                gov.splits = rebuilt.splits;
-                // A prefix-extending log can only carry topology forward
-                // (our Some came from our own prefix), so None never
-                // clobbers Some here; surface a real change so the
-                // runtime selector follows the adopted governance.
-                if rebuilt.topology != gov.topology {
-                    adopted_topology = rebuilt.topology.clone();
-                }
-                gov.topology = rebuilt.topology;
-                changed = true;
-            }
-        }
-
-        if !incoming_members.is_empty() && gov.merge_members(incoming_members) {
-            changed = true;
-        }
-
-        let (projected, removed) = match verified_projection(&state.network_id, &gov) {
-            Ok(projection) => projection,
+        let mut verified = match network_state::merge_governance(
+            &state.network_id,
+            &gov.transitions,
+            incoming_gov,
+        ) {
+            Ok(verified) => verified,
             Err(e) => {
                 drop(gov);
                 diag(
                     state,
                     crate::events::DiagLevel::Warn,
-                    format!("refusing to reconcile an invalid signed state: {e}"),
+                    format!("rejecting incompatible governance history: {e}"),
                 );
                 return;
             }
         };
-        let roles_changed = gov.roles != projected;
-        if roles_changed {
-            gov.roles = projected.clone();
+        let removed = verified.project_members(&gov.member_log, incoming_members, now_unix());
+        let changed =
+            gov.transitions != verified.transitions || gov.member_log != verified.member_log;
+        let roles_changed = gov.roles != verified.roles;
+        let mut adopted_topology = None;
+        if !verified.transitions.is_empty() {
+            gov.kind = verified.kind;
+            gov.transitions = verified.transitions;
+            gov.splits = verified.splits;
+            if verified.topology != gov.topology {
+                adopted_topology = verified.topology.clone();
+            }
+            gov.topology = verified.topology;
         }
+        gov.member_log = verified.member_log;
+        gov.roles = verified.roles;
         if changed || roles_changed {
             if let Err(e) = network_state::save(&gov) {
                 diag(
@@ -1291,7 +1249,7 @@ async fn adopt_transition_log(
                 );
             }
         }
-        (changed, projected, removed, adopted_topology)
+        (changed, gov.roles.clone(), removed, adopted_topology)
     };
 
     if let Some(mode) = adopted_topology {
@@ -1459,8 +1417,8 @@ async fn request_roster(state: &Arc<EngineState>, peer_id: &str) {
 ///
 /// Ratification runs the assembled transition through this so that two peers
 /// which gathered the same co-signatures in different ack-arrival orders record
-/// the *byte-identical* entry. That is what the shared-prefix fork guard in
-/// [`adopt_transition_log`] — and any future hash over the log — depend on.
+/// the *byte-identical* entry. The history digest and common-prefix
+/// check in [`adopt_transition_log`] both rely on this.
 /// ed25519 signatures are deterministic, so once the signer order agrees the
 /// whole entry agrees. Keeping the proposer first preserves the
 /// `signers.first() == founder/proposer` convention `apply_transition` relies
@@ -1487,26 +1445,9 @@ fn canonicalize_signers(
         .unzip()
 }
 
-/// Whether two transitions carry the same signer *set*, order-independent.
-/// The shared-prefix fork guard uses this so the same ratified transition,
-/// recorded with its co-signers in different orders on two peers, is recognised
-/// as the same entry rather than a fork. New ratifications are canonicalised by
-/// [`canonicalize_signers`]; this also tolerates logs written before that.
-fn same_signer_set(a: &Transition, b: &Transition) -> bool {
-    if a.signers.len() != b.signers.len() {
-        return false;
-    }
-    let a_set: std::collections::BTreeSet<&str> = a.signers.iter().map(String::as_str).collect();
-    let b_set: std::collections::BTreeSet<&str> = b.signers.iter().map(String::as_str).collect();
-    a_set == b_set
-}
-
-/// If `proposal_id`'s pending entry has gathered enough signatures
-/// to satisfy the quorum table for its variant — and hasn't been
-/// denied — fold it into the signed transition log, apply, persist,
-/// and broadcast a fresh state snapshot.
+/// Apply a signed and authorized proposal to the appropriate tier.
 async fn try_ratify(state: &Arc<EngineState>, proposal_id: &str) -> Result<()> {
-    let (transition, applied) = {
+    let (transition, removed) = {
         let mut gov = state.governance_state.write();
         let Some(idx) = gov.pending.iter().position(|p| p.id == proposal_id) else {
             return Ok(());
@@ -1531,13 +1472,15 @@ async fn try_ratify(state: &Arc<EngineState>, proposal_id: &str) -> Result<()> {
         // (canonicalisation is a no-op there).
         let (signers, signatures) = canonicalize_signers(&p.proposer, &p.signers, &p.signatures);
         let candidate = Transition {
+            witness: p.witness.clone(),
             at: p.created_at,
             variant: p.variant.clone(),
             signers,
             signatures,
         };
-        if network_state::verify_transition_signatures(&state.network_id, &candidate).is_err() {
-            // Should never happen — we verified each at intake.
+        if !network_state::timestamp_allowed(candidate.at, now_unix())
+            || network_state::verify_transition_signatures(&state.network_id, &candidate).is_err()
+        {
             return Ok(());
         }
 
@@ -1545,7 +1488,9 @@ async fn try_ratify(state: &Arc<EngineState>, proposal_id: &str) -> Result<()> {
         // (`gov.roles`), reconstructed from the log — no external roster is
         // consulted, so this matches what a converging peer's `verify_log`
         // will re-derive.
-        if network_state::verify_quorum(&gov, &candidate).is_err() {
+        if network_state::verify_quorum(&gov, &candidate).is_err()
+            || gov.check_authority(&candidate).is_err()
+        {
             return Ok(());
         }
 
@@ -1564,76 +1509,59 @@ async fn try_ratify(state: &Arc<EngineState>, proposal_id: &str) -> Result<()> {
             }
             _ => false,
         };
-        if !member_tier {
-            // Apply to the governance log (also advances `gov.roles`).
-            let after = network_state::apply_transition(gov.clone(), &transition);
-            *gov = after;
+        let mut next = if member_tier {
+            gov.clone()
+        } else {
+            network_state::apply_transition(gov.clone(), &transition)
+        };
+        let mut removed = std::collections::BTreeSet::new();
+        if !next.kind.is_open_governance() {
+            let incoming =
+                if member_tier || matches!(transition.variant, TransitionVariant::Evict { .. }) {
+                    std::slice::from_ref(&transition)
+                } else {
+                    &[]
+                };
+            let mut verified = network_state::verify_log(&state.network_id, &next.transitions)?;
+            removed = verified.project_members(&gov.member_log, incoming, now_unix());
+            next.member_log = verified.member_log;
+            next.roles = verified.roles;
         }
-        // An evicted owner or manager may still have a plain-member grant.
-        // Tombstone it in the member tier even for a governance-tier evict.
-        if member_tier || matches!(&transition.variant, TransitionVariant::Evict { .. }) {
-            gov.merge_members(std::slice::from_ref(&transition));
-            gov.roles = project_roles(&state.network_id, &gov.transitions, &gov.member_log);
-        }
-        gov.pending.retain(|p| p.id != proposal_id);
-        network_state::save(&gov)?;
-        (transition, true)
+        next.pending.retain(|p| p.id != proposal_id);
+        network_state::save(&next)?;
+        *gov = next;
+        (transition, removed)
     };
 
-    if applied {
-        // Mirror role grants into the on-disk roster's `role`
-        // projection so peers' rows render with the new authority
-        // without re-reading the state log.
-        if let TransitionVariant::RoleGrant { target, role } = &transition.variant {
-            let mut roster = state.roster.write();
-            if !crate::roster::is_authorized(&roster, target) {
-                // Granting a role to a non-member is allowed — we
-                // add them to the roster too so the local peer
-                // list reflects reality.
-                crate::roster::add_peer_in(&mut roster, target, "");
-            }
-            crate::roster::set_role_in(&mut roster, target, *role);
-            crate::roster::save(&roster)?;
-        }
-        if let TransitionVariant::RoleRevoke { target } = &transition.variant {
-            // Withdrawal back to a plain member: unlike an evict the device stays
-            // in the roster, but its cached authority tag has to drop to `member`
-            // so this node's peer rows — and everything that reads the roster role,
-            // including the fleet UI's grant/withdraw controls — reflect the
-            // demotion at once. The gossip-adoption path already reprojects the
-            // whole role map onto the roster; the local ratify path open-codes
-            // per-variant mirrors and previously skipped revoke entirely, so on the
-            // very device that authored the withdrawal the role never "took".
-            let mut roster = state.roster.write();
-            if crate::roster::set_role_in(&mut roster, target, Role::Member) {
-                crate::roster::save(&roster)?;
-            }
-        }
+    {
         if let TransitionVariant::KindChange {
             to: NetworkKind::Closed,
         } = &transition.variant
         {
-            // Founder self-election promoted the local identity to
-            // Owner; mirror onto the local roster entry.
+            // Only the elected founder gets the local owner label.
             let self_pk = state.identity.public_id().to_string();
-            let mut roster = state.roster.write();
-            if !crate::roster::is_authorized(&roster, &self_pk) {
-                let label = state.identity.label();
-                crate::roster::add_peer_in(&mut roster, &self_pk, &label);
+            if transition.signers.first() == Some(&self_pk) {
+                let mut roster = state.roster.write();
+                if !crate::roster::is_authorized(&roster, &self_pk) {
+                    crate::roster::add_peer_in(&mut roster, &self_pk, &state.identity.label());
+                }
+                crate::roster::set_role_in(&mut roster, &self_pk, Role::Owner);
+                crate::roster::save(&roster)?;
             }
-            crate::roster::set_role_in(&mut roster, &self_pk, Role::Owner);
-            crate::roster::save(&roster)?;
         }
-        if let TransitionVariant::Evict { target } = &transition.variant {
-            // The evict's whole purpose: drop the target from the roster
-            // projection so it loses authorisation here. Because every
-            // peer that ratifies this transition runs the same mirror,
-            // the removal propagates across the closed network (unlike a
-            // bare roster remove, which is local + additive-gossip only).
-            deny_removed_sessions(state, &std::collections::BTreeSet::from([pk(target)])).await;
+        if !removed.is_empty() {
+            deny_removed_sessions(state, &removed).await;
+        }
+        {
+            let gov = state.governance_state.read();
             let mut roster = state.roster.write();
-            if crate::roster::is_authorized(&roster, target) {
-                crate::roster::remove_peer_in(&mut roster, target);
+            let repair = mirror_roles_to_roster(
+                &gov.roles,
+                &mut roster,
+                &removed,
+                state.identity.public_id(),
+            );
+            if repair.roster_changed() {
                 crate::roster::save(&roster)?;
             }
         }
@@ -1671,12 +1599,16 @@ async fn try_ratify(state: &Arc<EngineState>, proposal_id: &str) -> Result<()> {
 /// after every mutation to keep peers in sync without waiting on
 /// the next ACTIVE transition.
 pub async fn broadcast_state(state: &Arc<EngineState>) {
-    let (kind, transitions_count, member_log_count) = {
+    let (kind, transitions_count, member_log_count, history_root) = {
         let gov = state.governance_state.read();
         (
             gov.kind,
             gov.transitions.len() as u32,
             gov.member_log.len() as u32,
+            Some(network_state::history_root(
+                &gov.transitions,
+                &gov.member_log,
+            )),
         )
     };
     // Membership root (not the full merkle root) so peers reconcile on
@@ -1688,6 +1620,7 @@ pub async fn broadcast_state(state: &Arc<EngineState>) {
         transitions_count,
         member_log_count,
         roster_root,
+        history_root,
     });
     broadcast(state, msg).await;
 }
@@ -1826,6 +1759,160 @@ mod tests {
             restarted.governance_state.read().member_log,
             repaired.member_log
         );
+    }
+
+    #[tokio::test]
+    async fn old_member_records_are_scrubbed_before_the_next_eviction() {
+        let name = "membership-repair-on-restore";
+        let state = crate::engine::build_test_state(name);
+        let owner = state.identity.clone();
+        let target = crate::identity::Identity::ephemeral()
+            .public_id()
+            .to_owned();
+        propose(
+            &state,
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        propose(
+            &state,
+            TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Member,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let mut old = snapshot(&state);
+        let mut invalid = old.member_log[0].clone();
+        invalid.signatures.clear();
+        invalid.at = u64::MAX;
+        adopt_transition_log(&state, "test-peer", &[], std::slice::from_ref(&invalid)).await;
+        assert_eq!(snapshot(&state).member_log, old.member_log);
+        assert_eq!(snapshot(&state).roles, old.roles);
+        old.member_log.push(invalid);
+        network_state::save(&old).unwrap();
+        drop(state);
+
+        let config = crate::config::NetworkConfig::from_network_id(name, &old.network_id);
+        let (restarted, _, _) =
+            EngineState::new(config, owner, crate::transport::Transport::new().unwrap()).unwrap();
+        assert_eq!(
+            network_state::load(&old.network_id)
+                .unwrap()
+                .member_log
+                .len(),
+            1
+        );
+        propose(
+            &restarted,
+            TransitionVariant::Evict {
+                target: target.clone(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(log_evicted(&restarted, &target));
+        assert!(!restarted.is_rostered(&target));
+        let saved = network_state::load(&old.network_id).unwrap();
+        assert_eq!(saved.member_log.len(), 2);
+        assert!(saved.member_log.iter().all(|t| t.at < u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn disconnected_owners_rejoin_without_restoring_the_removed_manager() {
+        let name = "disconnected-owner-role-merge";
+        let a = crate::engine::build_test_state(name);
+        let second = Arc::new(crate::identity::Identity::ephemeral());
+        let manager = Arc::new(crate::identity::Identity::ephemeral());
+        let other = crate::identity::Identity::ephemeral()
+            .public_id()
+            .to_owned();
+        let target = manager.public_id().to_owned();
+        for action in [
+            TransitionVariant::KindChange {
+                to: NetworkKind::Closed,
+            },
+            TransitionVariant::RoleGrant {
+                target: second.public_id().to_owned(),
+                role: Role::Owner,
+            },
+            TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Member,
+            },
+            TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Controller,
+            },
+        ] {
+            propose(&a, action, None).await.unwrap();
+        }
+        let offline_peer = |identity| {
+            let config = crate::config::NetworkConfig::from_network_id(name, &a.network_id);
+            EngineState::new(
+                config,
+                identity,
+                crate::transport::Transport::new().unwrap(),
+            )
+            .unwrap()
+            .0
+        };
+        let b = offline_peer(second);
+        let m = offline_peer(manager);
+        propose(
+            &a,
+            TransitionVariant::Evict {
+                target: target.clone(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        propose(
+            &b,
+            TransitionVariant::RoleGrant {
+                target: other.clone(),
+                role: Role::Controller,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        propose(
+            &m,
+            TransitionVariant::RoleGrant {
+                target: target.clone(),
+                role: Role::Member,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let stale = snapshot(&m);
+        adopt_transition_log(&b, "manager", &stale.transitions, &stale.member_log).await;
+        let left = snapshot(&a);
+        let right = snapshot(&b);
+        assert_eq!(left.transitions.len(), right.transitions.len());
+        adopt_transition_log(&a, "owner-b", &right.transitions, &right.member_log).await;
+        adopt_transition_log(&b, "owner-a", &left.transitions, &left.member_log).await;
+        for peer in [&a, &b] {
+            adopt_transition_log(peer, "stale", &stale.transitions, &stale.member_log).await;
+            assert!(log_evicted(peer, &target));
+            assert!(!peer.is_rostered(&target));
+            assert_eq!(snapshot(peer).role_of(&other), Role::Controller);
+        }
+        assert_eq!(snapshot(&a).transitions, snapshot(&b).transitions);
+        assert_eq!(snapshot(&a).member_log, snapshot(&b).member_log);
+        let merged = snapshot(&a);
+        adopt_deny_proof(&m, "owner-a", &merged.transitions, &merged.member_log).await;
+        assert!(log_evicted(&m, &target));
     }
 
     #[tokio::test]

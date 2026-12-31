@@ -188,6 +188,7 @@ mod tests {
     fn network_state_broadcast_round_trips() {
         use crate::network_state::NetworkKind;
         let msg = MeshMessage::NetworkState(NetworkStateBroadcast {
+            history_root: None,
             kind: NetworkKind::Closed,
             transitions_count: 4,
             member_log_count: 2,
@@ -213,6 +214,7 @@ mod tests {
         // these. Pinning here so a future #[serde(rename_all)]
         // tweak doesn't silently break interop.
         let msg = MeshMessage::NetworkState(NetworkStateBroadcast {
+            history_root: None,
             kind: crate::network_state::NetworkKind::Open,
             transitions_count: 0,
             member_log_count: 0,
@@ -225,6 +227,7 @@ mod tests {
     #[test]
     fn ack_decision_round_trips() {
         let msg = MeshMessage::NetworkStateAck(NetworkStateAckMessage {
+            witness: None,
             proposal_id: "prop_x".into(),
             signer: "alice".into(),
             decision: AckDecision::Deny,

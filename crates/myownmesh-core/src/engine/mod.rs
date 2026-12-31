@@ -5345,6 +5345,7 @@ mod tests {
             let signed = |variant: TransitionVariant, at: u64| {
                 let payload = transition_payload(&net, &variant);
                 Transition {
+                    witness: None,
                     at,
                     signatures: vec![crate::signing::sign_with(owner.signing_key(), &payload)],
                     signers: vec![owner_pk.clone()],
