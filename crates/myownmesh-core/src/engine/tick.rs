@@ -199,6 +199,7 @@ impl Ticker for ReliableSendTicker {
         if let Some(rpc) = state.rpc.read().as_ref() {
             rpc.reap_closed();
         }
+        super::private_route::reap(state);
         super::reliable::tick(state).await;
     }
 }

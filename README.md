@@ -60,8 +60,12 @@ enable [Require hybrid TLS for data](docs/images/require-hybrid.png) and save.
 The device reconnects its links on that network.
 
 Ed25519 authenticates device identities. Native audio and video use DTLS-SRTP.
-TURN carries encrypted traffic. A mesh peer forwarding messages can read them because
-each hop has its own keys. [Handshake details](CONNECTION-ENGINE.md#hybrid-data-channel-protection)
+TURN carries encrypted traffic. Ordinary routed channels trust each mesh forwarder.
+Use [private channels](CONNECTION-ENGINE.md#private-channels) for endpoint protection
+across mesh hops. [Handshake details](CONNECTION-ENGINE.md#hybrid-data-channel-protection)
+
+**Settings → Networks → Status** shows active data protection, [owner recovery](docs/OWNER-APPROVAL.md#recovery),
+and public fallback. Expand **Device protection** for individual peers.
 
 ## Daemon + CLI
 

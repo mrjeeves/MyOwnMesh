@@ -21,7 +21,7 @@
     tooltip ??
       (kind === "closed"
         ? "Closed network — role-based authority on the roster."
-        : "Open network — any member can add to the roster."),
+        : kind === "silent" ? "Silent network · connect on demand" : "Open network — any member can add to the roster."),
   );
 </script>
 

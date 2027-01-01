@@ -28,10 +28,12 @@ pub mod ice_watchdog;
 pub mod ladder;
 pub mod network_watch;
 pub mod phase;
+pub(crate) mod private_route;
 pub mod reconcile;
 pub mod reliable;
 pub mod routing;
 pub mod scheduler;
+pub mod security;
 pub mod signaling_bridge;
 pub mod state;
 pub mod tick;
@@ -370,8 +372,12 @@ async fn handle_command(state: &Arc<NetworkState>, cmd: NetworkCmd) -> bool {
             data,
             reply,
         } => {
-            let result = send_channel_frame(state, &peer, &channel, payload, data).await;
-            let _ = reply.send(result);
+            let mut reply = Some(reply);
+            let result =
+                send_channel_frame(state, &peer, &channel, payload, data, &mut reply).await;
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
         }
         NetworkCmd::BroadcastChannelFrame {
             channel,
@@ -3396,6 +3402,7 @@ async fn send_channel_frame(
     channel: &str,
     payload: serde_json::Value,
     data: Option<crate::channels::ChannelBytes>,
+    reply: &mut Option<private_route::Reply>,
 ) -> Result<()> {
     let msg = MeshMessage::Channel {
         channel: channel.to_string(),
@@ -3411,6 +3418,17 @@ async fn send_channel_frame(
             if let Some(data) = data {
                 data.restore(&mut payload);
             }
+            if private_route::is_private(channel) {
+                private_route::send(
+                    state,
+                    peer,
+                    channel,
+                    payload,
+                    reply.take().expect("channel reply"),
+                )
+                .await;
+                return Ok(());
+            }
             routing::send_routed(state, peer, channel, &payload).await
         }
         result => result,
@@ -3422,6 +3440,9 @@ async fn broadcast_channel_frame(
     channel: &str,
     payload: serde_json::Value,
 ) -> usize {
+    if private_route::is_private(channel) {
+        return 0;
+    }
     // A shaped topology reaches members we hold no connection to —
     // flood one wrapped envelope per connected edge and let the
     // forwarders re-fan it (per-node dedup keeps delivery exactly

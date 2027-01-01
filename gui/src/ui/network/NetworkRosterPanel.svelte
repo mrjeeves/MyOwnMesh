@@ -231,9 +231,9 @@
   }
 
   function whyDisabled(target: Role): string | null {
-    if (govView.kind === "open") return null;
+    if (govView.kind !== "closed") return null;
     if (!canGrant(myRole, target)) {
-      if (myRole === "member") {
+      if (myRole === "member" || myRole === "limited") {
         return "Members can't grant roles in a closed network.";
       }
       if (ROLE_RANK[myRole] < ROLE_RANK[target]) {
@@ -317,10 +317,14 @@
             {#if govView.kind === "closed"}
               <td>
                 <div class="role-cell">
-                  <RoleChip {role} size="sm" />
+                  {#if govView.roles[devicePubkey(r.device_id)]}
+                    <RoleChip {role} size="sm" />
+                  {:else}
+                    <span class="muted">Unconfirmed</span>
+                  {/if}
                   <div class="role-menu">
                     {#each ["owner", "controller", "member"] as r2}
-                      {@const disabled = !!whyDisabled(r2 as Role)}
+                      {@const disabled = isBusy || role === r2 || !!whyDisabled(r2 as Role)}
                       <button
                         class="role-opt"
                         class:active={role === r2}

@@ -269,9 +269,10 @@ function createMeshClient() {
 
   async function governanceState(network: string): Promise<unknown> {
     const resp = (await invoke("mesh_governance_state", { network })) as {
-      state: unknown;
+      state: Record<string, unknown>;
+      security?: unknown;
     };
-    return resp.state;
+    return { ...resp.state, security: resp.security };
   }
 
   async function refreshGovernance(network: string) {
@@ -306,7 +307,7 @@ function createMeshClient() {
   async function governanceProposeRoleGrant(
     network: string,
     target: string,
-    role: "member" | "controller" | "owner",
+    role: import("./types").Role,
     mfaCode?: string,
   ): Promise<string> {
     const resp = (await invoke("mesh_governance_propose_role_grant", {

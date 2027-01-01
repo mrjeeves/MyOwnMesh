@@ -65,7 +65,7 @@ const EMPTY_STATE: NetworkStateView = {
 function coerce(raw: unknown): NetworkStateView {
   if (!raw || typeof raw !== "object") return EMPTY_STATE;
   const obj = raw as Record<string, unknown>;
-  const kind: NetworkKind = obj.kind === "closed" ? "closed" : "open";
+  const kind: NetworkKind = obj.kind === "closed" || obj.kind === "silent" ? obj.kind : "open";
   const roles =
     typeof obj.roles === "object" && obj.roles
       ? (obj.roles as Record<string, Role>)
@@ -83,7 +83,7 @@ function coerce(raw: unknown): NetworkStateView {
     typeof obj.topology === "object" && obj.topology
       ? (obj.topology as TopologyMode)
       : null;
-  return { kind, roles, transitions, pending, splits, topology };
+  return { kind, roles, transitions, pending, splits, topology, security: obj.security as NetworkStateView["security"] };
 }
 
 function createGovernanceStore() {

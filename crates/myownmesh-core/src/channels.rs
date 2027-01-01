@@ -77,6 +77,14 @@ where
         }
     }
 
+    /// A separate subscription namespace for endpoint-private directed data.
+    pub fn private(name: &str, network: Arc<NetworkState>) -> Self {
+        Self::new(
+            format!("{}{name}", crate::engine::private_route::PREFIX),
+            network,
+        )
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -128,6 +136,11 @@ where
     /// reliable but the peer may have left between dispatch and
     /// the WebRTC stack actually flushing).
     pub async fn broadcast(&self, body: &T) -> Result<usize, ChannelError> {
+        if crate::engine::private_route::is_private(&self.name) {
+            return Err(ChannelError::Transport(
+                "private channels require one recipient".into(),
+            ));
+        }
         let payload = serde_json::to_value(body)?;
         Ok(self
             .network

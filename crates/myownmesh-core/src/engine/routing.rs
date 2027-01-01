@@ -28,8 +28,8 @@
 //! is accepted only when the *carrier* is a forwarder under the
 //! current topology — spokes cannot launder origins, only the hubs the
 //! network's owner designated (on a ring, any member — flood trust
-//! there is membership trust). End-to-end origin signatures can layer
-//! on later without changing this wire.
+//! there is membership trust). Private channels add endpoint TLS inside
+//! this envelope and never deliver based on a carrier's assertion alone.
 
 use std::sync::Arc;
 
@@ -164,6 +164,18 @@ pub(crate) async fn on_relay_frame(state: &Arc<NetworkState>, from: &str, payloa
     let broadcast = env.dst.is_empty();
     let for_me = broadcast || env.dst == me;
 
+    // Only direct peer frames or authenticated endpoint TLS can enter the
+    // private namespace. Never dispatch a legacy carrier's claimed identity.
+    if super::private_route::is_private(&w.channel) {
+        return true;
+    }
+    if w.channel == super::private_route::WIRE && broadcast {
+        return true;
+    }
+    if for_me && w.channel == super::private_route::WIRE {
+        super::private_route::receive(state, &origin, w.body).await;
+        return true;
+    }
     if for_me {
         // Deliver with the origin as the sender — the application sees
         // who actually said it, not which hub carried it.
@@ -257,7 +269,12 @@ pub(crate) async fn send_routed(
     let (hops, ttl) = {
         let connected = connected_ids(state);
         let topo = state.topology_impl.read();
-        (topo.next_hops(&me, dest, &connected), topo.flood_ttl())
+        let hops = if connected.iter().any(|p| p == dest) {
+            vec![dest.to_owned()]
+        } else {
+            topo.next_hops(&me, dest, &connected)
+        };
+        (hops, topo.flood_ttl())
     };
     if hops.is_empty() {
         return Err(Error::Network(format!(

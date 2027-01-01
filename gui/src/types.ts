@@ -103,6 +103,9 @@ export function topologyToOpArgs(t: TopologyMode): {
 // URL strings; conversion lives in `network-settings.ts`.
 
 export interface SignalingConfig {
+  public_fallback?: boolean;
+  mdns?: boolean;
+  listen_only?: boolean;
   strategy?: string;
   servers?: string[];
   redundancy?: number;
@@ -486,7 +489,23 @@ export type NetworkKind = "open" | "closed" | "silent";
 /** Three role tiers in a closed network. Members can only propose;
  *  controllers can add members; owners can add anything and approve
  *  network-kind transitions. */
-export type Role = "owner" | "controller" | "member";
+export type Role = "owner" | "controller" | "member" | "limited";
+
+export interface NetworkSecurity {
+  owner_approval: boolean;
+  recovery_owners: number;
+  public_fallback: boolean;
+  require_hybrid: boolean;
+  peers: Record<string, {
+    membership_v2: boolean | null;
+    private_routes: boolean | null;
+    hybrid_capable: boolean | null;
+    approval_key: boolean;
+    label: string;
+    last_match: number | null;
+    last_report_matched: boolean;
+  }>;
+}
 
 /** Per-role authority levels, exposed for UI gating logic. Pure
  *  function of the role enum; centralised so the role-radio,
@@ -496,10 +515,11 @@ export const ROLE_RANK: Record<Role, number> = {
   owner: 3,
   controller: 2,
   member: 1,
+  limited: 0,
 };
 
 export function canGrant(local: Role, target: Role): boolean {
-  return ROLE_RANK[local] >= ROLE_RANK[target] && local !== "member";
+  return (local === "owner" || local === "controller") && ROLE_RANK[local] >= ROLE_RANK[target];
 }
 
 export function roleColor(r: Role): string {
@@ -508,6 +528,8 @@ export function roleColor(r: Role): string {
       return "#fbbf24";
     case "controller":
       return "#60a5fa";
+    case "limited":
+      return "#c4b5fd";
     case "member":
       return "#94a3b8";
   }
@@ -547,6 +569,7 @@ export type PendingProposalVariant =
  *  per-peer role map, the transition log, and any in-flight proposals.
  *  Owned and emitted by the daemon; read here via the control socket. */
 export interface NetworkStateView {
+  security?: NetworkSecurity;
   kind: NetworkKind;
   /** Pubkey → role assignments. Pubkeys not in this map default to
    *  `member`. Open networks keep this empty (the role tag is

@@ -51,6 +51,8 @@
   let turnEntry = $state<TurnEntry>({ url: "", username: "", credential: "" });
   let autoApprove = $state(false);
   let requireHybrid = $state(false);
+  let original = $state<NetworkConfigInput | null>(null);
+  let publicFallback = $state(false);
 
   let loaded = $state(false);
   let busy = $state(false);
@@ -100,6 +102,8 @@
   }
 
   function seedFrom(cfg: NetworkConfigInput) {
+    original = cfg;
+    publicFallback = cfg.signaling?.public_fallback ?? true;
     labelDraft = cfg.label ?? "";
     if (cfg.topology) {
       seedTopoFrom(cfg.topology);
@@ -316,6 +320,12 @@
         autoApprove,
         requireHybrid,
       });
+      // Keep the existing discovery policy and unrelated network options on
+      // edits, especially on LAN-only networks and private venues.
+      newCfg = {
+        ...original, ...newCfg,
+        signaling: { ...original?.signaling, servers: newCfg.signaling?.servers ?? [], public_fallback: publicFallback },
+      };
     } catch (e) {
       actionError = `Invalid config: ${String(e)}`;
       busy = false;
@@ -652,6 +662,15 @@
         />
         <button class="row-btn" onclick={addSignaling}>Add</button>
       </div>
+      {#if original?.signaling?.strategy !== "mdns"}
+        <label class="checkbox">
+          <input type="checkbox" bind:checked={publicFallback} />
+          <span>
+            <strong>Public relay fallback</strong>
+            <span class="muted-inline">If your Venues fail, public relays can see identifiers and connection addresses.</span>
+          </span>
+        </label>
+      {/if}
     </div>
 
     <!-- STUN -->
@@ -734,7 +753,7 @@
           <strong>Require hybrid TLS for data</strong>
           <span class="muted-inline">
             Reconnects this device’s links and excludes older peers. Applies to
-            each local link. Forwarders can read routed messages. RTP media uses DTLS-SRTP.
+            each local link. Only private channels protect messages across mesh hops.
           </span>
         </span>
       </label>

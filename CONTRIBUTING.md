@@ -24,6 +24,9 @@ how the recovery timers interact.
    full test suite across linux-x86_64, macos-aarch64, and
    windows-x86_64.
 
+Include `<!-- ci:hosted -->` in the initial PR body to run all CI jobs on
+GitHub-hosted machines and avoid local firewall prompts.
+
 ## Code conventions
 
 - **Edge cases are load-bearing.** The connection engine's timing

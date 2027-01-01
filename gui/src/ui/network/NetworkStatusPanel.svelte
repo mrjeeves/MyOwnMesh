@@ -12,11 +12,13 @@
   } from "../../types";
   import NetworkKindBadge from "./NetworkKindBadge.svelte";
   import RoleChip from "./RoleChip.svelte";
+  import SecurityPanel from "./SecurityPanel.svelte";
 
   const {
-    network,
+    network, navigate,
   }: {
     network: NetworkSummary;
+    navigate: (tab: "settings" | "roster") => void;
   } = $props();
 
   const govView = $derived(governance.stateFor(network.config_id));
@@ -57,7 +59,7 @@
         <span>{networkDisplayName(network)}</span>
       </div>
       <div class="kind-pill" data-kind={kind}>
-        {kind === "closed" ? "Closed" : "Open"}
+        {kind === "closed" ? "Closed" : kind === "silent" ? "Silent" : "Open"}
       </div>
     </div>
 
@@ -90,11 +92,21 @@
       {#if kind === "closed"}
         <dt>Your role</dt>
         <dd>
-          <RoleChip role={myRole} size="md" />
+          {#if selfPubkey && govView.roles[selfPubkey]}
+            <RoleChip role={myRole} size="md" />
+          {:else}
+            <span class="muted">Unconfirmed</span>
+          {/if}
         </dd>
       {/if}
     </dl>
   </div>
+
+  {#if govView.security}
+    <SecurityPanel view={govView.security} {peers} {kind} {navigate} />
+  {:else}
+    <div class="muted">Security details unavailable</div>
+  {/if}
 
   {#if govView.splits.length > 0}
     <div class="card">

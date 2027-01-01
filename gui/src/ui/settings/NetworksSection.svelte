@@ -145,7 +145,7 @@
       {#if selected}
         {#key selected.config_id}
           {#if tab === "status"}
-            <NetworkStatusPanel network={selected} />
+            <NetworkStatusPanel network={selected} navigate={(target) => (tab = target)} />
           {:else if tab === "settings"}
             <NetworkSettingsPanel network={selected} />
           {:else if tab === "connections"}
