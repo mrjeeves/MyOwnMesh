@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "anyhow",
  "clap",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-core"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-protocol"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-services"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "async-trait",
  "myownmesh-core",
@@ -1552,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-signaling"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "myownmesh-updater"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "hex",
  "minisign-verify",
