@@ -6,17 +6,23 @@ first use.
 
 ## Layout
 
-Select a peer in the graph to see its link and latency. Use the gear next
-to a network in the sidebar to open its settings.
+Choose a network to see connections from this device. Select a peer on
+the map or search [Connections](../docs/images/connections.png) to inspect
+its path, latency and data protection. A dotted outline marks an offline device.
+The topology picker shows the configured shape. The map only draws links
+observed here.
 
-| In Settings | What you can do |
+Use **Roster** for approved devices and **Security** for data protection,
+owner recovery and public fallback. **Governance** holds proposals and
+signatures. **Settings** changes this network’s configuration.
+
+| On this device | What you can do |
 | --- | --- |
 | Approvals | Compare the device suffix and session code, then approve or deny requests across networks. |
-| Networks | Add a network, inspect [connections](../docs/images/connections.png), set link protection, manage the roster or review governance proposals. |
 | Services | [Configure listeners](../docs/SERVICES.md) and check which ones are running. [View the panel](../docs/images/services.png). |
 | Updates | Check the installed version, staged update, channel, schedule and release feed. |
-| Identity | Inspect this device’s identity. |
-| Activity | Follow connection and signaling events. Quiet mode keeps warnings and errors visible. |
+| Device name | Edit the label or export the public identity. |
+| Activity | Search events or show warnings and errors only. |
 
 ## Run
 
@@ -37,6 +43,13 @@ pnpm tauri dev
 ```
 
 Vite uses port 1421. Run `pnpm tauri build` from `gui/` for a release build.
+
+## Offline UI tests
+
+From `gui/`, run `pnpm check`, `pnpm test` and `pnpm build`. The tests run
+the Svelte UI in headless Chrome with a simulated Tauri bridge. They open
+no local server and use no real device data. Set `CHROME_PATH` to select
+a Chromium executable and `MOM_SCREENSHOTS` to save sample screenshots.
 
 ## Wire protocol
 

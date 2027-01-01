@@ -38,8 +38,8 @@ The scripts install to `/usr/local/bin` or `~/.local/bin` on Unix and
 ## Desktop GUI
 
 1. Open MyOwnMesh on both devices. Running `myownmesh` also opens the app and starts the daemon.
-2. In **Settings → Networks**, add a network. Generate an ID on one device and enter the same ID on the other.
-3. Compare the verification codes on the two devices before approving each request in **Settings → Approvals**.
+2. Use **+** beside **Networks**. Generate an ID on one device and enter it on the other. For an existing network, choose **Connect device** to copy the ID.
+3. Open **Approvals**. Compare both device suffixes and codes over a trusted channel before approving on each device.
 4. Select a peer in the graph to see its route, latency and data protection.
 
 [![Sample peer routes and negotiated data protection in the desktop app](docs/images/link.png)](docs/images/link.png)
@@ -55,7 +55,7 @@ Check **Data on this link** in the app or `data_protection` in `myownmesh ctl pe
 | One uses an older version | `classical_dtls` by default. You can upgrade devices individually. |
 | This device requires hybrid TLS | It rejects older peers, including older forwarders. |
 
-To enforce this on a device, select the network in **Settings → Networks → Settings**,
+To enforce this on a device, select the network and open **Settings**,
 enable [Require hybrid TLS for data](docs/images/require-hybrid.png) and save.
 The device reconnects its links on that network.
 
@@ -64,7 +64,7 @@ TURN carries encrypted traffic. Ordinary routed channels trust each mesh forward
 Use [private channels](CONNECTION-ENGINE.md#private-channels) for endpoint protection
 across mesh hops. [Handshake details](CONNECTION-ENGINE.md#hybrid-data-channel-protection)
 
-**Settings → Networks → Status** shows active data protection, [owner recovery](docs/OWNER-APPROVAL.md#recovery),
+The network’s **Security** tab shows active data protection, [owner recovery](docs/OWNER-APPROVAL.md#recovery),
 and public fallback. Expand **Device protection** for individual peers.
 
 ## Daemon + CLI
