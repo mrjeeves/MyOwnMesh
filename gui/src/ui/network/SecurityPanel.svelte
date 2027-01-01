@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isLinked } from "../../workspace";
   import type { NetworkKind, NetworkSecurity, PeerInfo } from "../../types";
 
   let { view, peers, kind, navigate }: {
@@ -9,9 +10,7 @@
   } = $props();
 
   const closed = $derived(kind === "closed");
-  const links = $derived(new Map(peers.filter(p =>
-    p.authenticated && (p.status === "active" || p.status === "shelved")
-  ).map(p => [p.device_id, p])));
+  const links = $derived(new Map(peers.filter(isLinked).map(p => [p.device_id, p])));
   const hybrid = $derived([...links.values()].filter(p => p.data_protection === "hybrid_tls").length);
   const devices = $derived(Object.entries(view.peers)
     .sort(([a], [b]) => Number(links.has(b)) - Number(links.has(a)) || a.localeCompare(b)));

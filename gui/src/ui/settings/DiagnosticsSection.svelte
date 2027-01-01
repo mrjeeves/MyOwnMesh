@@ -11,9 +11,11 @@
   import { meshClient } from "../../mesh-client.svelte";
 
   let quiet = $state(false);
+  let query = $state("");
 
   const visible = $derived(
-    quiet ? meshClient.diags.filter((d) => d.level !== "info" && d.level !== "debug") : meshClient.diags,
+    meshClient.diags.filter(d => (!quiet || d.level === "warn" || d.level === "error") &&
+      [d.category, d.message, d.network_id].join(" ").toLowerCase().includes(query.trim().toLowerCase())),
   );
 
   function diagTime(ts: number): string {
@@ -26,13 +28,13 @@
 
 <div class="content">
   <div class="head">
-    <h3>Activity</h3>
+    <input type="search" placeholder="Filter activity" aria-label="Filter activity" bind:value={query} />
     <label
       class="quiet-toggle"
       title="Suppress info-level chatter (steady-state peer events, phase transitions). Warnings and errors always land."
     >
       <input type="checkbox" bind:checked={quiet} />
-      quiet logs
+      Warnings and errors only
     </label>
   </div>
 
@@ -57,10 +59,7 @@
 
   {#if visible.length === 0}
     <div class="empty-state">
-      Nothing yet. Mesh activity (peer discovery, handshakes, ICE
-      transitions, errors) streams here as it happens. Useful when
-      debugging "why isn't this peer showing up"; toggle Quiet to
-      suppress steady-state info chatter.
+      {meshClient.diags.length ? "No matching events" : "No events yet"}
     </div>
   {:else}
     <div class="diag-log" role="log" aria-live="polite">
@@ -86,7 +85,7 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    padding: 1rem 1.25rem;
+
   }
   .head {
     display: flex;
@@ -96,60 +95,55 @@
     flex-shrink: 0;
     gap: 0.55rem;
   }
-  h3 {
-    margin: 0;
-    font-size: 0.92rem;
-    font-weight: 600;
-    color: #e8e8e8;
-  }
+  input[type="search"] { padding:8px 10px; border:1px solid var(--line); background:var(--surface); border-radius:8px; width:48%; }
   .quiet-toggle {
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
-    font-size: 0.78rem;
-    color: #888;
+    font-size: 13px;
+    color: var(--muted);
     text-transform: lowercase;
     letter-spacing: 0.04em;
     cursor: pointer;
   }
   .quiet-toggle input[type="checkbox"] {
-    accent-color: #6e6ef7;
+    accent-color: var(--cyan);
     margin: 0;
   }
   .banner {
     background: #2a200c;
     border: 1px solid #4a3a14;
-    color: #fbbf24;
+    color: var(--amber);
     border-radius: 6px;
     padding: 0.5rem 0.7rem;
-    font-size: 0.8rem;
+    font-size: 13px;
     margin-bottom: 0.75rem;
     display: flex;
     flex-direction: column;
     gap: 0.35rem;
   }
   .banner-err {
-    color: #ffb4b4;
+    color: var(--red);
     background: #3a1717;
     border: 1px solid #5a2424;
     padding: 0.35rem 0.55rem;
-    border-radius: 4px;
+    border-radius: 6px;
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.75rem;
+    font-size: 13px;
     word-break: break-all;
   }
   .banner-hint {
-    color: #cfcfcf;
-    font-size: 0.75rem;
+    color: #c7d0e1;
+    font-size: 13px;
     line-height: 1.45;
   }
   .empty-state {
     padding: 0.85rem 1rem;
     border-radius: 7px;
-    background: #131318;
-    border: 1px dashed #1e1e25;
-    color: #888;
-    font-size: 0.78rem;
+    background: var(--surface);
+    border: 1px dashed var(--line);
+    color: var(--muted);
+    font-size: 13px;
     line-height: 1.55;
     max-width: 40rem;
   }
@@ -157,8 +151,8 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    background: #0d0d12;
-    border: 1px solid #1e1e25;
+    background: var(--bg);
+    border: 1px solid var(--line);
     border-radius: 6px;
     padding: 0.3rem 0.4rem;
     display: flex;
@@ -171,45 +165,46 @@
     gap: 0.5rem;
     align-items: baseline;
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.72rem;
-    color: #cfcfcf;
-    padding: 0.18rem 0.35rem;
+    font-size: 13px;
+    color: #c7d0e1;
+    padding: 8px; border-bottom:1px solid var(--line);
     border-radius: 3px;
   }
   .diag-row:hover {
     background: #15151c;
   }
   .diag-row[data-level="warn"] {
-    color: #fbbf24;
+    color: var(--amber);
   }
   .diag-row[data-level="error"] {
-    color: #fca5a5;
+    color: var(--red);
   }
   .diag-time {
-    color: #555;
+    color: var(--muted);
   }
   .diag-level {
     text-transform: uppercase;
-    font-size: 0.62rem;
-    color: #666;
+    font-size: 11px;
+    color: var(--muted);
     letter-spacing: 0.05em;
   }
   .diag-row[data-level="warn"] .diag-level {
-    color: #a88d4a;
+    color:var(--amber);
   }
   .diag-row[data-level="error"] .diag-level {
-    color: #c66;
+    color:var(--red);
   }
   .diag-cat {
-    color: #8b8bff;
-    font-size: 0.68rem;
+    overflow-wrap:anywhere;
+    color:var(--cyan);
+    font-size: 11px;
   }
   .diag-msg {
     word-break: break-word;
   }
   .diag-hint {
-    font-size: 0.7rem;
-    color: #555;
+    font-size: 13px;
+    color: var(--muted);
     margin-top: 0.35rem;
     font-style: italic;
   }

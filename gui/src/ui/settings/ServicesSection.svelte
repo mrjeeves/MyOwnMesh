@@ -114,14 +114,7 @@
 </script>
 
 <div class="content">
-  <h3>Hosted services</h3>
-  <p class="intro">
-    This device can be any combination of a mesh node and hosted
-    infrastructure — relay, signaling, STUN, TURN. Each service runs in
-    the local daemon and is advertised to peers so they can discover and
-    adopt it, which is what makes a fully self-hosted, internet-isolated
-    network practical.
-  </p>
+  <p class="intro">Services run on this device across all its networks. Hosted endpoints can also accept external clients.</p>
 
   {#if !draft || !report}
     <div class="hint">
@@ -147,12 +140,7 @@
             : "pure-infrastructure mode"}
         </span>
       </div>
-      <p class="svc-hint">
-        Whether this device participates as a regular mesh member, joining
-        its configured networks. Turn off to run a pure-infrastructure box
-        that only hosts the services below — the relay needs node
-        participation, so it goes idle when this is off.
-      </p>
+      <p class="svc-hint">Join configured networks on this device. Turning this off also pauses mesh relaying.</p>
     </div>
 
     <!-- Relay --------------------------------------------------------- -->
@@ -172,11 +160,7 @@
             : "off"}
         </span>
       </div>
-      <p class="svc-hint">
-        Forwards traffic between roster members so peers that can each
-        reach this device, but not each other, can still talk — a router /
-        ingress / egress hub. Roster-gated on both ends.
-      </p>
+      <p class="svc-hint">Forward traffic between approved devices that can’t reach each other.</p>
       {#if draft.relay.enabled}
         <div class="fields">
           <label class="field">
@@ -206,12 +190,7 @@
         </label>
         <span class="status {sigState.cls}">{sigState.text}</span>
       </div>
-      <p class="svc-hint">
-        A self-hosted Nostr relay (NIP-01 over WebSocket) peers can use in
-        place of public Nostr. Point a network's signaling servers at
-        <code>ws://this-host:port</code> — the built-in driver speaks to it
-        unchanged.
-      </p>
+      <p class="svc-hint">Host a Nostr relay for discovery. Use <code>ws://this-host:port</code> in network settings.</p>
       {#if draft.signaling.enabled}
         <div class="fields">
           <label class="field">
@@ -309,11 +288,7 @@
         </label>
         <span class="status {stunState.cls}">{stunState.text}</span>
       </div>
-      <p class="svc-hint">
-        Answers STUN binding requests so peers learn their reflexive
-        address without a public provider. (TURN below also answers STUN,
-        so you rarely need both.)
-      </p>
+      <p class="svc-hint">Help devices discover their public address. TURN can also do this.</p>
       {#if draft.stun.enabled}
         <div class="fields">
           <label class="field">
@@ -367,12 +342,7 @@
           </span>
         </div>
       {/if}
-      <p class="svc-hint">
-        Relays media / data for peers behind symmetric NAT. Needs a public
-        IP to advertise and at least one credential — mirror a credential
-        into each peer's TURN config. Enabled without these, it shows as
-        "not running".
-      </p>
+      <p class="svc-hint">Carry connections when direct paths fail. Requires a public IP and matching credentials on peers.</p>
       {#if draft.turn.enabled}
         <div class="fields">
           <label class="toggle wide">
@@ -501,41 +471,23 @@
     </div>
 
     <p class="hint">
-      Services are persisted to <code>~/.myownmesh/config.json</code> and
-      restart with the daemon. They're device-level: a hosted service
-      serves every network this device joins (and any external client).
+      Changes persist when the daemon restarts.
     </p>
   {/if}
 </div>
 
 <style>
-  .content {
-    flex: 1;
-    overflow-y: auto;
-    padding: 1rem 1.25rem;
-    max-width: 50rem;
-  }
-  h3 {
-    margin: 0 0 0.4rem 0;
-    font-size: 0.92rem;
-    font-weight: 600;
-    color: #e8e8e8;
-  }
   .intro {
-    color: #999;
-    font-size: 0.8rem;
+    color: var(--muted);
+    font-size: 13px;
     line-height: 1.55;
     margin: 0 0 1rem 0;
     max-width: 40rem;
   }
   .card {
-    background: #131318;
-    border: 1px solid #1e1e25;
-    border-radius: 8px;
-    padding: 0.85rem 1rem;
     margin-bottom: 0.85rem;
   }
-  .card-head {
+  .card-head { flex-wrap:wrap;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -550,45 +502,44 @@
   .toggle input {
     width: 1rem;
     height: 1rem;
-    accent-color: #6e6ef7;
+    accent-color: var(--cyan);
     cursor: pointer;
   }
   .svc-name {
     font-size: 0.9rem;
     font-weight: 600;
-    color: #e8e8e8;
+    color: var(--ink);
   }
   .status {
-    font-size: 0.72rem;
+    font-size: 13px;
     font-family: ui-monospace, SFMono-Regular, monospace;
     padding: 0.1rem 0.45rem;
     border-radius: 999px;
     white-space: nowrap;
   }
   .status.on {
-    color: #9ff0c0;
+    color: var(--mint);
     background: #12321f;
   }
   .status.off {
-    color: #777;
-    background: #1a1a1f;
+    color: var(--muted);
+    background: var(--raised);
   }
   .status.warn {
-    color: #ffd79a;
+    color: var(--amber);
     background: #33260f;
   }
   .svc-hint {
-    color: #888;
-    font-size: 0.76rem;
+    color: var(--muted);
+    font-size: 13px;
     line-height: 1.5;
     margin: 0.5rem 0 0 0;
   }
-  .svc-hint code,
-  .hint code {
-    background: #1a1a22;
+  .svc-hint code {
+    background: var(--raised);
     padding: 0.02rem 0.3rem;
     border-radius: 3px;
-    font-size: 0.72rem;
+    font-size: 13px;
   }
   .fields {
     display: flex;
@@ -600,19 +551,19 @@
     display: flex;
     flex-direction: column;
     gap: 0.2rem;
-    font-size: 0.74rem;
-    color: #999;
+    font-size: 13px;
+    color: var(--muted);
   }
   .field.wide {
     flex: 1 1 100%;
   }
   .field input {
-    background: #0d0d12;
-    border: 1px solid #2a2a35;
-    border-radius: 4px;
-    color: #e8e8e8;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--ink);
     font: inherit;
-    font-size: 0.8rem;
+    font-size: 13px;
     padding: 0.25rem 0.45rem;
     width: 9rem;
   }
@@ -621,20 +572,20 @@
   }
   .field input:focus {
     outline: none;
-    border-color: #6e6ef7;
+    border-color: var(--cyan);
   }
   .unit {
-    color: #666;
-    font-size: 0.68rem;
+    color: var(--muted);
+    font-size: 11px;
   }
   .creds {
     margin-top: 0.85rem;
     padding-top: 0.7rem;
-    border-top: 1px solid #1e1e25;
+    border-top: 1px solid var(--line);
   }
   .creds-title {
-    font-size: 0.76rem;
-    color: #aaa;
+    font-size: 13px;
+    color: var(--muted);
     margin-bottom: 0.45rem;
   }
   .cred-row {
@@ -645,18 +596,18 @@
   }
   .cred-user {
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.78rem;
-    color: #e0e0e0;
+    font-size: 13px;
+    color: var(--ink);
     flex: 1;
   }
   .cred-mask {
-    color: #666;
-    font-size: 0.8rem;
+    color: var(--muted);
+    font-size: 13px;
     letter-spacing: 1px;
   }
   .cred-empty {
-    color: #ffb4b4;
-    font-size: 0.72rem;
+    color: var(--red);
+    font-size: 13px;
     padding: 0.2rem 0;
   }
   .cred-add {
@@ -666,38 +617,38 @@
   }
   .cred-add input {
     flex: 1;
-    background: #0d0d12;
-    border: 1px solid #2a2a35;
-    border-radius: 4px;
-    color: #e8e8e8;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--ink);
     font: inherit;
-    font-size: 0.78rem;
+    font-size: 13px;
     padding: 0.25rem 0.45rem;
   }
   .cred-add input:focus {
     outline: none;
-    border-color: #6e6ef7;
+    border-color: var(--cyan);
   }
   .row-btn {
-    background: #1a1a22;
-    border: 1px solid #2a2a35;
-    border-radius: 4px;
-    color: #aaa;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--muted);
     cursor: pointer;
     font: inherit;
-    font-size: 0.72rem;
+    font-size: 13px;
     padding: 0.2rem 0.6rem;
     flex-shrink: 0;
   }
   .row-btn:hover {
-    border-color: #4a4a55;
-    color: #e8e8e8;
+    border-color: #466172;
+    color: var(--ink);
   }
   .row-btn.danger:hover {
     border-color: #80303a;
-    color: #ffb4b4;
+    color: var(--red);
   }
-  .save-bar {
+  .save-bar { position:sticky; bottom:6px; padding:12px; border:1px solid var(--line); border-radius:10px; background:var(--surface); flex-wrap:wrap;
     display: flex;
     align-items: center;
     gap: 0.7rem;
@@ -705,16 +656,16 @@
   }
   .save-btn {
     padding: 0.4rem 1rem;
-    background: #1a1a2a;
-    border: 1px solid #3a3a6a;
+    background: #1b343d;
+    border: 1px solid #28555d;
     border-radius: 5px;
-    color: #c8c8ff;
+    color: var(--cyan);
     cursor: pointer;
     font: inherit;
-    font-size: 0.8rem;
+    font-size: 13px;
   }
   .save-btn:hover:not(:disabled) {
-    border-color: #6e6ef7;
+    border-color: var(--cyan);
     color: #fff;
   }
   .save-btn:disabled,
@@ -724,30 +675,30 @@
   }
   .reset-btn {
     padding: 0.4rem 0.85rem;
-    background: #16161a;
-    border: 1px solid #2a2a35;
+    background: var(--surface);
+    border: 1px solid var(--line);
     border-radius: 5px;
-    color: #aaa;
+    color: var(--muted);
     cursor: pointer;
     font: inherit;
-    font-size: 0.8rem;
+    font-size: 13px;
   }
   .reset-btn:hover:not(:disabled) {
-    color: #e8e8e8;
-    border-color: #4a4a55;
+    color: var(--ink);
+    border-color: #466172;
   }
   .dirty-note {
-    color: #ffd79a;
-    font-size: 0.74rem;
+    color: var(--amber);
+    font-size: 13px;
   }
   .err {
-    color: #ffb4b4;
-    font-size: 0.74rem;
+    color: var(--red);
+    font-size: 13px;
     font-family: ui-monospace, SFMono-Regular, monospace;
   }
   .hint {
-    color: #888;
-    font-size: 0.78rem;
+    color: var(--muted);
+    font-size: 13px;
     line-height: 1.6;
     margin-top: 0.6rem;
     max-width: 38rem;

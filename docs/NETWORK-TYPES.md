@@ -364,35 +364,17 @@ That's not a fork; that's just a bad frame.
 
 ## UX requirements
 
-- **Approve dialog.** When the local node has authority to grant a
-  role (always in open networks; `owner`/`controller` in closed
-  networks), the approve UI surfaces three radio options —
-  **Member** / **Controller** / **Owner** — with the levels above
-  the local node's authority disabled and a one-line "why disabled"
-  hint.
-- **Network row badge.** Every place a network name renders
-  (sidebar, settings overlay, GUI graph header) carries a tiny icon
-  next to the name: `open` = open-padlock outline, `closed` =
-  filled-padlock. Hover reveals the local node's role within that
-  network.
-- **Pending state-transition banner.** When a `network_state`
-  proposal is in flight (e.g. an open→closed close awaiting your
-  signature), the network row shows an amber dot and the Approvals
-  tab gets a "Network kind change requested by X" card with the
-  proposed state diff inline. Approve / Deny live there.
-- **Split spawned card.** When a `network_state_split` arrives for
-  a network you're in but didn't sign, the Approvals tab gets a
-  "*N'* spawned from *N* by X (without your signature)" card. It's
-  informational; the call-to-action is "Join *N'*" (asks an owner
-  to add you) or "Dismiss". The original network is unaffected.
-- **"Also runs *N'*" peer chip.** In the original network's
-  Connections tab, peers who joined a split spawned from this
-  network carry a small chip noting the derived network's short
-  id. Hover reveals the full id and the signer list. Visibility,
-  not isolation.
-- **Role chip on Connections row.** Every peer row in a closed
-  network carries an `owner` / `controller` / `member` chip so the
-  local user can see at a glance who can do what.
+- **Approvals** shows the device suffixes and session codes for both sides.
+  On a closed network, the role picker disables roles beyond the local
+  device’s authority.
+- **Network badges** identify open, closed and silent networks. Hover over
+  the closed badge in the network header to check your role.
+- **Governance** shows pending proposals and the actions available to
+  this device. The badge beside the network opens that queue.
+- **Security** lists related networks created by a split and the signed
+  network history. The original network remains separate.
+- **Connections** shows known roles in closed networks and marks peers
+  listed in a split. The map shows connections observed on this device.
 
 ## Wire protocol
 

@@ -213,7 +213,7 @@ apply unless you override them.
 
 ### GUI
 
-Under **Settings → Services**, edit the fields and choose **Apply changes**.
+Under **This device → Services**, edit the fields and choose **Apply changes**.
 Check the running status after saving. A port conflict or missing TURN credentials
 can prevent an enabled service from starting.
 
@@ -280,8 +280,8 @@ instead of (or alongside) the public defaults:
   `{ "urls": ["turn:turn.your-host:3478", "turn:turn.your-host:3478?transport=tcp", "turns:turn.your-host:5349?transport=tcp"], "username": "alice", "credential": "s3cret" }`
   to `turn_servers`.
 
-In the GUI these live under a network's gear icon → **Settings**
-(signaling relays / STUN / TURN editors). Once every member points at one
+In the GUI select the network and open **Settings** for signaling relays
+and **STUN and TURN servers**. Once every member points at one
 self-hosted device for signaling + TURN, the network needs nothing
 outside its own walls.
 

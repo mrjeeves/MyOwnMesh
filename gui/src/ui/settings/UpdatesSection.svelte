@@ -1,5 +1,5 @@
 <script lang="ts">
-  /** Settings → Updates. Surfaces the daemon's self-updater: current
+  /** Device updates. Surfaces the daemon's self-updater: current
    *  version, the auto-update policy, and — the white-labelling hook — an
    *  editable release-feed URL so a vendor can point this build at their
    *  own release host without rebuilding.
@@ -210,9 +210,7 @@
         <span>
           <strong>Automatic updates</strong>
           <span class="muted-inline">
-            — the daemon checks the release feed every
-            {status.check_interval_hours} h and stages new versions in the
-            background.
+            · Check and stage releases every {status.check_interval_hours} h.
           </span>
         </span>
       </label>
@@ -230,8 +228,8 @@
             onchange={(e) =>
               applyPrefs({ channel: (e.currentTarget as HTMLSelectElement).value })}
           >
-            <option value="stable">Stable — latest released version</option>
-            <option value="beta">Beta — pre-releases</option>
+            <option value="stable">Stable</option>
+            <option value="beta">Beta</option>
           </select>
         </label>
 
@@ -243,8 +241,8 @@
             onchange={(e) =>
               applyPrefs({ auto_apply: (e.currentTarget as HTMLSelectElement).value })}
           >
-            <option value="patch">Patch only (0.2.0 → 0.2.1)</option>
-            <option value="minor">Patch + minor (0.2.0 → 0.3.0)</option>
+            <option value="patch">Patch only</option>
+            <option value="minor">Patch and minor</option>
             <option value="all">Any version</option>
             <option value="none">Never — stage only, apply manually</option>
           </select>
@@ -281,10 +279,7 @@
         {/if}
       </div>
       <div class="hint subtle">
-        Where {status.channel === "beta" ? "beta" : "stable"} releases are
-        fetched from. Point this at your own release host to white-label
-        the app for your fleet; clear it to fall back to the project
-        default. The feed is a GitHub-releases-shaped JSON endpoint.
+        Use the default release feed or enter a trusted GitHub-compatible release endpoint.
       </div>
       <div class="add-row">
         <input
@@ -313,21 +308,17 @@
   <!-- Danger Zone — always shown (even if update status failed to load), since
        resets are how you recover a wedged node. Each action reboots the daemon
        + app so state genuinely flushes. -->
-  <section class="danger">
-    <div class="danger-head">⚠ Danger Zone</div>
+  <details class="danger" ontoggle={e => { if (!e.currentTarget.open) armed = null; }}>
+    <summary class="danger-head">Reset this device</summary>
     <p class="danger-lead">
-      Each of these clears state and then <b>restarts the app and the mesh
-      daemon</b>, so every layer reloads from disk. Without the reboot, cached
-      state can quietly reappear.
+      Both actions clear local data and restart the app and daemon.
     </p>
 
     <div class="danger-row">
       <div class="danger-copy">
         <div class="danger-title">Forget all meshes</div>
         <div class="danger-desc">
-          Leave and delete every network — rosters and signed governance state —
-          while keeping this device's identity. Use when memberships are stuck
-          or you want a clean networking slate.
+          Delete all networks, rosters and governance history. Keep this device’s identity.
         </div>
       </div>
       <button
@@ -339,7 +330,7 @@
         {resetting === "forget"
           ? "Restarting…"
           : armed === "forget"
-            ? "Confirm — reboots"
+            ? "Confirm and restart"
             : "Forget all"}
       </button>
     </div>
@@ -361,7 +352,7 @@
         {resetting === "factory"
           ? "Resetting…"
           : armed === "factory"
-            ? "Confirm wipe — reboots"
+            ? "Erase and restart"
             : "Factory reset"}
       </button>
     </div>
@@ -372,7 +363,7 @@
     {#if resetError}
       <p class="danger-err">Reset failed: {resetError}</p>
     {/if}
-  </section>
+  </details>
 </div>
 
 <style>
@@ -380,15 +371,9 @@
     display: flex;
     flex-direction: column;
     gap: 0.7rem;
-    padding: 1rem;
-    overflow-y: auto;
+
   }
-  .card {
-    background: #131318;
-    border: 1px solid #1e1e25;
-    border-radius: 8px;
-    padding: 0.8rem 1rem;
-  }
+
   .head-card {
     display: flex;
     align-items: center;
@@ -402,50 +387,51 @@
     gap: 0.5rem;
   }
   .ver-label {
-    color: #888;
+    color: var(--muted);
     font-size: 0.85rem;
   }
   .ver-num {
     font-weight: 700;
     font-size: 1.05rem;
-    color: #e8e8e8;
+    color: var(--ink);
     font-variant-numeric: tabular-nums;
   }
   .chan-badge {
-    font-size: 0.62rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: #b8b8ff;
-    background: #1a1a2a;
-    border: 1px solid #2a2a45;
+    color: var(--cyan);
+    background: #1b343d;
+    border: 1px solid #28555d;
     border-radius: 999px;
     padding: 0.05rem 0.45rem;
   }
   .sub {
-    color: #777;
-    font-size: 0.74rem;
+    color: var(--muted);
+    font-size: 13px;
     margin-top: 0.25rem;
   }
   .card-title {
     font-weight: 600;
     font-size: 0.82rem;
     margin-bottom: 0.6rem;
-    color: #ccc;
+    color: #c7d0e1;
     display: flex;
     align-items: center;
     gap: 0.5rem;
   }
   .custom-badge {
-    font-size: 0.6rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    color: #fbbf24;
+    color: var(--amber);
     background: #2a200c;
     border: 1px solid #4a3a14;
     border-radius: 999px;
     padding: 0.05rem 0.4rem;
   }
   .grid {
+    grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
     display: grid;
     gap: 0.7rem;
   }
@@ -456,15 +442,15 @@
     font-size: 0.82rem;
   }
   .field-label {
-    color: #888;
-    font-size: 0.74rem;
+    color: var(--muted);
+    font-size: 13px;
   }
   select,
   input[type="text"],
   input[type="number"] {
-    background: #0d0d12;
-    border: 1px solid #2a2a35;
-    color: #e8e8e8;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    color: var(--ink);
     padding: 0.35rem 0.55rem;
     border-radius: 5px;
     font: inherit;
@@ -473,11 +459,11 @@
   select:focus,
   input:focus {
     outline: none;
-    border-color: #4a4a85;
+    border-color: #28555d;
   }
   input.mono {
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.76rem;
+    font-size: 13px;
   }
   .inline {
     display: flex;
@@ -507,47 +493,47 @@
     margin-top: 0.2rem;
   }
   .muted-inline {
-    color: #888;
-    font-size: 0.8rem;
+    color: var(--muted);
+    font-size: 13px;
   }
   .muted {
-    color: #888;
+    color: var(--muted);
     font-style: italic;
     padding: 1rem;
   }
   .hint.subtle {
-    color: #888;
-    font-size: 0.76rem;
+    color: var(--muted);
+    font-size: 13px;
     line-height: 1.45;
     margin-bottom: 0.2rem;
   }
   .btn {
     padding: 0.45rem 0.95rem;
     border-radius: 5px;
-    border: 1px solid #2a2a35;
-    background: #1a1a22;
-    color: #ccc;
+    border: 1px solid var(--line);
+    background: var(--raised);
+    color: #c7d0e1;
     cursor: pointer;
     font: inherit;
     font-size: 0.82rem;
   }
   .btn:hover:not(:disabled) {
-    border-color: #4a4a55;
-    color: #e8e8e8;
+    border-color: #466172;
+    color: var(--ink);
   }
   .btn.primary {
-    background: #2a2a55;
-    border-color: #4a4a85;
-    color: #e8e8ff;
+    background: #28555d;
+    border-color: #28555d;
+    color: var(--ink);
     font-weight: 500;
   }
   .btn.primary:hover:not(:disabled) {
-    background: #3a3a70;
-    border-color: #6e6ef7;
+    background: #28555d;
+    border-color: var(--cyan);
   }
   .btn.small {
     padding: 0.3rem 0.7rem;
-    font-size: 0.76rem;
+    font-size: 13px;
   }
   .btn.ghost {
     background: none;
@@ -559,7 +545,7 @@
   .banner {
     border-radius: 6px;
     padding: 0.6rem 0.8rem;
-    font-size: 0.8rem;
+    font-size: 13px;
     line-height: 1.45;
   }
   .banner.warn {
@@ -568,14 +554,14 @@
     color: #fbd488;
   }
   .banner.info {
-    background: #131820;
-    border: 1px solid #1c2630;
-    color: #b8c5d0;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    color: #c7d0e1;
   }
   .banner.staged {
     background: #112a1c;
     border: 1px solid #1c4a30;
-    color: #b9f5cc;
+    color: var(--mint);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -584,11 +570,11 @@
   }
   .err {
     background: #3a1717;
-    color: #ffb4b4;
+    color: var(--red);
     border: 1px solid #5a2424;
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
-    font-size: 0.8rem;
+    font-size: 13px;
   }
 
   /* ---- Danger Zone ---- */
@@ -602,7 +588,7 @@
     flex-direction: column;
     gap: 0.7rem;
   }
-  .danger-head {
+  .danger-head { cursor:pointer;
     color: #ff9b9b;
     font-weight: 700;
     font-size: 0.9rem;
@@ -610,7 +596,7 @@
   }
   .danger-lead {
     color: #c9a3a3;
-    font-size: 0.78rem;
+    font-size: 13px;
     margin: 0;
     line-height: 1.4;
   }
@@ -632,7 +618,7 @@
   }
   .danger-desc {
     color: #9a8a8a;
-    font-size: 0.76rem;
+    font-size: 13px;
     line-height: 1.4;
     margin-top: 0.15rem;
   }
@@ -640,11 +626,11 @@
     flex: 0 0 auto;
     white-space: nowrap;
     background: #2a1618;
-    color: #ffb4b4;
+    color: var(--red);
     border: 1px solid #6a2c2c;
     border-radius: 6px;
     padding: 0.4rem 0.7rem;
-    font-size: 0.8rem;
+    font-size: 13px;
     cursor: pointer;
   }
   .danger-btn:hover:not(:disabled) {
@@ -667,19 +653,19 @@
     align-self: flex-start;
     background: none;
     border: none;
-    color: #888;
-    font-size: 0.76rem;
+    color: var(--muted);
+    font-size: 13px;
     cursor: pointer;
     text-decoration: underline;
     padding: 0;
   }
   .danger-err {
-    color: #ffb4b4;
+    color: var(--red);
     background: #3a1717;
     border: 1px solid #5a2424;
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
-    font-size: 0.8rem;
+    font-size: 13px;
     margin: 0;
   }
 </style>

@@ -1,5 +1,5 @@
 <script lang="ts">
-  /** Governance panel (Settings → Networks → Governance) — the
+  /** Governance panel (Network → Governance) — the
    *  open/closed kind toggle and the propose/sign/deny/split flow from
    *  `docs/NETWORK-TYPES.md`.
    *
@@ -195,13 +195,7 @@
 </script>
 
 <div class="tab">
-  <div class="info-banner" role="status">
-    Governance is enforced at the engine: every transition rides as
-    a signed <code>network_state</code> frame, peers verify each
-    signature, and the daemon drops frames whose signer set doesn't
-    satisfy the quorum table. See
-    <code>docs/NETWORK-TYPES.md</code> for the spec.
-  </div>
+
 
   {#if actionError}
     <div class="err">⚠ {actionError}</div>
@@ -218,15 +212,9 @@
       {#if govView.kind === "silent"}
         Connect on demand. Each device keeps its own roster.
       {:else if govView.kind === "open"}
-        Any current member can add to the roster. Roles are
-        cosmetic — no one's authority is enforced. Anyone holding
-        the network id can knock; approvals happen one-to-one in
-        the Approvals tab.
+        Members manage their own rosters. Anyone with the network ID can request access.
       {:else}
-        Only controllers and owners can add to the roster. Members
-        can <em>propose</em> additions; an owner or controller has
-        to co-sign before the addition lands. Network-kind
-        transitions need unanimous member consent.
+        Members can propose additions. An owner or controller must approve them.
       {/if}
     </div>
 
@@ -240,7 +228,7 @@
           onclick={() => propose("closed")}
           title="Float a proposal to close this network. Every current member must sign before it lands; if some stall, you can spawn a split with the signers you have."
         >
-          Propose close (→ closed)
+          Propose closed network
         </button>
       {:else if govView.kind === "closed"}
         <button
@@ -253,19 +241,16 @@
             ? "Float a proposal to open this network. Every current owner must sign."
             : "Only owners can propose opening a closed network."}
         >
-          Propose open (→ open)
+          Propose open network
         </button>
       {/if}
     </div>
   </div>
 
   <div class="card">
-    <div class="card-title">Device security · authenticator (MFA)</div>
+    <div class="card-title">Device authenticator</div>
     <p class="mfa-note">
-      A per-device second factor. When enrolled, this device won't author or
-      co-sign a governance change (owner grant/revoke, kind change) without a
-      fresh code from your authenticator app. It guards <em>this device's</em>
-      signing key; it doesn't replace the network's owner-quorum.
+      Require a code on this device to sign governance changes. Network approvals still apply.
     </p>
 
     {#if mfaEnrolled}
@@ -450,8 +435,8 @@
     </div>
   {/if}
 
-  <div class="card">
-    <div class="card-title">Topology of authority</div>
+  <details class="card">
+    <summary>Roles and permissions</summary>
     <ul class="auth">
       <li>
         <strong>Open</strong> — any member adds to the roster, no
@@ -473,14 +458,12 @@
       </li>
     </ul>
     <div class="muted small">
-      Closed-network state is per-network. Two networks with the same
-      members can have different kinds and different role
-      assignments; they don't leak into each other.
+      Roles apply only to this network.
     </div>
-  </div>
+  </details>
 
-  <div class="card">
-    <div class="card-title">Mesh quorum reference</div>
+  <details class="card">
+    <summary>Required signatures</summary>
     <dl class="quorum">
       <dt>open → closed</dt>
       <dd>unanimous of current members (proposer-initiated split fallback after {Math.round(STATE_PROPOSAL_TIMEOUT_S / 60)} min)</dd>
@@ -494,54 +477,42 @@
       <dd>≥ 1 controller or owner signature</dd>
     </dl>
     <div class="muted small">
-      The engine enforces the table above: a transition only ratifies
-      once its signer set satisfies the quorum, and a single deny kills a
-      proposal.
+      A denial stops the proposal.
       <span>Currently <strong>{onlineCount}</strong> peer{onlineCount === 1 ? "" : "s"} online.</span>
     </div>
-  </div>
+  </details>
 </div>
 
 <style>
+  summary { cursor:pointer; font-weight:600; }
   .tab {
     display: flex;
     flex-direction: column;
     gap: 0.85rem;
   }
   .info-banner {
-    background: #131820;
-    border: 1px solid #1c2630;
-    color: #b8c5d0;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    color: #c7d0e1;
     padding: 0.55rem 0.7rem;
     border-radius: 6px;
-    font-size: 0.78rem;
+    font-size: 13px;
     line-height: 1.45;
-  }
-  .info-banner code {
-    background: #1a1a22;
-    padding: 0.02rem 0.3rem;
-    border-radius: 3px;
-    font-size: 0.72rem;
   }
   .err {
     background: #3a1717;
-    color: #ffb4b4;
+    color: var(--red);
     border: 1px solid #5a2424;
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
-    font-size: 0.78rem;
+    font-size: 13px;
   }
-  .card {
-    background: #131318;
-    border: 1px solid #1e1e25;
-    border-radius: 8px;
-    padding: 0.85rem 1rem;
-  }
+
   .card-title {
     font-weight: 600;
     font-size: 0.85rem;
     margin-bottom: 0.6rem;
-    color: #ccc;
+    color: #c7d0e1;
   }
   .head {
     display: flex;
@@ -554,19 +525,16 @@
     align-items: center;
     gap: 0.5rem;
     font-size: 0.95rem;
-    color: #e8e8e8;
+    color: var(--ink);
   }
   .title strong {
     text-transform: capitalize;
   }
   .explain {
-    color: #b8c5d0;
+    color: #c7d0e1;
     font-size: 0.82rem;
     line-height: 1.5;
     margin-bottom: 0.8rem;
-  }
-  .explain em {
-    color: #d8e0ea;
   }
   .actions {
     display: flex;
@@ -575,26 +543,26 @@
   .btn {
     padding: 0.45rem 0.85rem;
     border-radius: 5px;
-    border: 1px solid #2a2a35;
-    background: #1a1a22;
-    color: #ccc;
+    border: 1px solid var(--line);
+    background: var(--raised);
+    color: #c7d0e1;
     cursor: pointer;
     font: inherit;
     font-size: 0.82rem;
   }
   .btn.sm {
     padding: 0.3rem 0.6rem;
-    font-size: 0.76rem;
+    font-size: 13px;
   }
   .btn.primary {
-    background: #2a2a55;
-    border-color: #4a4a85;
-    color: #e8e8ff;
+    background: #28555d;
+    border-color: #28555d;
+    color: var(--ink);
     font-weight: 500;
   }
   .btn.primary:hover:not(:disabled) {
-    background: #3a3a70;
-    border-color: #6e6ef7;
+    background: #28555d;
+    border-color: var(--cyan);
   }
   .btn.ghost {
     background: none;
@@ -602,7 +570,7 @@
   .btn.warn {
     background: #2a200c;
     border-color: #4a3a14;
-    color: #fbbf24;
+    color: var(--amber);
   }
   .btn.warn:hover:not(:disabled) {
     background: #3a2a14;
@@ -617,8 +585,8 @@
     gap: 0.6rem;
   }
   .proposal {
-    background: #0d0d12;
-    border: 1px solid #1e1e25;
+    background: var(--bg);
+    border: 1px solid var(--line);
     border-radius: 6px;
     padding: 0.6rem 0.75rem;
     display: flex;
@@ -641,35 +609,35 @@
   }
   .prop-title {
     font-weight: 500;
-    color: #e8e8e8;
+    color: var(--ink);
     font-size: 0.85rem;
   }
   .prop-meta {
-    color: #888;
-    font-size: 0.72rem;
+    color: var(--muted);
+    font-size: 13px;
   }
   .state-pill {
-    font-size: 0.62rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     padding: 0.1rem 0.45rem;
     border-radius: 999px;
-    background: #161618;
-    border: 1px solid #222226;
-    color: #888;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    color: var(--muted);
   }
   .state-pill.signed {
-    color: #b9f5cc;
+    color: var(--mint);
     background: #112a1c;
     border-color: #1c4a30;
   }
   .state-pill.pending {
-    color: #fbbf24;
+    color: var(--amber);
     background: #2a200c;
     border-color: #4a3a14;
   }
   .state-pill.denied {
-    color: #fca5a5;
+    color: var(--red);
     background: #2a1414;
     border-color: #4a2222;
   }
@@ -681,17 +649,17 @@
   .prop-sig {
     display: flex;
     gap: 1rem;
-    font-size: 0.76rem;
-    color: #ccc;
+    font-size: 13px;
+    color: #c7d0e1;
     flex-wrap: wrap;
   }
   .deniers {
-    color: #fca5a5;
+    color: var(--red);
   }
   .sig-label {
-    color: #888;
+    color: var(--muted);
     margin-right: 0.3rem;
-    font-size: 0.7rem;
+    font-size: 13px;
   }
   .prop-actions {
     display: flex;
@@ -700,16 +668,16 @@
   }
   .prop-explain {
     color: #94a3b8;
-    font-size: 0.74rem;
+    font-size: 13px;
     line-height: 1.45;
     padding-top: 0.25rem;
-    border-top: 1px solid #1a1a20;
+    border-top: 1px solid var(--line);
   }
   .prop-explain code {
-    background: #1a1a22;
+    background: var(--raised);
     padding: 0.02rem 0.3rem;
     border-radius: 3px;
-    font-size: 0.7rem;
+    font-size: 13px;
   }
   .auth {
     list-style: none;
@@ -718,40 +686,40 @@
     display: flex;
     flex-direction: column;
     gap: 0.3rem;
-    font-size: 0.8rem;
-    color: #ccc;
+    font-size: 13px;
+    color: #c7d0e1;
   }
   .auth strong {
-    color: #e8e8e8;
+    color: var(--ink);
   }
   .auth code {
-    background: #1a1a22;
+    background: var(--raised);
     padding: 0.02rem 0.3rem;
     border-radius: 3px;
-    font-size: 0.74rem;
+    font-size: 13px;
   }
   .quorum {
     display: grid;
     grid-template-columns: 12rem 1fr;
     gap: 0.35rem 0.85rem;
-    font-size: 0.8rem;
+    font-size: 13px;
     margin-bottom: 0.5rem;
   }
   .quorum dt {
-    color: #888;
+    color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.74rem;
+    font-size: 13px;
   }
   .quorum dd {
-    color: #ccc;
+    color: #c7d0e1;
   }
   .muted {
-    color: #888;
-    font-size: 0.74rem;
+    color: var(--muted);
+    font-size: 13px;
     line-height: 1.4;
   }
   .small {
-    font-size: 0.72rem;
+    font-size: 13px;
   }
   .mono {
     font-family: ui-monospace, SFMono-Regular, monospace;
@@ -760,7 +728,7 @@
   /* ---- custody MFA section ---- */
   .mfa-note {
     margin: 0 0 0.6rem;
-    font-size: 0.8rem;
+    font-size: 13px;
     opacity: 0.8;
   }
   .mfa-field {
@@ -768,7 +736,7 @@
     flex-direction: column;
     gap: 0.25rem;
     margin: 0.6rem 0;
-    font-size: 0.78rem;
+    font-size: 13px;
   }
   .mfa-field input {
     padding: 0.4rem 0.5rem;
@@ -778,7 +746,7 @@
   }
   .mfa-disable {
     margin-top: 0.6rem;
-    font-size: 0.78rem;
+    font-size: 13px;
   }
   .mfa-disable summary {
     cursor: pointer;
@@ -795,7 +763,7 @@
     gap: 0.5rem;
     align-items: baseline;
     margin: 0.35rem 0;
-    font-size: 0.78rem;
+    font-size: 13px;
   }
   .mfa-kv > span {
     min-width: 6.5rem;
@@ -815,6 +783,6 @@
     border-radius: 6px;
     background: rgba(220, 70, 70, 0.12);
     color: #c0392b;
-    font-size: 0.8rem;
+    font-size: 13px;
   }
 </style>
