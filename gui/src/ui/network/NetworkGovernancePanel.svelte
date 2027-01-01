@@ -215,7 +215,9 @@
       </div>
     </div>
     <div class="explain">
-      {#if govView.kind === "open"}
+      {#if govView.kind === "silent"}
+        Connect on demand. Each device keeps its own roster.
+      {:else if govView.kind === "open"}
         Any current member can add to the roster. Roles are
         cosmetic — no one's authority is enforced. Anyone holding
         the network id can knock; approvals happen one-to-one in
@@ -240,7 +242,7 @@
         >
           Propose close (→ closed)
         </button>
-      {:else}
+      {:else if govView.kind === "closed"}
         <button
           class="btn primary"
           disabled={busy || govView.pending.some(

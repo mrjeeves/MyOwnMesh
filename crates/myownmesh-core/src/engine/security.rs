@@ -16,13 +16,20 @@ pub(super) struct Agreement {
 }
 
 pub(super) fn observe(state: &NetworkState, peer: &str, matched: bool) {
-    if !state.is_rostered(peer) {
+    let roster = state.roster.read();
+    if !crate::roster::is_authorized(&roster, peer) {
         return;
     }
     let mut log = state.roster_matches.lock();
-    // Keep at most one entry per known identity, including offline members.
-    if !log.contains_key(peer) {
-        log.retain(|id, _| state.is_rostered(id));
+    // Bound history by roster size without walking the roster once per
+    // previous observation during a reconnect wave.
+    if !log.contains_key(peer) && log.len() >= roster.authorized_devices.len() {
+        let known: std::collections::HashSet<_> = roster
+            .authorized_devices
+            .iter()
+            .map(|p| p.device_id.as_str())
+            .collect();
+        log.retain(|id, _| known.contains(id.as_str()));
     }
     let entry = log.entry(peer.to_owned()).or_default();
     entry.last_report_matched = matched;

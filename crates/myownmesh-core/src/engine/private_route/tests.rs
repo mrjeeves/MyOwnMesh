@@ -154,6 +154,86 @@ async fn withdrawn_membership_and_plain_relay_never_enter_private_channel() {
     assert!(inbox.try_recv().is_err());
     reap(&b);
     assert!(b.private_routes.lock().incoming.is_empty());
+    assert!(b.private_routes.lock().negotiating.is_empty());
+}
+
+#[tokio::test]
+async fn a_delayed_open_cannot_replace_an_authenticated_stream() {
+    let (a, b) = pair("private-handoff");
+    let sender = a.identity.public_id();
+    let (msg, _receipt) = open(&a, &b, "first");
+    let mut receiver = b.private_routes.lock();
+    let ack = receiver.accept(&b, sender, &msg).unwrap().unwrap();
+    a.private_routes
+        .lock()
+        .response(b.identity.public_id(), &ack)
+        .unwrap();
+    let mut candidate = Endpoint::new(
+        &a,
+        b.identity.public_id(),
+        msg.session.wrapping_add(1),
+        true,
+    )
+    .unwrap();
+    let request = Packet::new(
+        candidate.session,
+        Flight::Open,
+        &candidate.tls.flush().unwrap().unwrap(),
+    );
+    assert!(receiver.accept(&b, sender, &request).unwrap().is_some());
+    assert!(receiver.accept(&b, sender, &request).unwrap().is_none());
+    let (next, _receipt) = queue(&a, &b, "second");
+    assert!(receiver
+        .accept(&b, sender, &next.unwrap())
+        .unwrap()
+        .is_some());
+    assert_eq!(receiver.incoming[sender].session, msg.session);
+}
+
+#[tokio::test]
+async fn a_response_from_another_endpoint_cannot_release_the_body() {
+    let (a, b) = pair("private-wrong-recipient");
+    let other = crate::engine::build_test_state("private-wrong-recipient");
+    let (hello, _) = queue(&a, &b, "only b");
+    let reply = other
+        .private_routes
+        .lock()
+        .accept(&other, a.identity.public_id(), &hello.unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(a
+        .private_routes
+        .lock()
+        .response(b.identity.public_id(), &reply)
+        .is_err());
+}
+
+#[tokio::test]
+async fn closed_routes_follow_the_signed_projection_even_with_a_saved_roster() {
+    use crate::network_state::{NetworkKind, Role};
+    let (a, b) = pair("private-closed");
+    let peer = b.identity.public_id();
+    {
+        let mut s = a.governance_state.write();
+        s.kind = NetworkKind::Closed;
+        s.roles.insert(a.identity.public_id().into(), Role::Owner);
+    }
+    assert!(!eligible(&a, peer));
+    a.governance_state
+        .write()
+        .roles
+        .insert(peer.into(), Role::Limited);
+    assert!(eligible(&a, peer));
+    assert!(!a
+        .governance_state
+        .read()
+        .access_for(peer)
+        .inherits_fleet_access());
+    let (_, mut result) = queue(&a, &b, "private reply");
+    a.governance_state.write().roles.remove(peer);
+    reap(&a);
+    assert!(result.try_recv().unwrap().is_err());
+    assert!(!eligible(&a, peer));
 }
 
 #[tokio::test]

@@ -167,6 +167,9 @@ impl Sender {
 #[derive(Default)]
 pub(super) struct Routes {
     outgoing: HashMap<String, Sender>,
+    // A new hello is not yet proof of identity. Preserve an authenticated
+    // stream until its replacement has completed mutual authentication.
+    negotiating: HashMap<String, Endpoint>,
     incoming: HashMap<String, Endpoint>,
 }
 
@@ -243,23 +246,42 @@ impl Routes {
     ) -> Result<Option<Packet>> {
         let session = packet.session;
         if packet.flight == Flight::Open {
-            if self.incoming.len() >= MAX_PEERS && !self.incoming.contains_key(peer) {
+            if self
+                .incoming
+                .get(peer)
+                .is_some_and(|e| e.session == session)
+                || self
+                    .negotiating
+                    .get(peer)
+                    .is_some_and(|e| e.session == session)
+            {
+                return Ok(None);
+            }
+            if self.incoming.len() + self.negotiating.len() >= MAX_PEERS
+                && !self.negotiating.contains_key(peer)
+            {
                 return Err(denied("route limit reached"));
             }
             let hello = packet.decode()?;
             let mut endpoint = Endpoint::new(state, peer, session, false)?;
             let received = endpoint.tls.receive(&hello)?;
             let bytes = received.reply.ok_or_else(|| denied("missing handshake"))?;
-            self.incoming.insert(peer.into(), endpoint);
+            self.negotiating.insert(peer.into(), endpoint);
             return Ok(Some(Packet::new(session, Flight::Response, &bytes)));
         }
-        let Some(mut endpoint) = self.incoming.remove(peer) else {
-            return Ok(None);
+        let pool = if self
+            .negotiating
+            .get(peer)
+            .is_some_and(|e| e.session == session)
+        {
+            &mut self.negotiating
+        } else {
+            &mut self.incoming
         };
-        if endpoint.session != session {
-            self.incoming.insert(peer.into(), endpoint);
+        if pool.get(peer).is_none_or(|e| e.session != session) {
             return Ok(None);
         }
+        let mut endpoint = pool.remove(peer).expect("session checked");
         let result = endpoint.tls.receive(&packet.decode()?)?;
         let body = result
             .payload
@@ -289,6 +311,7 @@ impl Routes {
 
 async fn forward(state: &Arc<NetworkState>, peer: &str, packet: Packet) {
     let direction = packet.flight;
+    let session = packet.session;
     let Ok(body) = serde_json::to_value(packet) else {
         return;
     };
@@ -298,7 +321,19 @@ async fn forward(state: &Arc<NetworkState>, peer: &str, packet: Packet) {
     {
         let mut routes = state.private_routes.lock();
         if direction == Flight::Response {
-            routes.incoming.remove(peer);
+            if routes
+                .negotiating
+                .get(peer)
+                .is_some_and(|e| e.session == session)
+            {
+                routes.negotiating.remove(peer);
+            } else if routes
+                .incoming
+                .get(peer)
+                .is_some_and(|e| e.session == session)
+            {
+                routes.incoming.remove(peer);
+            }
         } else {
             routes.cancel(peer, "no route");
         }
@@ -364,14 +399,12 @@ pub(super) async fn receive(state: &Arc<NetworkState>, peer: &str, body: Value) 
 
 pub(super) fn reap(state: &NetworkState) {
     let mut routes = state.private_routes.lock();
-    routes.incoming.retain(|peer, ep| {
-        let ttl = if ep.tls.is_handshaking() {
-            TIMEOUT
-        } else {
-            IDLE
-        };
-        ep.touched.elapsed() < ttl && eligible(state, peer)
-    });
+    routes
+        .negotiating
+        .retain(|peer, ep| ep.touched.elapsed() < TIMEOUT && eligible(state, peer));
+    routes
+        .incoming
+        .retain(|peer, ep| ep.touched.elapsed() < IDLE && eligible(state, peer));
     let dead: Vec<_> = routes
         .outgoing
         .iter()

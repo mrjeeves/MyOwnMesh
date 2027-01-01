@@ -269,7 +269,9 @@ pub(crate) async fn send_routed(
     let (hops, ttl) = {
         let connected = connected_ids(state);
         let topo = state.topology_impl.read();
-        let hops = if connected.iter().any(|p| p == dest) {
+        // Private replies can return on an edge that has since become direct.
+        // Ordinary traffic already tried the direct edge before falling back.
+        let hops = if channel == super::private_route::WIRE && connected.iter().any(|p| p == dest) {
             vec![dest.to_owned()]
         } else {
             topo.next_hops(&me, dest, &connected)
