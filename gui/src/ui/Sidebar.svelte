@@ -1,80 +1,26 @@
 <script lang="ts">
   import { meshClient } from "../mesh-client.svelte";
-  import { networkDisplayName, topologyName } from "../types";
-  import type { NetworkSummary, PeerInfo } from "../types";
+  import { networkDisplayName } from "../types";
+  import { displayPhase, type DevicePage, type NetworkTab } from "../workspace";
   import { governance, type OrphanNetwork } from "../network-governance.svelte";
-  import NetworkKindBadge from "./network/NetworkKindBadge.svelte";
+  import Icon from "./Icon.svelte";
 
-  const {
-    focusedConfigId,
-    selectedPeerId,
-    onSelectNetwork,
-    onSelectPeer,
-    onOpenNetworksSettings,
-    onOpenNetworkSettings,
-  }: {
-    focusedConfigId: string | null;
-    selectedPeerId: string | null;
-    onSelectNetwork: (configId: string) => void;
-    onSelectPeer: (deviceId: string) => void;
-    onOpenNetworksSettings: () => void;
-    /** Open the full Networks settings surface scoped to a specific
-     *  network. Triggered by the gear icon on each sidebar row. */
-    onOpenNetworkSettings: (configId: string) => void;
+  let { selectedId, page, add, openNetwork, openPage }: {
+    selectedId?: string;
+    page: DevicePage | null;
+    add: () => void;
+    openNetwork: (id: string, section?: NetworkTab) => void;
+    openPage: (next: DevicePage) => void;
   } = $props();
 
-  // The user can independently expand/collapse each network's
-  // member list. Networks default to expanded; the focused one is
-  // forced open so the user can see the peers they're currently
-  // visualising.
-  let collapsedNetworks = $state<Set<string>>(new Set());
+  const tools = [
+    ["approvals", "Approvals"], ["services", "Services"],
+    ["diagnostics", "Activity"], ["updates", "Updates"],
+  ] as const;
+  const pending = $derived(meshClient.networks.reduce((sum, n) => sum +
+    (meshClient.peersByNetwork[n.config_id] ?? []).filter(p => p.status === "pending_approval").length, 0));
+  const live = $derived(meshClient.connected === "live");
 
-  function toggleNetwork(configId: string) {
-    const next = new Set(collapsedNetworks);
-    if (next.has(configId)) next.delete(configId);
-    else next.add(configId);
-    collapsedNetworks = next;
-  }
-
-  function isExpanded(net: NetworkSummary): boolean {
-    if (net.config_id === focusedConfigId) return true;
-    return !collapsedNetworks.has(net.config_id);
-  }
-
-  function peerStatusColor(p: PeerInfo): string {
-    if (p.status === "active" && !p.local_shelved && !p.remote_shelved)
-      return "#4ade80";
-    if (p.status === "active") return "#facc15";
-    if (p.status === "shelved") return "#facc15";
-    if (p.status === "pending_approval") return "#a78bfa";
-    if (p.status === "handshaking") return "#60a5fa";
-    if (p.status === "sighted") return "#94a3b8";
-    if (p.status === "reconnecting") return "#fb923c";
-    if (p.status === "offline") return "#6b7280";
-    if (p.status === "error") return "#ef4444";
-    return "#888";
-  }
-
-  function statusText(p: PeerInfo): string {
-    if (p.status === "active" && (p.local_shelved || p.remote_shelved))
-      return "shelved";
-    return p.status.replace("_", " ");
-  }
-
-  function shortId(id: string): string {
-    if (id.length <= 12) return id;
-    return id.slice(0, 6) + "…" + id.slice(-4);
-  }
-
-  function phaseLabel(net: NetworkSummary): string {
-    return net.phase.replace("_", " ");
-  }
-
-  // ---- orphan recovery (failed-save networks) -----------------------
-
-  /** Reconcile every render: any orphan whose `network_id` now
-   *  shows up in the live registry was recovered out-of-band and
-   *  should drop off the failed-saves list automatically. */
   $effect(() => {
     governance.reconcileOrphans(
       new Set(meshClient.networks.map((n) => n.network_id)),
@@ -108,120 +54,41 @@
   }
 </script>
 
-<aside class="sidebar">
-  <div class="header">
-    <span>Networks</span>
-    <button
-      class="add"
-      onclick={onOpenNetworksSettings}
-      title="Open Networks settings"
-      aria-label="Networks settings"
-    >
-      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-        <path
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          d="M12 5v14M5 12h14"
-        />
-      </svg>
-    </button>
+<aside>
+  <div class="brand">
+    <svg width="31" height="31" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <path d="M16 3 29 10.5V23l-13 7-13-7V10.5zM3 10.5 16 18l13-7.5M16 18v12" stroke="#64cbd7" stroke-width="2" stroke-linejoin="round"/>
+      <path d="m3 23 13-20 13 20H3Z" stroke="#84f5de" stroke-width="1.6" stroke-linejoin="round"/>
+      <g fill="#acefe7"><circle cx="16" cy="3.4" r="3"/><circle cx="3.5" cy="23" r="3"/><circle cx="28.5" cy="23" r="3"/></g>
+    </svg>
+    MyOwnMesh
   </div>
-
-  <div class="list">
-    {#if meshClient.networks.length === 0}
-      <div class="empty">
-        No networks joined.
-        <button class="link" onclick={onOpenNetworksSettings}>Configure</button>
+  <div class="label">Networks
+    <button class="icon" title="Add a network" aria-label="Add a network" onclick={add}><Icon name="plus" size={19} /></button>
+  </div>
+  <div class="networks">
+    {#each meshClient.networks as net (net.config_id)}
+      {@const gov = governance.stateFor(net.config_id)}
+      {@const kind = meshClient.governanceByNetwork[net.config_id] ? gov.kind : net.kind ?? "open"}
+      {@const name = networkDisplayName(net)}
+      <div class="network" class:current={selectedId === net.config_id}>
+        <button class="network-link" onclick={() => openNetwork(net.config_id)}
+          aria-current={selectedId === net.config_id ? "page" : undefined}
+          title={name + " · " + kind + " · " + net.network_id}>
+          <Icon name={kind === "closed" ? "lock" : kind === "silent" ? "silent" : "globe"} size={18} />
+          <span class="network-text"><strong>{name}</strong>
+            <small><i class="light" data-phase={live ? net.phase : ""}></i>{live ? displayPhase(net.phase) : "Unavailable"}</small>
+          </span>
+        </button>
+        {#if gov.pending.length}
+          <button class="count-badge" title="Pending proposals" onclick={() => openNetwork(net.config_id, "governance")}>{gov.pending.length}</button>
+        {/if}
+        <button class="icon configure" aria-label={"Settings for " + name} title="Network settings"
+          onclick={() => openNetwork(net.config_id, "settings")}><Icon name="settings" size={15} /></button>
       </div>
     {:else}
-      {#each meshClient.networks as net (net.config_id)}
-        {@const peers = meshClient.peersByNetwork[net.config_id] ?? []}
-        {@const expanded = isExpanded(net)}
-        {@const isFocused = net.config_id === focusedConfigId}
-        {@const kind = governance.stateFor(net.config_id).kind}
-        {@const pendingProposals = governance.stateFor(net.config_id).pending.length}
-        <div class="net" class:focused={isFocused}>
-          <div class="net-row-wrap">
-            <button
-              class="net-row"
-              onclick={() => {
-                if (isFocused) toggleNetwork(net.config_id);
-                else onSelectNetwork(net.config_id);
-              }}
-            >
-              <span class="caret" class:open={expanded}>
-                <svg viewBox="0 0 24 24" width="10" height="10" aria-hidden="true">
-                  <path fill="currentColor" d="M8 6l8 6-8 6z" />
-                </svg>
-              </span>
-              <NetworkKindBadge {kind} size={11} />
-              <span
-                class="net-name"
-                title="Network ID: {net.network_id}&#10;Local config id: {net.config_id}&#10;Kind: {kind}"
-              >
-                {networkDisplayName(net)}
-              </span>
-              <span class="net-phase" data-phase={net.phase}>{phaseLabel(net)}</span>
-            </button>
-            <button
-              class="gear"
-              onclick={(e) => {
-                e.stopPropagation();
-                onOpenNetworkSettings(net.config_id);
-              }}
-              title="Settings & roster for {networkDisplayName(net)}"
-              aria-label="Open network settings"
-            >
-              {#if pendingProposals > 0}
-                <span class="gear-badge" aria-hidden="true"></span>
-              {/if}
-              <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  d="M19.43 12.98a7.95 7.95 0 0 0 0-1.96l2.11-1.65a.5.5 0 0 0 .12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1a8.07 8.07 0 0 0-1.69-.98l-.38-2.65A.5.5 0 0 0 14 2h-4a.5.5 0 0 0-.49.42l-.38 2.65a8.07 8.07 0 0 0-1.69.98l-2.49-1a.5.5 0 0 0-.61.22l-2 3.46a.5.5 0 0 0 .12.64l2.11 1.65c-.05.32-.08.65-.08.98s.03.66.08.98L2.46 14.6a.5.5 0 0 0-.12.64l2 3.46a.5.5 0 0 0 .61.22l2.49-1a8.07 8.07 0 0 0 1.69.98l.38 2.65c.05.24.25.42.49.42h4c.24 0 .44-.18.49-.42l.38-2.65a8.07 8.07 0 0 0 1.69-.98l2.49 1a.5.5 0 0 0 .61-.22l2-3.46a.5.5 0 0 0-.12-.64l-2.11-1.65zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"
-                />
-              </svg>
-            </button>
-          </div>
-          {#if expanded}
-            <div class="members">
-              <div class="member self">
-                <span class="dot" style="background:#6e6ef7"></span>
-                <span class="member-name">this device</span>
-                <span class="topo-tag">{topologyName(net.topology)}</span>
-              </div>
-              {#if peers.length === 0}
-                <div class="member-empty">no peers</div>
-              {:else}
-                {#each peers as peer (peer.device_id)}
-                  <button
-                    class="member"
-                    class:selected={selectedPeerId === peer.device_id}
-                    onclick={() => {
-                      if (!isFocused) onSelectNetwork(net.config_id);
-                      onSelectPeer(peer.device_id);
-                    }}
-                    title={peer.device_id}
-                  >
-                    <span
-                      class="dot"
-                      style="background:{peerStatusColor(peer)}"
-                    ></span>
-                    <span class="member-name">
-                      {peer.label || shortId(peer.device_id)}
-                    </span>
-                    <span class="member-status">{statusText(peer)}</span>
-                  </button>
-                {/each}
-              {/if}
-            </div>
-          {/if}
-        </div>
-      {/each}
-    {/if}
-
+      <button class="action" onclick={add}><Icon name="plus" /> Add a network</button>
+    {/each}
     {#if governance.orphans.length > 0}
       <div class="orphan-section">
         <div class="orphan-head">
@@ -271,251 +138,51 @@
       </div>
     {/if}
   </div>
+  <nav aria-label="This device">
+    <div class="label">This device</div>
+    {#each tools as [id, label]}
+      <button class="tool" class:current={page === id} aria-current={page === id ? "page" : undefined} onclick={() => openPage(id)}>
+        <Icon name={id} />{label}
+        {#if id === "approvals" && pending}<span class="count-badge">{pending}</span>{/if}
+      </button>
+    {/each}
+  </nav>
+  <button class="device" class:current={page === "identity"} onclick={() => openPage("identity")} title="Device identity">
+    <span class="device-icon"><Icon name="identity" size={19}/></span>
+    <span class="network-text">
+      <strong>{meshClient.identity?.label || "Device identity"}</strong>
+      <small><i class="light" data-phase={live ? "active" : "stopped"}></i>
+        {live ? "Daemon connected" : meshClient.connected === "connecting" ? "Connecting…" : "Disconnected"}
+      </small>
+    </span>
+    <Icon name="next" size={14} />
+  </button>
 </aside>
 
 <style>
-  .sidebar {
-    width: 240px;
-    background: #0d0d0d;
-    border-right: 1px solid #1e1e1e;
-    display: flex;
-    flex-direction: column;
-    flex-shrink: 0;
-    min-height: 0;
-  }
-  .header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0.6rem 0.85rem;
-    border-bottom: 1px solid #1e1e1e;
-    flex-shrink: 0;
-    font-size: 0.72rem;
-    color: #888;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-  }
-  .add {
-    background: none;
-    border: none;
-    color: #888;
-    cursor: pointer;
-    padding: 0.2rem;
-    border-radius: 4px;
-    display: inline-flex;
-    align-items: center;
-    line-height: 0;
-  }
-  .add:hover {
-    background: #1a1a1a;
-    color: #e8e8e8;
-  }
-  .list {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 0.35rem 0;
-  }
-  .empty {
-    color: #666;
-    font-size: 0.8rem;
-    padding: 1rem 0.85rem;
-    line-height: 1.5;
-  }
-  .link {
-    background: none;
-    border: none;
-    color: #6e6ef7;
-    cursor: pointer;
-    font-size: 0.8rem;
-    padding: 0;
-    text-decoration: underline;
-  }
-  .net {
-    display: flex;
-    flex-direction: column;
-  }
-  .net.focused .net-name {
-    color: #e8e8e8;
-  }
-  .net-row-wrap {
-    display: flex;
-    align-items: stretch;
-    position: relative;
-  }
-  .net-row-wrap:hover .gear {
-    color: #ccc;
-    background: #131318;
-  }
-  .net.focused .net-row-wrap {
-    background: #1a1a2a;
-    border-left: 2px solid #6e6ef7;
-  }
-  .net-row {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
-    background: none;
-    border: none;
-    color: #aaa;
-    cursor: pointer;
-    text-align: left;
-    padding: 0.4rem 0.85rem;
-    font: inherit;
-    font-size: 0.83rem;
-  }
-  .net.focused .net-row {
-    padding-left: calc(0.85rem - 2px);
-  }
-  .net-row:hover {
-    background: #131318;
-    color: #e8e8e8;
-  }
-  .gear {
-    position: relative;
-    background: none;
-    border: none;
-    color: #555;
-    cursor: pointer;
-    padding: 0 0.55rem;
-    display: flex;
-    align-items: center;
-    line-height: 0;
-    transition:
-      color 0.12s,
-      background 0.12s;
-  }
-  .gear:hover {
-    color: #b8b8ff !important;
-    background: #1a1a2a !important;
-  }
-  .gear-badge {
-    position: absolute;
-    top: 0.4rem;
-    right: 0.3rem;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: #fbbf24;
-    box-shadow: 0 0 0 2px #0d0d0d;
-  }
-  .caret {
-    color: #666;
-    display: inline-flex;
-    align-items: center;
-    transition: transform 0.15s ease;
-  }
-  .caret.open {
-    transform: rotate(90deg);
-  }
-  .net-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .net-phase {
-    font-size: 0.65rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: #6b7280;
-    padding: 0.05rem 0.4rem;
-    border-radius: 999px;
-    background: #161618;
-    border: 1px solid #222226;
-  }
-  .net-phase[data-phase="active"] {
-    color: #b9f5cc;
-    background: #112a1c;
-    border-color: #1c4a30;
-  }
-  .net-phase[data-phase="degraded"] {
-    color: #fbbf24;
-    background: #2a200c;
-    border-color: #4a3a14;
-  }
-  .net-phase[data-phase="stopped"] {
-    color: #fca5a5;
-    background: #2a1414;
-    border-color: #4a2222;
-  }
-  .members {
-    display: flex;
-    flex-direction: column;
-    padding: 0.15rem 0 0.4rem 1.6rem;
-    gap: 0.05rem;
-  }
-  .member {
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
-    background: none;
-    border: none;
-    color: #999;
-    cursor: pointer;
-    text-align: left;
-    padding: 0.25rem 0.75rem 0.25rem 0.5rem;
-    font: inherit;
-    font-size: 0.78rem;
-    border-radius: 4px;
-    border-left: 2px solid transparent;
-  }
-  .member:hover {
-    background: #131318;
-    color: #e8e8e8;
-  }
-  .member.selected {
-    background: #1a1a2a;
-    color: #e8e8e8;
-    border-left-color: #6e6ef7;
-  }
-  .member.self {
-    color: #b8b8ff;
-    cursor: default;
-    padding-top: 0.25rem;
-    padding-bottom: 0.25rem;
-  }
-  .member.self:hover {
-    background: none;
-  }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-  .member-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .member-status {
-    font-size: 0.62rem;
-    color: #666;
-    text-transform: lowercase;
-  }
-  .topo-tag {
-    font-size: 0.6rem;
-    color: #888;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    background: #131318;
-    border: 1px solid #1e1e25;
-    padding: 0.02rem 0.35rem;
-    border-radius: 3px;
-  }
-  .member-empty {
-    color: #555;
-    font-size: 0.75rem;
-    padding: 0.2rem 0.5rem;
-    font-style: italic;
-  }
-  .orphan-section {
+  aside { background:#101219; height:100%; display:flex; flex-direction:column; border-right:1px solid var(--line); overflow:auto; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:680; letter-spacing:-.55px; padding:17px 19px; font-size:18px; }
+  .label { display:flex; align-items:center; justify-content:space-between; text-transform:uppercase; font-weight:650; font-size:10.5px; letter-spacing:1.45px; color:var(--muted); padding:9px 14px 8px 20px; }
+  .label .icon { background:var(--raised); border:1px solid var(--line); color:var(--ink); width:25px; height:25px; }
+  .networks { flex:1 0 72px; min-height:72px; overflow:auto; padding:0 10px; }
+  .network, .tool, .device { display:flex; align-items:center; border-radius:9px; color:#bcc3d4; background:none; border:1px solid transparent; }
+  .network { margin-bottom:4px; position:relative; padding-right:6px; gap:4px; }
+  .network-link { display:flex; align-items:center; gap:12px; flex:1; min-width:0; padding:11px 0 11px 11px; text-align:left; color:inherit; background:none; border:0; }
+  .network-text { display:grid; min-width:0; gap:4px; }
+  .network-text strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13.5px; font-weight:600; }
+  small { display:flex; gap:6px; align-items:center; color:var(--muted); font-size:11.5px; }
+  .configure { width:24px; opacity:0; }
+  .network:hover .configure, .network:focus-within .configure, .current .configure { opacity:1; }
+  nav { border-top:1px solid var(--line); padding:8px 10px 14px; }
+  nav .label { padding-left:10px; }
+  .tool { width:100%; gap:12px; padding:9px 11px; font-weight:500; }
+  .device { text-align:left; gap:10px; padding:15px 14px; border-top:1px solid var(--line); border-radius:0; }
+  .device .network-text { flex:1; }
+  .device-icon { background:#202735; border:1px solid #333f53; border-radius:9px; padding:8px; display:flex; }
+  .network:hover, .tool:hover, .device:hover { background:var(--raised); color:var(--ink); }
+  aside .current { color:var(--cyan); background:linear-gradient(110deg,#183036,#18222d); border-color:#27505a; }
+  .current strong { color:#ecfdff; }
+   .orphan-section {
     margin-top: 0.85rem;
     padding-top: 0.5rem;
     border-top: 1px solid #2a1818;

@@ -10,7 +10,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "check": "svelte-check --tsconfig ./tsconfig.json"
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "node tests/workspace.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -19,6 +20,7 @@
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^4",
     "@tauri-apps/cli": "^2",
+    "playwright-core": "1.62.1",
     "svelte": "^5",
     "svelte-check": "^4",
     "typescript": "^5",

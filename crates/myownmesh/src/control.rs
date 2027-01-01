@@ -1251,7 +1251,10 @@ async fn dispatch(state: &Arc<ControlState>, req: Request) -> Response {
                     )
                     .into_iter()
                     .collect();
-                    Response::ok(serde_json::json!({ "state": s, "evicted": evicted }))
+                    let security = myownmesh_core::engine::security::snapshot(&net.state(), &s);
+                    Response::ok(
+                        serde_json::json!({ "state": s, "evicted": evicted, "security": security }),
+                    )
                 }
                 Err(e) => Response::err(e.to_string()),
             },

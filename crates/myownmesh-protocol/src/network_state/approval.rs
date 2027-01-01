@@ -93,7 +93,7 @@ impl OwnerPolicy {
         }
         let mut unique = BTreeSet::new();
         for (owner, k) in &self.keys {
-            if state.role_of(owner) != Role::Owner || !unique.insert(public_key(&k.key)?) {
+            if !state.signed_access(owner).is_owner() || !unique.insert(public_key(&k.key)?) {
                 return Err(denied());
             }
         }
@@ -101,7 +101,9 @@ impl OwnerPolicy {
             return Err(denied());
         }
         for (manager, key) in &self.manager_keys {
-            if state.role_of(manager) != Role::Controller || !unique.insert(public_key(key)?) {
+            if state.signed_access(manager).role() != Some(Role::Controller)
+                || !unique.insert(public_key(key)?)
+            {
                 return Err(denied());
             }
         }
@@ -115,14 +117,17 @@ impl OwnerPolicy {
         seal: &OwnerSeal,
         payload: &str,
     ) -> Result<()> {
-        let k = if mode == ApprovalMode::Manager && state.role_of(actor) == Role::Controller {
+        let k = if mode == ApprovalMode::Manager
+            && state.signed_access(actor).role() == Some(Role::Controller)
+        {
             if seal.signer != actor {
                 return Err(denied());
             }
             self.manager_keys.get(actor).ok_or_else(denied)?
         } else {
             let k = self.keys.get(&seal.signer).ok_or_else(denied)?;
-            if state.role_of(&seal.signer) != Role::Owner || (mode == ApprovalMode::Code && !k.code)
+            if !state.signed_access(&seal.signer).is_owner()
+                || (mode == ApprovalMode::Code && !k.code)
             {
                 return Err(denied());
             }
@@ -164,7 +169,7 @@ impl NetworkState {
     }
     fn policy_payload(&self, change: &PolicyChange, actor: &str, at: u64) -> Result<String> {
         if self.kind != NetworkKind::Closed
-            || self.role_of(actor) != Role::Owner
+            || !self.signed_access(actor).is_owner()
             || change.parent != history_root(&self.transitions, &[])
             || change.retained.len() > 16384
             || change.retained.iter().any(|x| x.len() != 52)
@@ -335,7 +340,7 @@ impl NetworkState {
         action: &ApprovalAction,
         at: u64,
     ) -> Result<(Transition, ApprovalRequest)> {
-        if !matches!(self.role_of(actor), Role::Owner | Role::Controller) {
+        if !self.signed_access(actor).may_manage_members() {
             return Err(denied());
         }
         let variant = match action {

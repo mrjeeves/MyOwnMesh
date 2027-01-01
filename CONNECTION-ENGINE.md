@@ -73,7 +73,8 @@ Changing the setting restarts that network so all links renegotiate.
 An older client can still join a compatible network using classical
 DTLS. A failed upgrade never retries as classical on the same link.
 TURN forwards the encrypted connection intact. When a mesh node forwards
-messages between peers, protection applies separately to each link.
+ordinary messages between peers, protection applies separately to each link.
+[Private channels](#private-channels) also protect data between the endpoints.
 
 Each TLS application message starts with a four-byte big-endian length.
 The sender splits the encrypted stream into ordered data-channel messages
@@ -262,6 +263,40 @@ TURN server is down. A new custom network submitted via `network_add`
 defaults public fallback off when omitted. Existing saved configurations
 retain their defaults. Send `signaling.public_fallback` explicitly when
 creating a network for a specific deployment.
+
+### Private channels
+
+Choose the same directed channel on both native endpoints. Ordinary channels,
+RPC, broadcasts and media retain their current delivery and trust model.
+
+```rust
+let notes = network.private_channel::<String>("notes");
+let mut incoming = notes.subscribe();
+notes.send_to(&recipient, &"project ready".to_owned()).await?;
+```
+
+The daemon can select the same channel by its reserved wire name
+`__mom.private.v1/notes`. Private broadcast is disabled. A direct link uses
+its negotiated protection, including the network's existing hybrid policy.
+Acknowledged sends still require a direct link. Use `send_to` for routing.
+
+For a routed send both endpoints must know each other through the local roster
+or signed membership. The carrier forwards opaque flights on the ordinary relay
+wire. The existing mutually pinned hybrid TLS implementation binds a distinct
+protocol, app and network to the session. No new keys are published. The receiving
+engine checks current membership before consuming a flight. The authenticated
+receipt confirms dispatch to the channel router. It does not confirm application
+processing. The receipt can be lost after delivery, so retry only idempotent work.
+
+Each network keeps at most 32 incoming and 32 outgoing endpoint streams, one
+in-flight message and eight queued messages per destination. Routed JSON,
+including its private channel name, is limited to 40 KiB. This leaves room for
+encoding and handshake data on older hops. Larger sends fail. The existing
+reliable-send tick reclaims idle streams after five minutes and outstanding
+flights at the handshake deadline. The next send opens a fresh stream.
+This does not affect offline membership or open new physical connections.
+An older forwarder may carry the envelopes. An unsupported routed destination,
+failed handshake or dropped receipt returns an error without a plaintext retry.
 
 ### Reproduce a failure
 

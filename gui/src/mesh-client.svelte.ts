@@ -43,6 +43,7 @@ function createMeshClient() {
   // Per-network rosters (authorised peers persisted on disk). The
   // graph merges these with `peersByNetwork` so peers we've ever
   // connected to stay visible even when offline / not in signaling.
+  let rosterErrors = $state<Record<string, string>>({});
   let rostersByNetwork = $state<Record<string, AuthorizedPeer[]>>({});
   /** Per-network signed governance snapshot — kind, roles,
    *  transition log, pending proposals, splits. Mirrors the daemon's
@@ -64,7 +65,7 @@ function createMeshClient() {
   let networkChangeTsByNetwork = $state<Record<string, number>>({});
 
   // Tracks the live state of the long-lived event subscription. The
-  // SettingsPanel surfaces this so users can tell when the daemon is
+  // app surfaces this so users can tell when the daemon is
   // down without having to interpret a stale peer list.
   let connected = $state<"connecting" | "live" | "disconnected">("connecting");
   let lastError = $state<string | null>(null);
@@ -107,6 +108,9 @@ function createMeshClient() {
       networks = resp.networks ?? [];
       // Drop peer-cache entries for networks that no longer exist.
       const live = new Set(networks.map((n) => n.config_id));
+      for (const cache of [rostersByNetwork, rosterErrors, governanceByNetwork, networkChangeTsByNetwork]) {
+        for (const k of Object.keys(cache)) if (!live.has(k)) delete cache[k];
+      }
       for (const k of Object.keys(peersByNetwork)) {
         if (!live.has(k)) delete peersByNetwork[k];
       }
@@ -135,11 +139,10 @@ function createMeshClient() {
 
   async function refreshRoster(configId: string) {
     try {
-      const resp = (await invoke("mesh_roster_list", { network: configId })) as {
-        roster: AuthorizedPeer[];
-      };
-      rostersByNetwork[configId] = resp.roster ?? [];
+      rostersByNetwork[configId] = await rosterList(configId);
+      delete rosterErrors[configId];
     } catch (e) {
+      rosterErrors[configId] = String(e);
       // Same non-fatal handling as `refreshPeers` — the roster is a
       // best-effort overlay, not a blocker for the rest of the UI.
       lastError = String(e);
@@ -212,7 +215,7 @@ function createMeshClient() {
   async function networkAdd(config: NetworkConfigInput) {
     await invoke("mesh_network_add", { config });
     await refreshNetworks();
-    // Refresh peers for the new network so its sidebar row populates
+    // Refresh peers for the new network so the map populates
     // immediately rather than waiting on the next poll tick.
     await refreshAllPeers();
   }
@@ -269,9 +272,10 @@ function createMeshClient() {
 
   async function governanceState(network: string): Promise<unknown> {
     const resp = (await invoke("mesh_governance_state", { network })) as {
-      state: unknown;
+      state: Record<string, unknown>;
+      security?: unknown;
     };
-    return resp.state;
+    return { ...resp.state, security: resp.security };
   }
 
   async function refreshGovernance(network: string) {
@@ -306,7 +310,7 @@ function createMeshClient() {
   async function governanceProposeRoleGrant(
     network: string,
     target: string,
-    role: "member" | "controller" | "owner",
+    role: import("./types").Role,
     mfaCode?: string,
   ): Promise<string> {
     const resp = (await invoke("mesh_governance_propose_role_grant", {
@@ -475,7 +479,7 @@ function createMeshClient() {
       const entry = rest as unknown as DiagEntry;
       pushDiag(entry);
       // Side-effect: stamp the network-change timestamp so the
-      // NodeMap can pulse the self↔internet edge. Cheap to do on
+      // NodeMap can flag a recent change. Cheap to do on
       // every diag; the keyed lookup makes the per-network animation
       // self-contained.
       if (entry.category === "network" && entry.network_id) {
@@ -699,6 +703,7 @@ function createMeshClient() {
     get peersByNetwork() {
       return peersByNetwork;
     },
+    get rosterErrors() { return rosterErrors; },
     get rostersByNetwork() {
       return rostersByNetwork;
     },

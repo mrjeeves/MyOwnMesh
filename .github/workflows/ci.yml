@@ -30,7 +30,8 @@ jobs:
     permissions:
       actions: write
     with:
-      hosted: ${{ inputs.hosted || false }}
+      # Opt out of probing local builders without changing repository defaults.
+      hosted: ${{ inputs.hosted || contains(github.event.pull_request.body, '<!-- ci:hosted -->') }}
 
   check:
     needs: builders
@@ -91,6 +92,10 @@ jobs:
 
       - name: Tests
         run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Private channels across a WebRTC hub
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: cargo test --locked -p myownmesh-core --test topology_recovery private_channels_cross_a_hub -- --ignored
 
       # Patched dependencies are outside the workspace. Run their simulated
       # socket failures explicitly without depending on a multicast interface.

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TopologyPicker from "../network/TopologyPicker.svelte";
   /** Edit-network panel — change a saved network's knobs (label,
    *  topology, signaling / STUN / TURN, auto-approve) without hand-editing
    *  `~/.myownmesh/config.json`.
@@ -9,7 +10,7 @@
    *  set is baked into each connection at creation, so there's no way to
    *  retrofit it live). The roster is preserved either way, and a config
    *  the daemon rejects rolls back to the previous one — so a save can't
-   *  strand the network. Embedded in Settings → Networks. */
+   *  strand the network.  */
 
   import { save as saveDialog } from "@tauri-apps/plugin-dialog";
   import { meshClient } from "../../mesh-client.svelte";
@@ -51,6 +52,8 @@
   let turnEntry = $state<TurnEntry>({ url: "", username: "", credential: "" });
   let autoApprove = $state(false);
   let requireHybrid = $state(false);
+  let original = $state<NetworkConfigInput | null>(null);
+  let publicFallback = $state(false);
 
   let loaded = $state(false);
   let busy = $state(false);
@@ -100,6 +103,8 @@
   }
 
   function seedFrom(cfg: NetworkConfigInput) {
+    original = cfg;
+    publicFallback = cfg.signaling?.public_fallback ?? true;
     labelDraft = cfg.label ?? "";
     if (cfg.topology) {
       seedTopoFrom(cfg.topology);
@@ -316,6 +321,12 @@
         autoApprove,
         requireHybrid,
       });
+      // Keep the existing discovery policy and unrelated network options on
+      // edits, especially on LAN-only networks and private venues.
+      newCfg = {
+        ...original, ...newCfg,
+        signaling: { ...original?.signaling, servers: newCfg.signaling?.servers ?? [], public_fallback: publicFallback },
+      };
     } catch (e) {
       actionError = `Invalid config: ${String(e)}`;
       busy = false;
@@ -403,13 +414,7 @@
 </script>
 
 <div class="tab">
-  <div class="hint">
-    Saving applies the new config to the daemon in place. Label,
-    topology, and auto-approve apply instantly with no disruption;
-    changing signaling / STUN / TURN briefly restarts the transport and
-    peers reconnect within a few seconds. Your roster (every peer you've
-    already approved) is preserved either way.
-  </div>
+
 
   {#if actionError}
     <div class="err">⚠ {actionError}</div>
@@ -417,7 +422,7 @@
 
   {#if savedAt}
     <div class="ok">
-      ✓ saved · peers reconnecting…
+      ✓ Saved
     </div>
   {/if}
 
@@ -425,10 +430,9 @@
     <div class="card muted">Loading current config…</div>
   {:else}
     <!-- Identity -->
-    <div class="card">
-      <div class="card-title">Identity</div>
+    <div class="card identity">
       <label class="field">
-        <span class="field-label">Label</span>
+        <span class="field-label">Network name</span>
         <input
           type="text"
           placeholder="Cosmetic name — e.g. 'Home'"
@@ -444,6 +448,29 @@
           class="mono readonly"
           title="The network ID is the wire-level rendezvous handle. Changing it would create a different network — use the Remove + Add flow instead."
         />
+      </label>
+    </div>
+
+    <!-- Auto-approve -->
+    <div class="card">
+      <div class="card-title">Connection policy</div>
+      <label class="checkbox toggle">
+        <input type="checkbox" bind:checked={requireHybrid} />
+        <span>
+          <strong>Require hybrid TLS for data</strong>
+          <span class="muted-inline">
+            Reconnects links and excludes older peers. Use private channels for protection across mesh hops.
+          </span>
+        </span>
+      </label>
+      <label class="checkbox toggle">
+        <input type="checkbox" bind:checked={autoApprove} />
+        <span>
+          <strong>Auto-approve incoming peers</strong>
+          <span class="muted-inline">
+            New peers join without manual review. Use only on trusted networks.
+          </span>
+        </span>
       </label>
     </div>
 
@@ -463,41 +490,10 @@
              owner's signed call; nothing here is writable. -->
         <div class="gov-summary">{describeGoverned(governed)}</div>
         <div class="hint subtle">
-          The owner signed this shape into the network's governance —
-          every member's daemon (this one included) follows it
-          automatically, and local topology settings are ignored.
+          Owners set the topology for every device on this network.
         </div>
       {:else}
-        <div class="topo-row">
-          <button
-            class="topo-btn"
-            class:active={topology === "ring"}
-            onclick={() => (topology = "ring")}
-          >
-            Ring
-          </button>
-          <button
-            class="topo-btn"
-            class:active={topology === "full_mesh"}
-            onclick={() => (topology = "full_mesh")}
-          >
-            Full mesh
-          </button>
-          <button
-            class="topo-btn"
-            class:active={topology === "star"}
-            onclick={() => (topology = "star")}
-          >
-            Star
-          </button>
-          <button
-            class="topo-btn"
-            class:active={topology === "hubs"}
-            onclick={() => (topology = "hubs")}
-          >
-            Hubs
-          </button>
-        </div>
+        <TopologyPicker current={topology} includeHubs choose={kind => topology = kind} />
         {#if topology === "star"}
           <label class="field" style="margin-top: 0.5rem">
             <span class="field-label">Hub device id</span>
@@ -512,10 +508,7 @@
         {#if topology === "hubs"}
           <div class="hub-picker">
             <div class="hint subtle">
-              Infra hubs full-mesh each other and carry everyone else:
-              spokes connect to a couple of them (rendezvous-assigned)
-              instead of to every peer, so nobody pays N². Pick the
-              always-on boxes — servers, NAS, the office machine.
+              Hubs connect to each other and carry traffic for spokes. Choose always-on devices.
             </div>
             {#if rosterRows.length > 0}
               {#each rosterRows as row (row.device_id)}
@@ -575,15 +568,11 @@
           <div class="gov-cta">
             {#if governed}
               <div class="hint subtle">
-                This shape is governed: signing an update converges every
-                member's daemon onto it — no per-device setup.
+                Updates apply to every member.
               </div>
             {:else}
               <div class="hint subtle">
-                You own this network. Signing the shape makes it
-                network-wide: every member's daemon converges onto it
-                automatically (headless boxes included) — the per-device
-                picker above stops mattering.
+                Sign to set the topology for all devices on this network.
               </div>
             {/if}
             {#if needsMfa}
@@ -629,11 +618,7 @@
     <div class="card">
       <div class="card-title">Signaling relays</div>
       <div class="hint subtle">
-        Defaults to the reference relay
-        <code>wss://myownmesh.com</code>; leaving the list empty falls
-        back to that same built-in default. Add your own WebSocket URLs
-        (<code>wss://...</code>) to pin specific relays — they take full
-        precedence over the default.
+        An empty list uses <code>wss://myownmesh.com</code>. Custom URLs replace it.
       </div>
       {#each signalingDraft as url (url)}
         <div class="list-row">
@@ -652,8 +637,19 @@
         />
         <button class="row-btn" onclick={addSignaling}>Add</button>
       </div>
+      {#if original?.signaling?.strategy !== "mdns"}
+        <label class="checkbox toggle">
+          <input type="checkbox" bind:checked={publicFallback} />
+          <span>
+            <strong>Public relay fallback</strong>
+            <span class="muted-inline">If your Venues fail, public relays can see identifiers and connection addresses.</span>
+          </span>
+        </label>
+      {/if}
     </div>
 
+    <details class="advanced">
+      <summary>STUN and TURN servers</summary>
     <!-- STUN -->
     <div class="card">
       <div class="card-title">
@@ -685,12 +681,7 @@
     <div class="card">
       <div class="card-title">TURN servers</div>
       <div class="hint subtle">
-        Needed for peers behind symmetric NAT (most common on phone
-        hotspots). New networks default to the shared-guest relay
-        <code>turn:turn.myownmesh.com:3478</code> so this works out of
-        the box; it's bandwidth-capped, so for sustained throughput
-        bring your own (<code>services.turn</code> on any myownmesh
-        host, Cloudflare Calls, or self-hosted Coturn).
+        The shared relay is bandwidth limited. Add your own server for sustained traffic.
       </div>
       {#each turnDraft as t (t.url)}
         <div class="list-row turn">
@@ -725,64 +716,31 @@
       </div>
     </div>
 
-    <!-- Auto-approve -->
-    <div class="card">
-      <div class="card-title">Connection policy</div>
-      <label class="checkbox">
-        <input type="checkbox" bind:checked={requireHybrid} />
-        <span>
-          <strong>Require hybrid TLS for data</strong>
-          <span class="muted-inline">
-            Reconnects this device’s links and excludes older peers. Applies to
-            each local link. Forwarders can read routed messages. RTP media uses DTLS-SRTP.
-          </span>
-        </span>
-      </label>
-      <label class="checkbox">
-        <input type="checkbox" bind:checked={autoApprove} />
-        <span>
-          <strong>Auto-approve incoming peers</strong>
-          <span class="muted-inline">
-            — every new peer lands in the roster automatically. Useful
-            for headless fleet nodes; not recommended on user-facing
-            devices.
-          </span>
-        </span>
-      </label>
-    </div>
-
+    </details>
     <!-- Save / Export -->
     <div class="actions">
+      <span class="save-note">Transport changes reconnect peers. Your roster is kept.</span>
       <button
         class="btn ghost"
         disabled={busy}
         onclick={exportNetwork}
         title="Export this network's settings as a JSON file another device can import to join the same network."
       >
-        Export…
+        Export settings…
       </button>
       <button class="btn primary" disabled={busy} onclick={save}>
         {busy ? "Saving…" : "Save changes"}
       </button>
     </div>
 
-    <div class="hint subtle bottom-hint">
-      <strong>Sharing this network.</strong> Use <strong>Export…</strong>
-      to write a <code>.network-settings.json</code> file you can
-      send to another device — they import it via
-      <em>Sidebar → + → Import…</em> to join the same network. For
-      out-of-band pre-authorisation (so a new device's first
-      connection is auto-approved), use the
-      <strong>Approval</strong> action on a rostered peer in the
-      Roster tab.
-    </div>
+    <p class="hint subtle bottom-hint">Export saved settings to join from another device. Use Roster to issue an approval bundle.</p>
 
     <!-- Danger zone: a clear, sticky path to remove a network from
          the daemon. Lives at the bottom so it's hard to miss but
          also hard to hit by accident; the two-click confirm-then-
          commit shape mirrors the existing legacy Networks tab. -->
     <div class="danger-zone">
-      <div class="danger-title">Danger zone</div>
+      <div class="danger-title">Leave network</div>
       {#if confirmingRemove}
         <div class="danger-row">
           <span class="danger-text">
@@ -833,76 +791,73 @@
     gap: 0.7rem;
   }
   .hint {
-    color: #b8c5d0;
-    background: #131820;
-    border: 1px solid #1c2630;
+    color: #c7d0e1;
+    background: var(--raised);
+    border: 1px solid var(--line);
     border-radius: 6px;
     padding: 0.55rem 0.7rem;
-    font-size: 0.79rem;
+    font-size: 13px;
     line-height: 1.45;
   }
   .hint.subtle {
     background: none;
     border: none;
-    color: #888;
+    color: var(--muted);
     padding: 0 0 0.4rem;
-    font-size: 0.76rem;
+    font-size: 13px;
   }
   .hint.subtle code {
-    background: #131318;
+    background: var(--surface);
     padding: 0.02rem 0.3rem;
     border-radius: 3px;
-    font-size: 0.74rem;
+    font-size: 13px;
   }
   .err {
     background: #3a1717;
-    color: #ffb4b4;
+    color: var(--red);
     border: 1px solid #5a2424;
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
-    font-size: 0.8rem;
+    font-size: 13px;
   }
   .ok {
     background: #112a1c;
-    color: #b9f5cc;
+    color: var(--mint);
     border: 1px solid #1c4a30;
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
-    font-size: 0.8rem;
+    font-size: 13px;
   }
   .card {
-    background: #131318;
-    border: 1px solid #1e1e25;
-    border-radius: 8px;
     padding: 0.7rem 0.9rem;
   }
   .card.muted {
-    color: #888;
+    color: var(--muted);
     font-style: italic;
   }
   .card-title {
     font-weight: 600;
     font-size: 0.82rem;
     margin-bottom: 0.55rem;
-    color: #ccc;
+    color: #c7d0e1;
     display: flex;
     align-items: center;
     justify-content: space-between;
   }
   .reset {
     background: none;
-    border: 1px solid #2a2a35;
-    color: #888;
+    border: 1px solid var(--line);
+    color: var(--muted);
     cursor: pointer;
-    font-size: 0.68rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     padding: 0.12rem 0.5rem;
-    border-radius: 4px;
+    border-radius: 6px;
   }
   .reset:hover {
-    color: #ccc;
-    border-color: #4a4a55;
+    color: #c7d0e1;
+    border-color: #466172;
   }
   .field {
     display: flex;
@@ -915,13 +870,13 @@
     margin-bottom: 0;
   }
   .field-label {
-    color: #888;
-    font-size: 0.74rem;
+    color: var(--muted);
+    font-size: 13px;
   }
   input[type="text"] {
-    background: #0d0d12;
-    border: 1px solid #2a2a35;
-    color: #e8e8e8;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    color: var(--ink);
     padding: 0.35rem 0.55rem;
     border-radius: 5px;
     font: inherit;
@@ -929,36 +884,31 @@
   }
   input.mono {
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.76rem;
+    font-size: 13px;
   }
   input.readonly {
-    color: #888;
+    color: var(--muted);
     cursor: not-allowed;
   }
   input[type="text"]:focus {
     outline: none;
-    border-color: #4a4a85;
-  }
-  .topo-row {
-    display: flex;
-    gap: 0.4rem;
-    flex-wrap: wrap;
+    border-color: #28555d;
   }
   .gov-badge {
-    font-size: 0.64rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: #b8b8ff;
-    background: #1a1a2a;
-    border: 1px solid #4a4a85;
+    color: var(--cyan);
+    background: #1b343d;
+    border: 1px solid #28555d;
     border-radius: 999px;
     padding: 0.08rem 0.5rem;
   }
   .gov-summary {
     font-size: 0.82rem;
-    color: #e8e8e8;
-    background: #0d0d12;
-    border: 1px solid #2a2a35;
+    color: var(--ink);
+    background: var(--bg);
+    border: 1px solid var(--line);
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
     margin-bottom: 0.4rem;
@@ -967,7 +917,7 @@
   .gov-cta {
     margin-top: 0.7rem;
     padding-top: 0.6rem;
-    border-top: 1px solid #1e1e25;
+    border-top: 1px solid var(--line);
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
@@ -983,9 +933,9 @@
     margin-left: 0.4rem;
   }
   input[type="number"] {
-    background: #0d0d12;
-    border: 1px solid #2a2a35;
-    color: #e8e8e8;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    color: var(--ink);
     padding: 0.35rem 0.55rem;
     border-radius: 5px;
     font: inherit;
@@ -994,33 +944,14 @@
   }
   input[type="number"]:focus {
     outline: none;
-    border-color: #4a4a85;
-  }
-  .topo-btn {
-    padding: 0.3rem 0.7rem;
-    background: #1a1a22;
-    border: 1px solid #2a2a35;
-    border-radius: 5px;
-    color: #ccc;
-    cursor: pointer;
-    font: inherit;
-    font-size: 0.78rem;
-  }
-  .topo-btn.active {
-    background: #1a1a2a;
-    border-color: #6e6ef7;
-    color: #b8b8ff;
-  }
-  .topo-btn:hover:not(.active) {
-    border-color: #4a4a55;
-    color: #e8e8e8;
+    border-color: #28555d;
   }
   .list-row {
     display: flex;
     align-items: center;
     gap: 0.5rem;
     padding: 0.3rem 0;
-    border-bottom: 1px solid #1a1a20;
+    border-bottom: 1px solid var(--line);
   }
   .list-row:last-child {
     border-bottom: none;
@@ -1031,31 +962,31 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 0.76rem;
+    font-size: 13px;
   }
   .mono {
     font-family: ui-monospace, SFMono-Regular, monospace;
   }
   .row-btn {
     padding: 0.2rem 0.55rem;
-    background: #1a1a22;
-    border: 1px solid #2a2a35;
-    border-radius: 4px;
-    color: #ccc;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: #c7d0e1;
     cursor: pointer;
     font: inherit;
-    font-size: 0.72rem;
+    font-size: 13px;
   }
   .row-btn.danger {
-    color: #fca5a5;
+    color: var(--red);
     border-color: #4a2222;
   }
   .row-btn.danger:hover {
     background: #2a1414;
   }
   .row-btn:hover:not(.danger) {
-    border-color: #4a4a55;
-    color: #e8e8e8;
+    border-color: #466172;
+    color: var(--ink);
   }
   .add-row {
     display: flex;
@@ -1072,15 +1003,15 @@
     gap: 0.15rem;
   }
   .turn .turn-fields .mono {
-    font-size: 0.76rem;
+    font-size: 13px;
   }
   .muted {
-    color: #888;
-    font-size: 0.72rem;
+    color: var(--muted);
+    font-size: 13px;
   }
   .muted-inline {
-    color: #888;
-    font-size: 0.78rem;
+    color: var(--muted);
+    font-size: 13px;
   }
   .turn-add {
     display: grid;
@@ -1088,6 +1019,10 @@
     gap: 0.4rem;
     margin-top: 0.5rem;
   }
+  .identity { display:grid; grid-template-columns:1fr 1fr; align-items:baseline; gap:16px; }
+  .identity .field { margin:0; min-width:0; }
+  .checkbox .muted-inline { display:block; margin-top:3px; }
+  .checkbox + .checkbox { border-top:1px solid var(--line); margin-top:12px; padding-top:12px; }
   .checkbox {
     display: flex;
     align-items: flex-start;
@@ -1098,31 +1033,30 @@
   .checkbox input {
     margin-top: 0.2rem;
   }
+  .advanced[open] { display:grid; gap:12px; }
+  .advanced summary { cursor:pointer; font-weight:600; color:var(--cyan); padding:10px 2px; }
+  .save-note { flex:1 1 120px; color:var(--muted); font-size:12px; }
   .actions {
+    background:var(--surface);
+    padding:12px;
+    border:1px solid var(--line);
+    border-radius:10px;
+    position:sticky;
+    bottom:6px;
+    align-items:center;
     display: flex;
     gap: 0.5rem;
-    padding-top: 0.5rem;
     justify-content: flex-end;
   }
   .btn {
     padding: 0.5rem 1.1rem;
     border-radius: 5px;
-    border: 1px solid #2a2a35;
-    background: #1a1a22;
-    color: #ccc;
+    border: 1px solid var(--line);
+    background: var(--raised);
+    color: #c7d0e1;
     cursor: pointer;
     font: inherit;
     font-size: 0.84rem;
-  }
-  .btn.primary {
-    background: #2a2a55;
-    border-color: #4a4a85;
-    color: #e8e8ff;
-    font-weight: 500;
-  }
-  .btn.primary:hover {
-    background: #3a3a70;
-    border-color: #6e6ef7;
   }
   .btn.ghost {
     background: none;
@@ -1134,12 +1068,6 @@
   .bottom-hint {
     margin-top: 0.5rem;
   }
-  .bottom-hint code {
-    background: #131318;
-    padding: 0.02rem 0.3rem;
-    border-radius: 3px;
-    font-size: 0.74rem;
-  }
   .danger-zone {
     margin-top: 1.2rem;
     background: #1d1414;
@@ -1148,9 +1076,9 @@
     padding: 0.7rem 0.9rem;
   }
   .danger-title {
-    color: #fca5a5;
+    color: var(--red);
     font-weight: 600;
-    font-size: 0.78rem;
+    font-size: 13px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     margin-bottom: 0.5rem;
@@ -1163,8 +1091,8 @@
   }
   .danger-text {
     flex: 1;
-    color: #ccc;
-    font-size: 0.78rem;
+    color: #c7d0e1;
+    font-size: 13px;
     line-height: 1.4;
     min-width: 14rem;
   }
@@ -1175,7 +1103,7 @@
   .btn.danger {
     background: #2a1414;
     border-color: #5a2424;
-    color: #fca5a5;
+    color: var(--red);
   }
   .btn.danger:hover:not(:disabled) {
     background: #3a1717;

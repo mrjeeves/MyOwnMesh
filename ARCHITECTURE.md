@@ -48,7 +48,9 @@ Compare verification codes before approving a new peer. Labels are self-reported
 [Network types](docs/NETWORK-TYPES.md) govern who may admit members.
 [Hybrid data protection](CONNECTION-ENGINE.md#hybrid-data-channel-protection)
 is negotiated per link. TURN carries encrypted packets. A mesh forwarder
-terminates each hop and can read the messages it forwards.
+terminates each hop and can read ordinary routed messages. [Private channels](CONNECTION-ENGINE.md#private-channels)
+carry an additional endpoint TLS stream through the same topology. Forwarders
+still see addresses, timing and sizes.
 
 ## Topology
 

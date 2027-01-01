@@ -74,7 +74,13 @@ pub async fn initiate(state: &Arc<NetworkState>, device_id: &str) {
         verification_code: code.clone(),
         capabilities: Some(caps),
         max_connections: None,
-        features: ADVERTISED_FEATURES.iter().map(|s| s.to_string()).collect(),
+        // Native engine capabilities. Protocol-only consumers must opt in.
+        features: ADVERTISED_FEATURES
+            .iter()
+            .copied()
+            .chain([Feature::MEMBERSHIP_V2, Feature::PRIVATE_ROUTES])
+            .map(str::to_owned)
+            .collect(),
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     let epoch = {

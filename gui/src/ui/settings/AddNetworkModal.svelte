@@ -1,25 +1,6 @@
 <script lang="ts">
-  /** "Add a new saved network" modal. Ported from MyOwnLLM's
-   *  CloudMesh AddNetworkModal so a user moving between the two
-   *  apps sees the same shape.
-   *
-   *  Three blocks, top-to-bottom:
-   *
-   *    1. Lede + Network ID input. Unique-handle messaging lives
-   *       beside the field, not as a wall of prose above it, so
-   *       the user can scan "Network ID = how devices find each
-   *       other = ought to be unique" in one beat.
-   *
-   *    2. Advanced (collapsed by default). Lets the user override
-   *       signaling relays, STUN, and TURN at create time. Most
-   *       users won't expand this; it's there so the power case
-   *       (office-mesh on a private relay, hotspot peer with TURN)
-   *       doesn't require creating, then re-editing.
-   *
-   *    3. Import (collapsed by default). Accepts a JSON file in
-   *       the network-settings envelope shape. File picker only —
-   *       MyOwnLLM removed paste because every export path writes
-   *       a file by default. */
+  import TopologyPicker from "../network/TopologyPicker.svelte";
+  // Allow importing a saved network or entering its ID and endpoints here.
 
   import { onMount } from "svelte";
   import { meshClient } from "../../mesh-client.svelte";
@@ -92,6 +73,7 @@
   );
 
   onMount(() => {
+    modal.showModal();
     if (initialImport) {
       adoptImport(initialImport);
       importExpanded = true;
@@ -254,44 +236,110 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+    if (!saving && e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       void save();
     }
   }
 
-  /** Stop click events from bubbling to the overlay click handler
-   *  (which closes the modal). */
-  function stopBubble(e: MouseEvent) {
-    e.stopPropagation();
-  }
+  let modal: HTMLDialogElement;
 </script>
 
-<svelte:window onkeydown={onKeydown} />
-
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="overlay" onclick={onClose} role="presentation"></div>
-<div class="modal" role="dialog" aria-label="Add network">
+<dialog bind:this={modal} class="modal" aria-label="Add network" onkeydown={onKeydown}
+  oncancel={e => { e.preventDefault(); if (!saving) onClose(); }}>
   <div class="head">
     <h3>Add a network</h3>
-    <button class="close" onclick={onClose} aria-label="Close">✕</button>
+    <button class="close" onclick={onClose} disabled={saving} aria-label="Close">✕</button>
   </div>
 
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="body" onclick={stopBubble} role="presentation">
-    <!-- Section 1 — Network ID. The lede, not buried. -->
+  <div class="body">
+    <!-- Import into the editable draft. -->
+    <button
+      class="disclosure"
+      onclick={() => (importExpanded = !importExpanded)}
+      aria-expanded={importExpanded}
+      disabled={saving}
+    >
+      <span class="disclosure-chevron">{importExpanded ? "▾" : "▸"}</span>
+      Import settings or approval file
+      {#if importDraft}<span class="import-pill">{pendingApprover ? "approval" : "applied"}</span>{/if}
+    </button>
+    {#if importExpanded}
+      <div class="advanced">
+        {#if importDraft}
+          <div class="import-card">
+            <div class="import-card-head">
+              Imported network settings
+              {#if pendingApprover}
+                <span class="approval-tag">via approval bundle</span>
+              {/if}
+            </div>
+            <dl class="import-summary">
+              <dt>network_id</dt>
+              <dd><code>{importDraft.network_id}</code></dd>
+              {#if importDraft.label}
+                <dt>label</dt>
+                <dd>{importDraft.label}</dd>
+              {/if}
+              <dt>signaling</dt>
+              <dd>
+                {importDraft.signaling_servers.length === 0
+                  ? "(default · wss://myownmesh.com)"
+                  : importDraft.signaling_servers.join(", ")}
+              </dd>
+              <dt>STUN</dt>
+              <dd>{importDraft.stun_servers.join(", ") || "(none)"}</dd>
+              <dt>TURN</dt>
+              <dd>
+                {importDraft.turn_servers.length === 0
+                  ? "(none)"
+                  : importDraft.turn_servers.map((t) => t.url).join(", ")}
+              </dd>
+              {#if pendingApprover}
+                <dt>approver</dt>
+                <dd>
+                  {pendingApprover.label || "—"}
+                  <code class="approver-pubkey">
+                    {pendingApprover.pubkey.slice(0, 12)}…
+                  </code>
+                  <div class="approver-hint">
+                    This device will be approved automatically.
+                  </div>
+                </dd>
+              {/if}
+            </dl>
+            <button class="btn-small ghost" onclick={clearImport}>
+              Discard import
+            </button>
+          </div>
+        {:else}
+          <p class="advanced-hint">
+            Choose a settings file or approval bundle from a trusted device. Approval bundles automatically approve the issuer.
+          </p>
+          <div class="import-actions">
+            <button class="btn-small" onclick={() => fileInput?.click()}>
+              Choose file…
+            </button>
+            <input
+              bind:this={fileInput}
+              type="file"
+              accept=".json,application/json"
+              style="display:none"
+              onchange={onFilePicked}
+            />
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+
     <label class="field">
       <span class="field-label">Network ID</span>
       <div class="id-row">
         <input
           type="text"
           bind:value={networkIdDraft}
-          placeholder="home-mesh, dave-laptop-2024, or click Generate"
+          placeholder="Enter a shared network ID"
           maxlength="64"
           disabled={saving}
           spellcheck="false"
@@ -308,11 +356,7 @@
         </button>
       </div>
       <p class="tagline">
-        The rendezvous handle two devices use to find each other.
-        <strong>Pick something unique</strong> — anyone typing the same
-        ID lands in the same room, so common words ("home", "family") will
-        field knocks from strangers. Random words + a number, or Generate
-        for a guaranteed-unique handle.
+        Enter the ID from another device, or generate a new one. Anyone with this ID can request access.
       </p>
     </label>
 
@@ -329,47 +373,23 @@
       />
     </label>
 
-    <label class="field">
+    <div class="field">
       <span class="field-label">Topology</span>
-      <div class="topo-row">
-        <button
-          class="topo"
-          class:active={topology === "ring"}
-          onclick={() => (topology = "ring")}
-          disabled={saving}
-        >
-          Ring
-        </button>
-        <button
-          class="topo"
-          class:active={topology === "full_mesh"}
-          onclick={() => (topology = "full_mesh")}
-          disabled={saving}
-        >
-          Full mesh
-        </button>
-        <button
-          class="topo"
-          class:active={topology === "star"}
-          onclick={() => (topology = "star")}
-          disabled={saving}
-        >
-          Star
-        </button>
-      </div>
+      <TopologyPicker current={topology} disabled={saving}
+        choose={kind => { if (kind !== "hubs") topology = kind; }} />
       {#if topology === "star"}
         <input
           type="text"
           bind:value={starHub}
-          placeholder="hub device id"
+          aria-label="Hub device ID" placeholder="Hub device ID"
           disabled={saving}
           autocomplete="off"
           class="text-input mono"
         />
       {/if}
-    </label>
+    </div>
 
-    <!-- Section 2 — Advanced. Signaling / STUN / TURN overrides. -->
+
     <button
       class="disclosure"
       onclick={() => (advancedExpanded = !advancedExpanded)}
@@ -377,18 +397,12 @@
       disabled={saving}
     >
       <span class="disclosure-chevron">{advancedExpanded ? "▾" : "▸"}</span>
-      Advanced — signaling, STUN, TURN
+      Signaling, STUN and TURN
     </button>
     {#if advancedExpanded}
       <div class="advanced">
         <p class="advanced-hint">
-          Optional. These are seeded with the MyOwnMesh defaults —
-          signaling <code>wss://myownmesh.com</code>, STUN
-          <code>stun.myownmesh.com</code>, and the shared-guest TURN
-          relay <code>turn.myownmesh.com</code> — so a fresh network
-          connects out of the box, even for symmetric-NAT peers (phone
-          hotspot / CGNAT). Override here to point at a private relay,
-          your own STUN, or your own TURN server.
+          Use the defaults or enter the endpoints for your network.
         </p>
 
         <div class="adv-block">
@@ -473,92 +487,6 @@
       </div>
     {/if}
 
-    <!-- Section 3 — Import. -->
-    <button
-      class="disclosure"
-      onclick={() => (importExpanded = !importExpanded)}
-      aria-expanded={importExpanded}
-      disabled={saving}
-    >
-      <span class="disclosure-chevron">{importExpanded ? "▾" : "▸"}</span>
-      Import from JSON
-      {#if importDraft}<span class="import-pill">{pendingApprover ? "approval" : "applied"}</span>{/if}
-    </button>
-    {#if importExpanded}
-      <div class="advanced">
-        {#if importDraft}
-          <div class="import-card">
-            <div class="import-card-head">
-              Imported network settings
-              {#if pendingApprover}
-                <span class="approval-tag">via approval bundle</span>
-              {/if}
-            </div>
-            <dl class="import-summary">
-              <dt>network_id</dt>
-              <dd><code>{importDraft.network_id}</code></dd>
-              {#if importDraft.label}
-                <dt>label</dt>
-                <dd>{importDraft.label}</dd>
-              {/if}
-              <dt>signaling</dt>
-              <dd>
-                {importDraft.signaling_servers.length === 0
-                  ? "(default · wss://myownmesh.com)"
-                  : importDraft.signaling_servers.join(", ")}
-              </dd>
-              <dt>STUN</dt>
-              <dd>{importDraft.stun_servers.join(", ") || "(none)"}</dd>
-              <dt>TURN</dt>
-              <dd>
-                {importDraft.turn_servers.length === 0
-                  ? "(none)"
-                  : importDraft.turn_servers.map((t) => t.url).join(", ")}
-              </dd>
-              {#if pendingApprover}
-                <dt>approver</dt>
-                <dd>
-                  {pendingApprover.label || "—"}
-                  <code class="approver-pubkey">
-                    {pendingApprover.pubkey.slice(0, 12)}…
-                  </code>
-                  <div class="approver-hint">
-                    Will be added to this network's roster automatically
-                    after save — their first connection skips the
-                    verification-code dance.
-                  </div>
-                </dd>
-              {/if}
-            </dl>
-            <button class="btn-small ghost" onclick={clearImport}>
-              Discard import
-            </button>
-          </div>
-        {:else}
-          <p class="advanced-hint">
-            Pick a <code>.json</code> file exported from another device.
-            Accepted shapes:
-            <code>"myownmesh.network-settings"</code> (settings only) or
-            <code>"myownmesh.approval"</code> (settings + the approver's
-            identity, which lands on this network's roster pre-approved
-            after save).
-          </p>
-          <div class="import-actions">
-            <button class="btn-small" onclick={() => fileInput?.click()}>
-              Choose file…
-            </button>
-            <input
-              bind:this={fileInput}
-              type="file"
-              accept=".json,application/json"
-              style="display:none"
-              onchange={onFilePicked}
-            />
-          </div>
-        {/if}
-      </div>
-    {/if}
-
     {#if error}
       <div class="error">{error}</div>
     {/if}
@@ -572,27 +500,17 @@
       disabled={saving}
       title="Add the network and start joining (⌘/Ctrl + Enter)"
     >
-      {saving ? "Saving…" : hasOverrides ? "Save with overrides" : "Save"}
+      {saving ? "Saving…" : hasOverrides ? "Add with custom servers" : "Add network"}
     </button>
   </div>
-</div>
+</dialog>
 
 <style>
-  .overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.65);
-    z-index: 60;
-  }
   .modal {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
     width: min(560px, 94vw);
-    max-height: 90vh;
-    background: #161616;
-    border: 1px solid #2a2a2a;
+    max-height:calc(100vh - 32px);
+    background: var(--surface);
+    border: 1px solid var(--line);
     border-radius: 10px;
     z-index: 61;
     box-shadow: 0 18px 50px rgba(0, 0, 0, 0.6);
@@ -613,13 +531,13 @@
   .close {
     background: none;
     border: none;
-    color: #888;
+    color: var(--muted);
     font-size: 0.9rem;
     cursor: pointer;
     padding: 0.2rem 0.4rem;
   }
   .close:hover {
-    color: #ccc;
+    color: #c7d0e1;
   }
 
   .body {
@@ -636,15 +554,15 @@
     gap: 0.3rem;
   }
   .field-label {
-    font-size: 0.62rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.08em;
-    color: #888;
+    color: var(--muted);
   }
   .text-input {
-    background: #0d0d0d;
-    border: 1px solid #222;
-    color: #e8e8e8;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    color: var(--ink);
     font: inherit;
     font-size: 0.85rem;
     padding: 0.4rem 0.6rem;
@@ -653,20 +571,20 @@
   }
   .text-input.mono {
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.8rem;
+    font-size: 13px;
   }
   .text-input.narrow {
     flex: 0 0 11rem;
-    font-size: 0.8rem;
+    font-size: 13px;
   }
   .text-input:focus {
     outline: none;
-    border-color: #3a3a55;
+    border-color: #28555d;
   }
   .text-input:disabled {
-    color: #888;
-    background: #0d0d0d;
-    border-color: #1c1c1c;
+    color: var(--muted);
+    background: var(--surface);
+    border-color: var(--line);
   }
 
   .id-row {
@@ -679,58 +597,26 @@
   }
 
   .tagline {
-    font-size: 0.74rem;
-    color: #888;
+    font-size: 13px;
+    color: var(--muted);
     line-height: 1.55;
     margin: 0;
   }
-  .tagline strong {
-    color: #c8c8e8;
-    font-weight: 500;
-  }
 
-  .topo-row {
-    display: flex;
-    gap: 0.4rem;
-    flex-wrap: wrap;
-  }
-  .topo {
-    padding: 0.3rem 0.7rem;
-    background: #1a1a22;
-    border: 1px solid #2a2a35;
-    border-radius: 5px;
-    color: #ccc;
-    cursor: pointer;
-    font: inherit;
-    font-size: 0.78rem;
-  }
-  .topo.active {
-    background: #1a1a2a;
-    border-color: #6e6ef7;
-    color: #b8b8ff;
-  }
-  .topo:hover:not(:disabled):not(.active) {
-    border-color: #4a4a55;
-    color: #e8e8e8;
-  }
-  .topo:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
 
   .btn-small {
-    background: #1a1a2a;
-    border: 1px solid #2a2a3a;
-    color: #b9b9ee;
+    background: #1b343d;
+    border: 1px solid var(--line);
+    color: var(--cyan);
     padding: 0.3rem 0.7rem;
     border-radius: 5px;
-    font-size: 0.76rem;
+    font-size: 13px;
     cursor: pointer;
     flex-shrink: 0;
     align-self: flex-start;
   }
   .btn-small:hover:not(:disabled) {
-    background: #22223a;
+    background: var(--raised);
   }
   .btn-small:disabled {
     opacity: 0.4;
@@ -738,12 +624,12 @@
   }
   .btn-small.ghost {
     background: none;
-    border: 1px solid #222;
-    color: #888;
+    border: 1px solid var(--line);
+    color: var(--muted);
   }
   .btn-small.ghost:hover {
-    background: #1c1c1c;
-    color: #ccc;
+    background: var(--line);
+    color: #c7d0e1;
   }
 
   .disclosure {
@@ -752,21 +638,21 @@
     gap: 0.35rem;
     background: none;
     border: none;
-    color: #aaa;
-    font-size: 0.78rem;
+    color: var(--muted);
+    font-size: 13px;
     cursor: pointer;
     padding: 0.35rem 0.1rem;
     align-self: flex-start;
   }
   .disclosure:hover {
-    color: #ddd;
+    color: var(--ink);
   }
   .disclosure:disabled {
-    color: #555;
+    color: var(--muted);
     cursor: default;
   }
   .disclosure-chevron {
-    font-size: 0.7rem;
+    font-size: 13px;
     width: 0.8rem;
     display: inline-block;
     text-align: center;
@@ -774,17 +660,17 @@
   .import-pill {
     margin-left: 0.4rem;
     padding: 0.05rem 0.45rem;
-    font-size: 0.65rem;
+    font-size: 11px;
     background: #1a2a1a;
     border: 1px solid #2a4a2a;
     border-radius: 999px;
-    color: #9fdc9f;
+    color: var(--mint);
     letter-spacing: 0.04em;
     text-transform: uppercase;
   }
 
   .advanced {
-    border-left: 2px solid #2a2a3a;
+    border-left: 2px solid var(--line);
     padding: 0.2rem 0 0.4rem 0.85rem;
     margin-left: 0.3rem;
     display: flex;
@@ -793,17 +679,9 @@
   }
   .advanced-hint {
     margin: 0;
-    color: #777;
-    font-size: 0.74rem;
+    color: var(--muted);
+    font-size: 13px;
     line-height: 1.55;
-  }
-  .advanced-hint code {
-    font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.72rem;
-    background: #1a1a22;
-    padding: 0.05rem 0.3rem;
-    border-radius: 3px;
-    color: #b9b9ee;
   }
 
   .adv-block {
@@ -812,8 +690,8 @@
     gap: 0.35rem;
   }
   .adv-label {
-    font-size: 0.7rem;
-    color: #aaa;
+    font-size: 13px;
+    color: var(--muted);
     letter-spacing: 0.03em;
   }
   .adv-row {
@@ -825,15 +703,15 @@
     flex: 1;
   }
   .turn-row {
-    background: #0e0e12;
-    border: 1px solid #1e1e1e;
+    background: var(--bg);
+    border: 1px solid var(--line);
     border-radius: 5px;
     padding: 0.35rem 0.5rem;
   }
   .turn-url {
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.78rem;
-    color: #cfeacf;
+    font-size: 13px;
+    color: var(--mint);
     flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -841,8 +719,8 @@
     min-width: 0;
   }
   .turn-meta {
-    font-size: 0.7rem;
-    color: #888;
+    font-size: 13px;
+    color: var(--muted);
   }
   .turn-meta code {
     font-family: ui-monospace, SFMono-Regular, monospace;
@@ -864,8 +742,8 @@
     align-items: center;
   }
   .import-card {
-    background: #0e0e12;
-    border: 1px solid #1e1e2a;
+    background: var(--bg);
+    border: 1px solid var(--line);
     border-radius: 7px;
     padding: 0.55rem 0.7rem;
     display: flex;
@@ -873,8 +751,8 @@
     gap: 0.4rem;
   }
   .import-card-head {
-    font-size: 0.75rem;
-    color: #c0c0c0;
+    font-size: 13px;
+    color: #c7d0e1;
     font-weight: 500;
     display: flex;
     align-items: center;
@@ -882,10 +760,10 @@
     flex-wrap: wrap;
   }
   .approval-tag {
-    font-size: 0.6rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: #b9f5cc;
+    color: var(--mint);
     background: #112a1c;
     border: 1px solid #1c4a30;
     padding: 0.05rem 0.4rem;
@@ -893,15 +771,15 @@
     line-height: 1;
   }
   .approver-pubkey {
-    font-size: 0.7rem;
-    background: #131318;
+    font-size: 13px;
+    background: var(--surface);
     padding: 0.02rem 0.3rem;
     border-radius: 3px;
     margin-left: 0.3rem;
   }
   .approver-hint {
-    color: #888;
-    font-size: 0.7rem;
+    color: var(--muted);
+    font-size: 13px;
     line-height: 1.4;
     margin-top: 0.2rem;
   }
@@ -911,33 +789,33 @@
     column-gap: 0.7rem;
     row-gap: 0.15rem;
     margin: 0;
-    font-size: 0.74rem;
-    color: #aaa;
+    font-size: 13px;
+    color: var(--muted);
   }
   .import-summary dt {
-    color: #777;
+    color: var(--muted);
     letter-spacing: 0.04em;
     text-transform: uppercase;
-    font-size: 0.62rem;
+    font-size: 11px;
     align-self: center;
   }
   .import-summary dd {
     margin: 0;
-    color: #cfcfd9;
+    color: #c7d0e1;
     word-break: break-all;
   }
   .import-summary dd code {
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.74rem;
-    color: #cfeacf;
-    background: #1a1a1a;
+    font-size: 13px;
+    color: var(--mint);
+    background: var(--line);
     padding: 0.05rem 0.3rem;
     border-radius: 3px;
   }
 
   .error {
-    color: #f88;
-    font-size: 0.78rem;
+    color: var(--red);
+    font-size: 13px;
     background: #2a1a1a;
     border: 1px solid #4a2424;
     border-radius: 5px;
@@ -949,13 +827,13 @@
     justify-content: flex-end;
     gap: 0.45rem;
     padding: 0.6rem 1rem 0.85rem 1rem;
-    border-top: 1px solid #1e1e1e;
+    border-top: 1px solid var(--line);
     flex-wrap: wrap;
   }
   .actions button {
     padding: 0.4rem 0.85rem;
     border-radius: 6px;
-    font-size: 0.78rem;
+    font-size: 13px;
     cursor: pointer;
     border: 1px solid transparent;
   }
@@ -964,19 +842,11 @@
     cursor: default;
   }
   .actions .cancel {
-    background: #1e1e1e;
-    color: #ccc;
-    border-color: #2a2a2a;
+    background: var(--line);
+    color: #c7d0e1;
+    border-color: var(--line);
   }
   .actions .cancel:hover:not(:disabled) {
-    background: #252525;
-  }
-  .actions .primary {
-    background: #2a3a55;
-    color: #cdeaff;
-    border-color: #3a4a6a;
-  }
-  .actions .primary:hover:not(:disabled) {
-    background: #344566;
+    background: var(--raised);
   }
 </style>

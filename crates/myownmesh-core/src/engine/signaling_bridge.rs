@@ -150,7 +150,7 @@ pub fn attach_local(state: &Arc<NetworkState>, broker: &LocalBroker) {
     });
 }
 
-fn resolve_app_id() -> String {
+pub(super) fn resolve_app_id() -> String {
     std::env::var("MYOWNMESH_TRYSTERO_APP_ID")
         .unwrap_or_else(|_| crate::TRYSTERO_APP_ID.to_string())
 }

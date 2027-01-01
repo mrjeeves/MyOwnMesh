@@ -191,6 +191,7 @@ impl ClientCertVerifier for PeerKey {
 pub struct HybridChannel {
     tls: Connection,
     pending: Vec<u8>,
+    alpn: Vec<u8>,
 }
 
 pub struct Received {
@@ -205,6 +206,28 @@ impl HybridChannel {
     }
 
     pub fn new(local: &SigningKey, peer: &str, client: bool) -> Result<Self> {
+        Self::with_alpn(local, peer, client, ALPN.to_vec())
+    }
+
+    /// Pinned endpoint TLS over the relay channel. Bind the protocol and mesh
+    /// in the TLS transcript, independently of the untrusted outer envelope.
+    pub fn routed(
+        local: &SigningKey,
+        peer: &str,
+        client: bool,
+        app_id: &str,
+        network: &str,
+    ) -> Result<Self> {
+        let room = crate::room::derive_room_handle(app_id, network);
+        Self::with_alpn(
+            local,
+            peer,
+            client,
+            format!("myownmesh-route-v1/{room}").into_bytes(),
+        )
+    }
+
+    fn with_alpn(local: &SigningKey, peer: &str, client: bool, alpn: Vec<u8>) -> Result<Self> {
         let peer = Arc::new(PeerKey::from_device_id(peer)?);
         let pkcs8 = local.to_pkcs8_der().map_err(error)?;
         let private = PrivatePkcs8KeyDer::from(pkcs8.as_bytes());
@@ -223,7 +246,7 @@ impl HybridChannel {
                 .with_client_cert_resolver(Arc::new(
                     rustls::client::AlwaysResolvesClientRawPublicKeys::new(certified),
                 ));
-            config.alpn_protocols.push(ALPN.to_vec());
+            config.alpn_protocols.push(alpn.clone());
             config.resumption = rustls::client::Resumption::disabled();
             let name = ServerName::try_from("myownmesh.invalid").map_err(error)?;
             Connection::Client(ClientConnection::new(Arc::new(config), name).map_err(error)?)
@@ -235,7 +258,7 @@ impl HybridChannel {
                 .with_cert_resolver(Arc::new(
                     rustls::server::AlwaysResolvesServerRawPublicKeys::new(certified),
                 ));
-            config.alpn_protocols.push(ALPN.to_vec());
+            config.alpn_protocols.push(alpn.clone());
             config.send_tls13_tickets = 0;
             Connection::Server(ServerConnection::new(Arc::new(config)).map_err(error)?)
         };
@@ -246,6 +269,7 @@ impl HybridChannel {
         Ok(Self {
             tls: connection,
             pending: Vec::new(),
+            alpn,
         })
     }
 
@@ -297,7 +321,7 @@ impl HybridChannel {
         }
         let completed = was_handshaking && !self.tls.is_handshaking();
         if completed
-            && (self.tls.alpn_protocol() != Some(ALPN)
+            && (self.tls.alpn_protocol() != Some(self.alpn.as_slice())
                 || self
                     .tls
                     .negotiated_key_exchange_group()

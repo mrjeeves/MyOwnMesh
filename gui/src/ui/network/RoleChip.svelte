@@ -33,22 +33,22 @@
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: var(--role-color);
-    background: color-mix(in srgb, var(--role-color) 12%, #131318);
-    border: 1px solid color-mix(in srgb, var(--role-color) 32%, #131318);
+    background: color-mix(in srgb, var(--role-color) 12%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--role-color) 32%, var(--surface));
     border-radius: 999px;
     line-height: 1;
     white-space: nowrap;
   }
   .role-chip[data-size="xs"] {
-    font-size: 0.6rem;
+    font-size: 11px;
     padding: 0.08rem 0.4rem;
   }
   .role-chip[data-size="sm"] {
-    font-size: 0.66rem;
+    font-size: 11px;
     padding: 0.1rem 0.5rem;
   }
   .role-chip[data-size="md"] {
-    font-size: 0.74rem;
+    font-size: 13px;
     padding: 0.18rem 0.6rem;
   }
 </style>

@@ -1,33 +1,16 @@
 <script lang="ts">
-  /** Approvals tab — the first thing a new user sees when they open
-   *  Settings, because every cross-device peering starts here.
-   *
-   *  Pending approvals from across every joined network are flattened
-   *  into a single chronological list so the user doesn't have to
-   *  know which network a knocking peer is on to find them. Each row
-   *  carries:
-   *
-   *   - the peer's self-reported label (cosmetic, not load-bearing),
-   *   - a "suffix" tile with the 5-char display tag derived from the
-   *     peer's pubkey — the stable per-device identifier users read
-   *     aloud over voice ("ends in 7C4A1"),
-   *   - a "code" tile with the 6-char verification code the peer
-   *     generated this session — confirms freshness on top of the
-   *     suffix's "right device" claim,
-   *   - Approve / Deny actions, plus the network name so the user
-   *     can see which mesh the request is on.
-   *
-   *  Mirrors MyOwnLLM's CloudMeshStatus "Network requests" block.
-   *  Engine-side: every peer that hits `PendingApproval` shows up
-   *  here until the user approves, denies, or the connection drops. */
 
+
+  import { deviceKey } from "../../workspace";
   import { meshClient } from "../../mesh-client.svelte";
   import { governance } from "../../network-governance.svelte";
   import type { NetworkSummary, PeerInfo, Role } from "../../types";
-  import { canGrant, networkDisplayName, ROLE_RANK } from "../../types";
+  import { canGrant, networkDisplayName } from "../../types";
   import NetworkKindBadge from "../network/NetworkKindBadge.svelte";
 
   type PendingRow = { network: NetworkSummary; peer: PeerInfo };
+
+  let { focus }: { focus?: PendingRow } = $props();
 
   /** Our own display suffix, derived from the daemon-reported
    *  `device_id`. Identity display IDs are `{pubkey}-{5-char hex}`
@@ -50,7 +33,7 @@
    *  requests stays visually anchored — new requests slot in where
    *  the eye expects them, not at the bottom in arrival order. */
   const pending = $derived<PendingRow[]>(
-    meshClient.networks.flatMap((n) => {
+    focus ? [focus] : meshClient.networks.flatMap((n) => {
       const peers = meshClient.peersByNetwork[n.config_id] ?? [];
       return peers
         .filter((p) => p.status === "pending_approval")
@@ -69,6 +52,7 @@
    *  governance store has a record of intent. */
   let pendingRoleByPeer = $state<Record<string, Role>>({});
 
+  function rowId(row: PendingRow) { return JSON.stringify([row.network.config_id, row.peer.device_id]); }
   function roleFor(deviceId: string): Role {
     return pendingRoleByPeer[deviceId] ?? "member";
   }
@@ -77,18 +61,10 @@
     pendingRoleByPeer = { ...pendingRoleByPeer, [deviceId]: role };
   }
 
-  function strippedPubkey(deviceId: string): string {
-    const dash = deviceId.lastIndexOf("-");
-    if (dash === -1) return deviceId;
-    const tail = deviceId.slice(dash + 1);
-    if (tail.length === 5 && /^[0-9A-F]+$/.test(tail)) {
-      return deviceId.slice(0, dash);
-    }
-    return deviceId;
-  }
 
   async function approve(row: PendingRow) {
-    busyPeer = row.peer.device_id;
+    const role = roleFor(rowId(row));
+    busyPeer = rowId(row);
     actionError = null;
     try {
       await meshClient.rosterApprove(
@@ -96,20 +72,16 @@
         row.peer.device_id,
         row.peer.label,
       );
-      // Stamp the chosen role into the governance preview store.
-      // For open networks this is cosmetic; for closed networks the
-      // role determines what the peer can do in the future when
-      // the engine starts enforcing.
-      const role = roleFor(row.peer.device_id);
       const selfPubkey = meshClient.identity?.pubkey ?? null;
       if (role !== "member" && selfPubkey) {
-        const peerPub = strippedPubkey(row.peer.device_id);
-        await governance.setPeerRole(
+        const peerPub = deviceKey(row.peer.device_id);
+        const result = await governance.setPeerRole(
           row.network.config_id,
           selfPubkey,
           peerPub,
           role,
         );
+        if (!result.ok) actionError = result.reason ?? "Approved, but the role could not be applied.";
       }
     } catch (e) {
       actionError = String(e);
@@ -119,7 +91,7 @@
   }
 
   async function deny(row: PendingRow) {
-    busyPeer = row.peer.device_id;
+    busyPeer = rowId(row);
     actionError = null;
     try {
       // Roster-remove on a pending peer drops the in-flight session
@@ -164,54 +136,21 @@
   }
 </script>
 
-<div class="content">
-  <div class="head">
-    <h3>Pending approvals</h3>
-    {#if pending.length > 0}
-      <span class="count">{pending.length} waiting</span>
-    {/if}
-  </div>
-
+<div class="content" class:focused={!!focus}>
   {#if actionError}
     <div class="err">⚠ {actionError}</div>
   {/if}
 
   {#if pending.length === 0}
     <div class="empty-state">
-      <p class="empty-title">No pending approvals.</p>
-      <p>
-        To connect another device, open MyOwnMesh on it and join the
-        same network — the daemon will surface a request here once
-        the peer authenticates.
-      </p>
-      <ol>
-        <li>
-          On this device, make sure a network is joined (see <strong>Networks</strong>
-          in the tab list to the left).
-        </li>
-        <li>
-          On the other device, join the same network (same network ID, same
-          signaling) — or import the exported settings from this device.
-        </li>
-        <li>
-          When the peer authenticates, both sides see a request here. Approve
-          when the <em>suffix</em> and <em>code</em> match what the other
-          person reads out — that confirms you're talking to the right
-          device, not a stranger who happens to be on the same network ID.
-        </li>
-      </ol>
+      <strong>No pending approvals</strong>
+      <p>Join the same network on another device to start a request.</p>
     </div>
   {:else}
-    <div class="hint">
-      Read all four values back to the peer out-of-band before approving.
-      Both sides see the same four — <strong>this device's</strong> suffix +
-      code, the <strong>peer's</strong> suffix + code — so a true bilateral
-      match confirms there's no impostor on either end. The peer must also
-      approve on their side before the connection goes live.
-    </div>
+    <div class="hint">Compare both suffixes and codes with the other person over a trusted channel. Approve on both devices only if all four match.</div>
     <div class="list">
       {#each pending as row (row.peer.device_id + ":" + row.network.config_id)}
-        {@const busy = busyPeer === row.peer.device_id}
+        {@const busy = busyPeer === rowId(row)}
         {@const state = approvalState(row.peer)}
         <div class="row" data-state={state}>
           <div class="row-head">
@@ -225,11 +164,11 @@
               </span>
               {#if state === "waiting-peer"}
                 <span class="state-pill waiting" title="You approved this peer. The connection becomes live once they approve on their side.">
-                  ✓ approved · waiting for peer
+                  Waiting for peer
                 </span>
               {:else if state === "confirm-needed"}
                 <span class="state-pill confirm" title="The peer authorised the join from their side. Approve here to complete the handshake.">
-                  peer authorised you · confirm
+                  Ready to confirm
                 </span>
               {/if}
             </div>
@@ -300,7 +239,7 @@
             {@const netState = governance.stateFor(row.network.config_id)}
             {@const selfPubkey = meshClient.identity?.pubkey ?? null}
             {@const myRole = governance.localRole(row.network.config_id, selfPubkey)}
-            {@const chosen = roleFor(row.peer.device_id)}
+            {@const chosen = roleFor(rowId(row))}
             <!-- Role selector is only meaningful on closed networks
                  where the engine gates roster authority. On open
                  networks it'd be a noisy cosmetic — every peer is
@@ -314,15 +253,16 @@
                 <div class="role-radios">
                   {#each ["member", "controller", "owner"] as r}
                     {@const role = r as Role}
-                    {@const disabled = !canGrant(myRole, role)}
+                    {@const disabled = busy || !canGrant(myRole, role)}
                     <button
                       class="role-radio"
                       class:active={chosen === role}
                       {disabled}
+                      aria-pressed={chosen === role}
                       title={disabled
                         ? `Your role (${myRole}) can't grant ${role} in a closed network.`
                         : `Grant the ${role} role on approval.`}
-                      onclick={() => pickRole(row.peer.device_id, role)}
+                      onclick={() => pickRole(rowId(row), role)}
                     >
                       {role}
                     </button>
@@ -362,101 +302,52 @@
 </div>
 
 <style>
-  .content {
-    flex: 1;
-    overflow-y: auto;
-    padding: 1rem 1.25rem;
-    max-width: 50rem;
-  }
-  .head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 0.75rem;
-    margin-bottom: 0.75rem;
-  }
-  h3 {
-    margin: 0;
-    font-size: 0.92rem;
-    font-weight: 600;
-    color: #e8e8e8;
-  }
-  .count {
-    font-size: 0.72rem;
-    color: #ffd166;
-    background: #2a2210;
-    border: 1px solid #4a3a18;
-    border-radius: 999px;
-    padding: 0.1rem 0.5rem;
-    font-family: ui-monospace, SFMono-Regular, monospace;
-  }
+  .content { display:grid; gap:12px; }
+  .focused .hint { padding:0; border:0; background:none; }
+  .focused .row[data-state] { padding:0; background:none; border:none; }
+  .focused .role-radios { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .focused .role-radios button { font-size:11px; letter-spacing:0; text-transform:capitalize; }
+  .focused .state-pill { font-size:10px; }
+  .focused .role-radio { padding-inline:6px; }
+  .focused .confirm-grid { gap:4px; }
   .err {
     background: #3a1717;
-    color: #ffb4b4;
+    color: var(--red);
     border: 1px solid #5a2424;
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
-    font-size: 0.8rem;
+    font-size: 13px;
     margin-bottom: 0.75rem;
   }
   .empty-state {
-    background: #131318;
-    border: 1px dashed #1e1e25;
+    background: var(--surface);
+    border: 1px dashed var(--line);
     border-radius: 8px;
     padding: 0.95rem 1.1rem;
-    color: #888;
+    color: var(--muted);
     font-size: 0.82rem;
     line-height: 1.6;
     max-width: 42rem;
   }
-  .empty-state p {
-    margin: 0 0 0.5rem 0;
-  }
-  .empty-title {
-    color: #ccc;
-    font-weight: 600;
-    margin-bottom: 0.55rem !important;
-  }
-  .empty-state ol {
-    margin: 0.65rem 0 0 1.15rem;
-    padding: 0;
-  }
-  .empty-state ol li {
-    margin: 0.35rem 0;
-  }
-  .empty-state strong {
-    color: #b8b8ff;
-  }
-  .empty-state em {
-    color: #ffd166;
-    font-style: normal;
-    font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.78rem;
-  }
+  .empty-state p { margin-top:6px; }
   .hint {
-    color: #b8b8b8;
-    background: #1a1a22;
-    border: 1px solid #2a2a35;
+    color: var(--muted);
+    background: var(--raised);
+    border: 1px solid var(--line);
     border-radius: 6px;
     padding: 0.55rem 0.75rem;
-    font-size: 0.78rem;
+    font-size: 13px;
     line-height: 1.55;
-    margin-bottom: 0.85rem;
-    max-width: 42rem;
+    margin:0;
   }
-  .hint strong {
-    color: #ffd166;
-    font-family: ui-monospace, SFMono-Regular, monospace;
-    font-weight: 600;
-    font-size: 0.76rem;
-  }
+
   .list {
     display: flex;
     flex-direction: column;
     gap: 0.55rem;
   }
-  .row {
-    background: #131320;
+  .row { overflow-wrap:anywhere;
+    background: var(--surface);
     border: 1px solid #2a2a40;
     border-radius: 8px;
     padding: 0.75rem 0.9rem;
@@ -477,7 +368,7 @@
     background: #1a1610;
   }
   .state-pill {
-    font-size: 0.65rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     padding: 0.1rem 0.45rem;
@@ -485,7 +376,7 @@
     font-family: ui-monospace, SFMono-Regular, monospace;
   }
   .state-pill.waiting {
-    color: #b9f5cc;
+    color: var(--mint);
     background: #112a1c;
     border: 1px solid #1c4a30;
   }
@@ -508,7 +399,7 @@
   .peer-label {
     font-size: 0.92rem;
     font-weight: 600;
-    color: #e8e8e8;
+    color: var(--ink);
   }
   .peer-suffix-inline {
     font-family: ui-monospace, SFMono-Regular, monospace;
@@ -519,17 +410,17 @@
     user-select: all;
   }
   .net-chip {
-    font-size: 0.72rem;
-    color: #888;
+    font-size: 13px;
+    color: var(--muted);
   }
   .net-chip strong {
-    color: #b8b8ff;
+    color: var(--cyan);
     font-weight: 600;
   }
   .pubkey {
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 0.68rem;
-    color: #666;
+    font-size: 11px;
+    color: var(--muted);
     user-select: all;
   }
   /* Bilateral confirmation grid: two columns ("this device" and
@@ -542,8 +433,8 @@
     grid-template-columns: 1fr auto 1fr;
     gap: 0.6rem;
     align-items: center;
-    background: #0d0d12;
-    border: 1px solid #1e1e25;
+    background: var(--bg);
+    border: 1px solid var(--line);
     border-radius: 7px;
     padding: 0.6rem 0.7rem;
   }
@@ -554,8 +445,8 @@
     min-width: 0;
   }
   .confirm-side-label {
-    font-size: 0.62rem;
-    color: #888;
+    font-size: 11px;
+    color: var(--muted);
     text-transform: uppercase;
     letter-spacing: 0.08em;
     text-align: center;
@@ -567,7 +458,7 @@
     justify-content: center;
   }
   .confirm-divider {
-    color: #555;
+    color: var(--muted);
     font-size: 1.05rem;
     user-select: none;
     align-self: end;
@@ -587,7 +478,7 @@
     min-width: 5.5rem;
   }
   .confirm-tile.suffix-tile {
-    background: #131820;
+    background: var(--raised);
     border: 1px solid #2a3a55;
   }
   .confirm-tile.code-tile {
@@ -595,16 +486,16 @@
     border: 1px solid #4a3a18;
   }
   .confirm-label {
-    font-size: 0.58rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.09em;
-    opacity: 0.6;
+
   }
   .confirm-tile.suffix-tile .confirm-label {
-    color: #6a7a99;
+    color: var(--blue);
   }
   .confirm-tile.code-tile .confirm-label {
-    color: #a88d4a;
+    color: var(--amber);
   }
   .confirm-value {
     font-family: ui-monospace, SFMono-Regular, monospace;
@@ -625,42 +516,42 @@
     gap: 0.35rem;
     margin-top: 0.45rem;
     padding: 0.45rem 0.6rem;
-    background: #0d0d12;
-    border: 1px solid #1e1e25;
+    background: var(--bg);
+    border: 1px solid var(--line);
     border-radius: 6px;
   }
   .role-label {
     display: flex;
     align-items: center;
     gap: 0.35rem;
-    font-size: 0.74rem;
-    color: #ccc;
+    font-size: 13px;
+    color: #c7d0e1;
   }
-  .role-radios {
+  .role-radios { flex-wrap:wrap;
     display: flex;
     gap: 0.3rem;
   }
   .role-radio {
     flex: 1;
-    background: #1a1a22;
-    border: 1px solid #2a2a35;
-    color: #888;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    color: var(--muted);
     font: inherit;
-    font-size: 0.72rem;
+    font-size: 13px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     padding: 0.3rem 0.5rem;
-    border-radius: 4px;
+    border-radius: 6px;
     cursor: pointer;
   }
   .role-radio.active {
-    background: #1a1a2a;
-    border-color: #6e6ef7;
-    color: #b8b8ff;
+    background: #1b343d;
+    border-color: var(--cyan);
+    color: var(--cyan);
   }
   .role-radio:hover:not(:disabled):not(.active) {
-    border-color: #4a4a55;
-    color: #ccc;
+    border-color: #466172;
+    color: #c7d0e1;
   }
   .role-radio:disabled {
     opacity: 0.3;
@@ -678,22 +569,13 @@
     cursor: pointer;
     border: 1px solid transparent;
   }
-  .btn.primary {
-    background: #5b4ad7;
-    color: #fff;
-    border-color: #6e5cf0;
-    font-weight: 600;
-  }
-  .btn.primary:hover:not(:disabled) {
-    background: #6e5cf0;
-  }
   .btn.ghost {
     background: transparent;
     color: #c0b6e0;
     border-color: #3a2a55;
   }
   .btn.ghost:hover:not(:disabled) {
-    background: #25193a;
+    background: #1b343d;
     color: #fff;
   }
   .btn:disabled {

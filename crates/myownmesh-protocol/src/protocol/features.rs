@@ -11,6 +11,10 @@
 pub struct Feature;
 
 impl Feature {
+    /// Reports signed history reconciliation, owner approvals and Limited roles.
+    pub const MEMBERSHIP_V2: &'static str = "membership_v2";
+    /// Native endpoint support for private routed channels.
+    pub const PRIVATE_ROUTES: &'static str = "private_routes_v1";
     /// A mutually pinned TLS 1.3 data channel with X25519MLKEM768.
     pub const HYBRID_TLS_V1: &'static str = "hybrid_tls_v1";
     /// Peer participates in ring topology — receives `shelve` /

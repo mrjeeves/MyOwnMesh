@@ -43,11 +43,43 @@ Policy transitions commit to the previous history and exact retained member reco
 
 The first policy is authorized by the existing owner's identity. Until that first enrollment, keep local daemon access restricted. The policy does not protect a lost device profile, guarantee availability or prevent a separate network from being created. A new peer needs the correct history from a trusted source. Installing a newer daemon does not enroll AMS keys or migrate existing custody MFA.
 
+## Recovery
+
+1. On a second independently secured device, verify the device ID and accept
+   the signed history. Grant it Owner from the roster or the approved role flow.
+2. If owner approval is enabled, generate an independent approval key on that
+   device. Enroll its public key with a signed policy update. Keep the current
+   owner's key and give the backup its own authenticator if code rules apply.
+3. Check **Networks → Status → Recovery** on both devices. The count includes
+   only current owners with enrolled keys when protection is enabled. It
+   cannot tell whether the backup still holds its private key.
+4. Before relying on the backup, disconnect the original device. On a disposable
+   test network, use the backup to approve a change, restart and verify the signed
+   result. The offline regression is `second_enrolled_owner_can_retire_a_lost_owner_offline`.
+5. If an owner device is lost, use the backup to remove the lost approval key
+   from the policy first, then evict the device. Reconcile other devices and
+   revoke any independent shares. A sole lost owner key has no recovery bypass.
+
 ## Manager enrollment
 
 An owner can include a `manager_keys` map in the signed policy. Each entry maps a current controller ID to its own base64 P-256 public key. Leave it empty by default. A Manager PIN unlocks a device signing key in the client. Only that public key and action signatures reach the mesh.
 
 Selecting `manager` on an action requires the requesting controller to sign that action with its own enrolled key. Owners still use their owner key. A manager cannot sign for another manager, authorize changes to owners, enroll keys, change rules or disable protection. Remove the enrollment with a signed policy edit before changing the registered controller's role or evicting it. Changes to or from Limited use the manager-change rule. Eviction of a Limited device uses the removal rule.
+
+## Checking authority
+
+Use `network.access_for(authenticated_id)` on a native joined network or
+`state.access_for(authenticated_id)` on a verified, projected protocol snapshot.
+Missing, malformed and unlisted identities inherit no access. An open or silent
+network grants no automatic fleet rights. Check grants independently for each
+request. A role check never replaces signature or approval verification.
+
+The local governance response includes a separate `security` snapshot.
+Hello flags describe advertised capabilities. They never grant permissions.
+A missing flag is unconfirmed, including on some capable older builds.
+**Last match** records the last matching roster report since joining, including
+the history digest on closed networks. It can be unknown for offline devices.
+No new sync messages are sent and membership never expires.
 
 ## Limited endpoints
 

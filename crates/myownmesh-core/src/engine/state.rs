@@ -608,6 +608,9 @@ pub struct NetworkState {
     /// dropped at the door. Bounded at
     /// [`super::routing::ROUTING_SEEN_CAPACITY`].
     pub(crate) routing_seen: Mutex<std::collections::VecDeque<(String, u64)>>,
+    pub(super) private_routes: Mutex<super::private_route::Routes>,
+    pub(super) roster_matches:
+        Mutex<std::collections::BTreeMap<String, super::security::Agreement>>,
 
     /// Per-network traffic accounting (see [`super::traffic`]) —
     /// written from the frame chokepoints, read by the status surface.
@@ -833,6 +836,8 @@ impl NetworkState {
             reliable_out: Mutex::new(std::collections::HashMap::new()),
             reliable_in: Mutex::new(std::collections::HashMap::new()),
             routing_seen: Mutex::new(std::collections::VecDeque::new()),
+            private_routes: Mutex::default(),
+            roster_matches: Mutex::default(),
             traffic: super::traffic::TrafficCounters::default(),
             connect_waiters: Mutex::new(std::collections::HashMap::new()),
             reactive_announce: Mutex::new(super::ReactiveAnnounce::default()),

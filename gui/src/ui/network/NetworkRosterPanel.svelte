@@ -1,13 +1,5 @@
 <script lang="ts">
-  /** Roster panel for a network (Settings → Networks → Roster).
-   *  Approved peers + their role in the network's governance model.
-   *
-   *  Role column is always shown so the affordance is discoverable
-   *  even on `open` networks (where the role tag is cosmetic until
-   *  the network goes `closed`). On `closed` networks the role
-   *  selector enforces grant-authority — members can't promote
-   *  anyone, controllers can grant up to `controller`, owners can
-   *  grant anything. */
+  // Share the live roster with Map and Connections, including offline devices.
 
   import { save as saveDialog } from "@tauri-apps/plugin-dialog";
   import { meshClient } from "../../mesh-client.svelte";
@@ -31,6 +23,7 @@
     writePortableFile,
     type IdentityExport,
   } from "../../identity-portable";
+  import { deviceKey as devicePubkey } from "../../workspace";
   import RoleChip from "./RoleChip.svelte";
   import NetworkKindBadge from "./NetworkKindBadge.svelte";
 
@@ -40,8 +33,8 @@
     network: NetworkSummary;
   } = $props();
 
-  let roster = $state<AuthorizedPeer[]>([]);
-  let rosterError = $state<string | null>(null);
+  const roster = $derived(meshClient.rostersByNetwork[network.config_id] ?? []);
+  const rosterError = $derived(meshClient.rosterErrors[network.config_id]);
   let actionError = $state<string | null>(null);
   let busy = $state<string | null>(null);
 
@@ -49,17 +42,8 @@
   const selfPubkey = $derived(meshClient.identity?.pubkey ?? null);
   const myRole = $derived(governance.localRole(network.config_id, selfPubkey));
 
-  async function refresh() {
-    try {
-      roster = await meshClient.rosterList(network.config_id);
-      rosterError = null;
-    } catch (e) {
-      rosterError = String(e);
-    }
-  }
-
   $effect(() => {
-    void refresh();
+    void meshClient.refreshRoster(network.config_id);
   });
 
   function shortId(id: string): string {
@@ -72,25 +56,10 @@
   }
 
   function roleOf(deviceId: string): Role {
-    // Roster entries from the daemon don't (yet) carry the role
-    // field — the engine isn't aware of governance. Read from the
-    // GUI-local governance store; default to `member`.
+    // Show current roles from the signed network state.
     return governance.roleOf(network.config_id, devicePubkey(deviceId));
   }
 
-  /** Strip a roster entry's display-suffix to get the bare pubkey
-   *  the governance store keys on. Roster entries are stored as
-   *  raw pubkeys today, but in case a display-id ever leaks
-   *  through (e.g. user pasted one into a CLI), tolerate it. */
-  function devicePubkey(deviceId: string): string {
-    const dash = deviceId.lastIndexOf("-");
-    if (dash === -1) return deviceId;
-    const tail = deviceId.slice(dash + 1);
-    if (tail.length === 5 && /^[0-9A-F]+$/.test(tail)) {
-      return deviceId.slice(0, dash);
-    }
-    return deviceId;
-  }
 
   async function setRole(peer: AuthorizedPeer, role: Role) {
     if (!selfPubkey) {
@@ -114,7 +83,7 @@
     actionError = null;
     try {
       await meshClient.rosterRemove(network.config_id, peer.device_id);
-      await refresh();
+      removing = null;
     } catch (e) {
       actionError = String(e);
     } finally {
@@ -124,6 +93,7 @@
 
   // ---- identity import (pre-authorise a peer) -------------------------
 
+  let removing = $state<string | null>(null);
   let importBusy = $state(false);
   let importInfo = $state<string | null>(null);
   let fileInput = $state<HTMLInputElement | null>(null);
@@ -179,7 +149,6 @@
       );
       importInfo = `Pre-approved ${id.label || id.pubkey.slice(0, 12)}… on this network. ` +
         `They'll auto-approve on first connection.`;
-      await refresh();
     } catch (e) {
       actionError = `Pre-approval failed: ${String(e)}`;
     } finally {
@@ -231,9 +200,9 @@
   }
 
   function whyDisabled(target: Role): string | null {
-    if (govView.kind === "open") return null;
+    if (govView.kind !== "closed") return null;
     if (!canGrant(myRole, target)) {
-      if (myRole === "member") {
+      if (myRole === "member" || myRole === "limited") {
         return "Members can't grant roles in a closed network.";
       }
       if (ROLE_RANK[myRole] < ROLE_RANK[target]) {
@@ -268,12 +237,12 @@
       class="row-btn"
       disabled={importBusy}
       onclick={clickImport}
-      title="Import a .identity.json file from another device to pre-authorise them on this network. The next time they connect, they auto-approve without the verification-code dance."
+      title="Import a .identity.json file from another device to pre-authorise them on this network. The next time they connect, they auto-approve without the manual verification."
     >
       {importBusy ? "Importing…" : "+ Import identity…"}
     </button>
     <span class="hint">
-      Pre-authorise a peer before they connect.
+      Import a trusted device’s public identity to approve it in advance.
     </span>
     <input
       bind:this={fileInput}
@@ -286,10 +255,7 @@
 
   {#if roster.length === 0}
     <div class="empty">
-      No approved devices yet. Approvals land here once you accept
-      a pending peer in the <strong>Approvals</strong> tab — or
-      import an identity file (above) to pre-authorise a peer that
-      hasn't connected yet.
+      No approved devices yet. Accept a request in Approvals or import a device identity.
     </div>
   {:else}
     <table class="peers">
@@ -316,11 +282,17 @@
             </td>
             {#if govView.kind === "closed"}
               <td>
-                <div class="role-cell">
-                  <RoleChip {role} size="sm" />
+                <details class="role-cell">
+                  <summary aria-label={"Change role for " + (r.label || r.device_id)}>
+                  {#if govView.roles[devicePubkey(r.device_id)]}
+                    <RoleChip {role} size="sm" />
+                  {:else}
+                    <span class="muted">Unconfirmed</span>
+                  {/if}
+                  </summary>
                   <div class="role-menu">
                     {#each ["owner", "controller", "member"] as r2}
-                      {@const disabled = !!whyDisabled(r2 as Role)}
+                      {@const disabled = isBusy || role === r2 || !!whyDisabled(r2 as Role)}
                       <button
                         class="role-opt"
                         class:active={role === r2}
@@ -332,27 +304,32 @@
                       </button>
                     {/each}
                   </div>
-                </div>
+                </details>
               </td>
             {/if}
             <td class="muted">{fmtDate(r.approved_at)}</td>
             <td>
               <div class="row-actions">
+                {#if removing === r.device_id}
+                  <button class="row-btn" disabled={isBusy} onclick={() => removing = null}>Cancel</button>
+                  <button class="row-btn danger" disabled={isBusy} onclick={() => removePeer(r)}>Confirm removal</button>
+                {:else}
                 <button
                   class="row-btn"
                   disabled={isBusy}
                   onclick={() => exportApproval(r)}
                   title="Issue an out-of-band approval bundle for this peer. Writes a .approval.json containing this network's settings + your identity + the peer's pubkey. They import it elsewhere to join the same network with you already in their roster."
                 >
-                  Approval…
+                  Export approval…
                 </button>
                 <button
                   class="row-btn danger"
                   disabled={isBusy}
-                  onclick={() => removePeer(r)}
+                  onclick={() => removing = r.device_id}
                 >
                   Remove
                 </button>
+                {/if}
               </div>
             </td>
           </tr>
@@ -379,33 +356,33 @@
     margin: 0;
     font-size: 0.92rem;
     font-weight: 600;
-    color: #e8e8e8;
+    color: var(--ink);
   }
   .head-meta {
     display: flex;
     align-items: center;
     gap: 0.4rem;
-    font-size: 0.74rem;
-    color: #888;
+    font-size: 13px;
+    color: var(--muted);
   }
   .muted {
-    color: #888;
+    color: var(--muted);
   }
   .err {
     background: #3a1717;
-    color: #ffb4b4;
+    color: var(--red);
     border: 1px solid #5a2424;
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
-    font-size: 0.78rem;
+    font-size: 13px;
   }
   .ok {
     background: #112a1c;
-    color: #b9f5cc;
+    color: var(--mint);
     border: 1px solid #1c4a30;
     border-radius: 5px;
     padding: 0.45rem 0.6rem;
-    font-size: 0.78rem;
+    font-size: 13px;
   }
   .import-row {
     display: flex;
@@ -414,89 +391,86 @@
     flex-wrap: wrap;
   }
   .import-row .hint {
-    color: #888;
-    font-size: 0.74rem;
+    color: var(--muted);
+    font-size: 13px;
   }
   .row-actions {
     display: flex;
     gap: 0.35rem;
   }
   .empty {
-    color: #888;
+    color: var(--muted);
     font-style: italic;
     padding: 0.6rem 0.85rem;
     font-size: 0.85rem;
-    background: #131318;
-    border: 1px solid #1e1e25;
+    background: var(--surface);
+    border: 1px solid var(--line);
     border-radius: 6px;
   }
   table.peers {
     width: 100%;
     border-collapse: collapse;
     font-size: 0.82rem;
-    background: #131318;
-    border: 1px solid #1e1e25;
+    background: var(--surface);
+    border: 1px solid var(--line);
     border-radius: 8px;
     overflow: hidden;
   }
   .peers thead th {
     text-align: left;
-    color: #888;
+    color: var(--muted);
     font-weight: 500;
-    font-size: 0.68rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     padding: 0.45rem 0.7rem;
-    border-bottom: 1px solid #1e1e25;
-    background: #16161c;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
   }
   .peers tbody td {
-    padding: 0.55rem 0.7rem;
-    border-bottom: 1px solid #1a1a20;
-    vertical-align: top;
+    padding: 0.8rem 0.9rem;
+    border-bottom: 1px solid var(--line);
+    vertical-align: middle;
   }
   .peers tbody tr:last-child td {
     border-bottom: none;
   }
-  .peer-label {
-    font-weight: 500;
+  .peer-label { font-size:14px; overflow-wrap:anywhere;
+    font-weight: 600;
   }
-  .peer-id {
-    color: #777;
-    font-size: 0.72rem;
+  .peer-id { overflow-wrap:anywhere;
+    color: var(--muted);
+    font-size: 13px;
   }
   .mono {
     font-family: ui-monospace, SFMono-Regular, monospace;
   }
-  .role-cell {
-    display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
-  }
-  .role-menu {
+  .role-cell summary { cursor:pointer; color:var(--muted); white-space:nowrap; }
+  .role-cell summary:hover { color:var(--cyan); }
+  .role-menu { flex-wrap:wrap; margin-top:7px;
     display: flex;
     gap: 0.2rem;
   }
   .role-opt {
     padding: 0.15rem 0.45rem;
-    background: #1a1a22;
-    border: 1px solid #2a2a35;
+    background: var(--raised);
+    border: 1px solid var(--line);
     border-radius: 3px;
-    color: #888;
+    color: var(--muted);
     cursor: pointer;
     font: inherit;
-    font-size: 0.66rem;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.04em;
   }
   .role-opt.active {
-    color: #b8b8ff;
-    border-color: #4a4a85;
-    background: #1a1a2a;
+    color: var(--cyan);
+    border-color: #28555d;
+    background: #1b343d;
   }
   .role-opt:hover:not(:disabled):not(.active) {
-    border-color: #4a4a55;
-    color: #e8e8e8;
+    border-color: #466172;
+    color: var(--ink);
   }
   .role-opt:disabled {
     opacity: 0.35;
@@ -504,16 +478,16 @@
   }
   .row-btn {
     padding: 0.25rem 0.6rem;
-    background: #1a1a22;
-    border: 1px solid #2a2a35;
-    border-radius: 4px;
-    color: #ccc;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: #c7d0e1;
     cursor: pointer;
     font: inherit;
-    font-size: 0.74rem;
+    font-size: 13px;
   }
   .row-btn.danger {
-    color: #fca5a5;
+    color: var(--red);
     border-color: #4a2222;
   }
   .row-btn.danger:hover:not(:disabled) {
@@ -522,5 +496,15 @@
   .row-btn:disabled {
     opacity: 0.5;
     cursor: default;
+  }
+  .row-actions { display:flex; gap:6px; justify-content:end; flex-wrap:wrap; }
+  @media (max-width: 1000px) {
+    .peers, .peers tbody { display:block; }
+    .peers thead { display:none; }
+    .peers tbody tr { display:grid; grid-template-columns:1fr auto; border-bottom:1px solid var(--line); }
+    .peers tbody tr td { border:0; }
+    .peers tbody td:has(.role-cell) { grid-column:1/-1; grid-row:2; }
+    .peers tbody td:last-child { grid-column:2; grid-row:1; }
+    .peers tbody td.muted::before { content:"Approved "; }
   }
 </style>

@@ -66,6 +66,91 @@ fn shared_home() {
 }
 
 #[tokio::test]
+#[ignore = "real WebRTC on a hosted runner"]
+async fn private_channels_cross_a_hub_without_entering_its_app() {
+    use myownmesh_core::channels::Channel;
+    shared_home();
+    let broker = LocalBroker::new();
+    let transport = Transport::new().unwrap();
+    let ids: Vec<_> = (0..3).map(|_| Arc::new(Identity::ephemeral())).collect();
+    let hub = ids[0].public_id();
+    let a = ids[1].public_id();
+    let b = ids[2].public_id();
+    let shape = TopologyMode::Hubs {
+        hubs: vec![hub.into()],
+        spoke_redundancy: Some(1),
+    };
+    let mut nodes = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        let (s, driver) = spawn_network(
+            cfg(&format!("private-{index}"), "private-routing-test", &shape),
+            id.clone(),
+            transport.clone(),
+        )
+        .await
+        .unwrap();
+        for other in &ids {
+            if other.public_id() != id.public_id() {
+                myownmesh_core::roster::add_peer_in(
+                    &mut s.roster.write(),
+                    other.public_id(),
+                    "peer",
+                );
+            }
+        }
+        attach_local(&s, &broker);
+        nodes.push((s, driver));
+    }
+    let center = &nodes[0].0;
+    let left = &nodes[1].0;
+    let right = &nodes[2].0;
+    until(
+        || {
+            connected(center, a)
+                && connected(center, b)
+                && connected(left, hub)
+                && connected(right, hub)
+                && !connected(left, b)
+                && !connected(right, a)
+        },
+        40,
+        "hub only",
+    )
+    .await;
+    let source = Channel::<String>::private("notes", left.clone());
+    let target = Channel::<String>::private("notes", right.clone());
+    let mut snoop = center.subscribe_channel(source.name());
+    let mut inbound = right.subscribe_channel(target.name());
+    let mut back = left.subscribe_channel(source.name());
+    let mut plain = right.subscribe_channel("notes");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for message in ["first", "reuse"] {
+            let body = message.to_owned();
+            let (fwd, rev) = tokio::join!(source.send_to(b, &body), target.send_to(a, &body));
+            fwd.unwrap();
+            rev.unwrap();
+            let one = inbound.recv().await.unwrap();
+            let two = back.recv().await.unwrap();
+            assert_eq!(
+                (one.from.as_str(), one.payload),
+                (a, serde_json::json!(message))
+            );
+            assert_eq!(
+                (two.from.as_str(), two.payload),
+                (b, serde_json::json!(message))
+            );
+        }
+    })
+    .await
+    .expect("private round trip");
+    assert!(!connected(left, b) && !connected(right, a));
+    assert!(snoop.try_recv().is_err());
+    assert!(plain.try_recv().is_err());
+    assert!(source.broadcast(&String::new()).await.is_err());
+    deliver(left, right, b, "compatible ordinary channel").await;
+}
+
+#[tokio::test]
 #[ignore = "real WebRTC and 30-second recovery timeout"]
 async fn direct_during_outage_then_route_through_returning_hub() {
     shared_home();

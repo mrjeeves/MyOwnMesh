@@ -812,6 +812,16 @@ pub async fn on_state_broadcast(
     // necessarily changing membership, so a membership-only check would miss it.
     let membership_differs =
         crate::roster::membership_root(&state.roster.read()) != msg.roster_root;
+    super::security::observe(
+        state,
+        peer_id,
+        local_kind == msg.kind
+            && !membership_differs
+            && !histories_differ
+            && local_count == msg.transitions_count
+            && local_member_count == msg.member_log_count
+            && (local_kind.is_open_governance() || msg.history_root.is_some()),
+    );
     if membership_differs
         || histories_differ
         || msg.transitions_count > local_count
@@ -864,6 +874,10 @@ pub async fn broadcast_roster_summary(state: &Arc<EngineState>) {
 /// Inbound roster summary. If the sender's membership root differs from
 /// ours, ask for their full roster so we can merge what we're missing.
 pub async fn on_roster_summary(state: &Arc<EngineState>, peer_id: &str, msg: RosterSummaryMessage) {
+    if state.governance_state.read().kind.is_open_governance() {
+        let matches = crate::roster::membership_root(&state.roster.read()) == msg.root;
+        super::security::observe(state, peer_id, matches);
+    }
     maybe_request_roster(state, peer_id, &msg.root).await;
 }
 
@@ -1177,6 +1191,8 @@ pub(super) fn signed_projection_contains(
 ) -> Result<bool> {
     let mut verified = network_state::verify_log(network_id, &governance.transitions)?;
     verified.project_members(&governance.member_log, &[], now_unix());
+    // Removal strips even legacy display suffixes. Guard the exact storage
+    // key it would delete, independently of stricter requester validation.
     Ok(verified.roles.contains_key(&pk(device_id)))
 }
 

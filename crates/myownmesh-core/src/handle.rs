@@ -245,6 +245,21 @@ impl JoinedNetwork {
         Channel::new(name.to_string(), self.state.clone())
     }
 
+    /// Directed channel. A routed send requires a mutually authenticated
+    /// endpoint TLS session. Subscribe with the same API on the other end.
+    /// Direct links continue using their negotiated data protection.
+    pub fn private_channel<T>(&self, name: &str) -> Channel<T>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
+    {
+        Channel::private(name, self.state.clone())
+    }
+
+    /// Query at the time of the request using the authenticated device ID.
+    pub fn access_for(&self, requester: &str) -> crate::network_state::Access {
+        self.state.governance_state.read().access_for(requester)
+    }
+
     /// RPC dispatcher for this network. Cheap to clone; multiple
     /// holders can call / serve independently.
     pub fn rpc(&self) -> Arc<Rpc> {

@@ -477,6 +477,8 @@ impl NetworkState {
         by_key.into_values().collect()
     }
 
+    /// Legacy governance ordering only. Missing keys have member rank.
+    /// Use `access_for` when authorizing a request on a projected snapshot.
     pub fn role_of(&self, pubkey: &str) -> Role {
         self.roles.get(pubkey).copied().unwrap_or(Role::Member)
     }
@@ -485,11 +487,58 @@ impl NetworkState {
     /// network. Unlike role_of, a missing device never defaults to Member.
     /// A false result still permits a separately authorized capability.
     pub fn inherits_fleet_access(&self, peer: &str) -> bool {
-        self.kind == NetworkKind::Closed
-            && self
-                .roles
-                .get(peer)
-                .is_some_and(|role| role.inherits_fleet_access())
+        self.access_for(peer).inherits_fleet_access()
+    }
+
+    /// Resolve the authenticated requester against the current signed projection.
+    /// A share or support grant is always an independent application decision.
+    pub fn access_for(&self, peer: &str) -> Access {
+        match crate::identity::normalize_device_id(peer) {
+            Ok(id) => self.access_for_key(&id),
+            Err(_) => Access::default(),
+        }
+    }
+
+    fn access_for_key(&self, key: &str) -> Access {
+        if self.kind == NetworkKind::Closed {
+            Access(self.roles.get(key).copied())
+        } else {
+            Access::default()
+        }
+    }
+
+    // Signed policy maps and authors use exact wire keys. Display aliases
+    // are accepted only at the request boundary, never during log replay.
+    fn signed_access(&self, peer: &str) -> Access {
+        if crate::identity::normalize_device_id(peer).is_ok_and(|id| id == peer) {
+            self.access_for_key(peer)
+        } else {
+            Access::default()
+        }
+    }
+}
+
+/// Permissions inherited from a verified closed network. Unknown is distinct
+/// from Limited, which is still a member and can participate in sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Access(Option<Role>);
+
+impl Access {
+    pub fn role(self) -> Option<Role> {
+        self.0
+    }
+    pub fn is_member(self) -> bool {
+        self.0.is_some()
+    }
+    pub fn inherits_fleet_access(self) -> bool {
+        self.0.is_some_and(Role::inherits_fleet_access)
+    }
+    /// Role eligibility alone never replaces approval or signature checks.
+    pub fn may_manage_members(self) -> bool {
+        matches!(self.0, Some(Role::Controller | Role::Owner))
+    }
+    pub fn is_owner(self) -> bool {
+        self.0 == Some(Role::Owner)
     }
 }
 
@@ -1223,6 +1272,35 @@ mod tests {
         assert!(!gone.roles.contains_key(&kvm));
         assert!(!gone.inherits_fleet_access(&kvm));
     }
+    #[test]
+    fn effective_access_never_infers_membership_from_rank_or_display_text() {
+        let mut s = closed_state();
+        let id = fixture_key(23).1;
+        let display = format!("{id}-{}", crate::identity::display_suffix(id.as_bytes()));
+        assert_eq!(s.role_of(&id), Role::Member);
+        assert_eq!(s.access_for(&id), Access::default());
+        for role in [Role::Owner, Role::Controller, Role::Member, Role::Limited] {
+            s.roles.insert(id.clone(), role);
+            let access = s.access_for(&display);
+            assert_eq!(access.role(), Some(role));
+            assert_eq!(s.signed_access(&display), Access::default());
+            assert!(access.is_member());
+            assert_eq!(access.is_owner(), role == Role::Owner);
+            assert_eq!(
+                access.may_manage_members(),
+                matches!(role, Role::Owner | Role::Controller)
+            );
+            assert_eq!(access.inherits_fleet_access(), role != Role::Limited);
+            assert_eq!(s.access_for(&format!("{id}-wrong")), Access::default());
+        }
+        s.roles.insert("bad".into(), Role::Owner);
+        assert!(!s.access_for("bad").is_member());
+        for kind in [NetworkKind::Open, NetworkKind::Silent] {
+            s.kind = kind;
+            assert_eq!(s.access_for(&id), Access::default());
+        }
+    }
+
     mod owner_approval {
         use super::*;
         use data_encoding::BASE64;
@@ -1300,6 +1378,64 @@ mod tests {
                 ),
             )
             .unwrap()
+        }
+        #[test]
+        fn second_enrolled_owner_can_retire_a_lost_owner_offline() {
+            let primary = owner_key();
+            let backup = owner_key();
+            let mut state = enable(&closed_state(), &primary);
+            let first = fixture_key(1).1;
+            let second = fixture_key(2).1;
+            let grant = approved(
+                &state,
+                &primary,
+                ApprovalAction::RoleGrant {
+                    target: second.clone(),
+                    role: Role::Owner,
+                },
+            );
+            state = replay(&state, grant).unwrap();
+            let mut rules = policy(&primary);
+            rules.keys.insert(
+                second.clone(),
+                OwnerKey {
+                    key: BASE64.encode(backup.public_key().as_ref()),
+                    code: true,
+                },
+            );
+            let enroll = approved(
+                &state,
+                &primary,
+                ApprovalAction::SetPolicy {
+                    policy: rules.clone(),
+                },
+            );
+            state = replay(&state, enroll).unwrap();
+            // Restore from the signed history on the backup device. No primary
+            // credential or connection is needed after enrollment.
+            let saved = serde_json::to_vec(&state.transitions).unwrap();
+            let log: Vec<Transition> = serde_json::from_slice(&saved).unwrap();
+            let restored = verify_log(&state.network_id, &log).unwrap();
+            rules.keys.remove(&first);
+            let unenroll = approved_by(
+                &restored,
+                &backup,
+                ApprovalAction::SetPolicy { policy: rules },
+                2,
+            );
+            let next = replay(&restored, unenroll).unwrap();
+            let remove = approved_by(
+                &next,
+                &backup,
+                ApprovalAction::Evict {
+                    target: first.clone(),
+                },
+                2,
+            );
+            let recovered = replay(&next, remove).unwrap();
+            assert!(!recovered.access_for(&first).is_member());
+            assert!(recovered.access_for(&second).is_owner());
+            assert_eq!(recovered.owner_policy().unwrap().keys.len(), 1);
         }
         #[test]
         fn manager_credential_only_signs_the_enrolled_devices_selected_changes() {
