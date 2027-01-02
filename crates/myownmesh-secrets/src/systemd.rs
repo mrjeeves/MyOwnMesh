@@ -13,15 +13,17 @@ fn credential(provider: &str) -> io::Result<&'static str> {
     }
 }
 
-fn transform(
+fn command(
     program: &Path,
     provider: &str,
     encrypt: bool,
-    input: &[u8],
-) -> io::Result<Zeroizing<Vec<u8>>> {
+    no_ask_supported: bool,
+) -> io::Result<Command> {
     let mut cmd = Command::new(program);
-    cmd.arg("--no-ask-password")
-        .arg(format!("--name={}", credential(provider)?));
+    if no_ask_supported {
+        cmd.arg("--no-ask-password");
+    }
+    cmd.arg(format!("--name={}", credential(provider)?));
     if provider == "systemd-user" {
         cmd.arg("--user");
     }
@@ -30,8 +32,12 @@ fn transform(
     } else {
         cmd.arg("decrypt");
     }
+    cmd.args(["-", "-"]);
+    Ok(cmd)
+}
+
+fn transform(mut cmd: Command, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut child = cmd
-        .args(["-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -46,12 +52,22 @@ fn transform(
     Ok(out)
 }
 fn creds(provider: &str, encrypt: bool, input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-    transform(
-        Path::new("/usr/bin/systemd-creds"),
-        provider,
-        encrypt,
-        input,
-    )
+    // The no-prompt flag came later than both host and user encryption.
+    // Detect it without submitting a credential or retrying a failed unlock.
+    static NO_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let program = Path::new("/usr/bin/systemd-creds");
+    let supported = NO_ASK.get_or_init(|| {
+        Command::new(program)
+            .arg("--help")
+            .output()
+            .is_ok_and(|help| {
+                help.status.success()
+                    && String::from_utf8_lossy(&help.stdout)
+                        .split_whitespace()
+                        .any(|word| word == "--no-ask-password")
+            })
+    });
+    transform(command(program, provider, encrypt, *supported)?, input)
 }
 
 // Only maintenance commands running as root need host decryption. A service
@@ -102,9 +118,35 @@ pub(super) fn unlock(provider: &str, id: &str, wrapped: &str) -> io::Result<Key>
 mod tests {
     use super::*;
     #[test]
+    fn older_managers_keep_the_same_credential_scope_and_binary_streams() {
+        for (provider, name) in [
+            ("systemd-user", "myownmesh-user.profile"),
+            ("systemd-ams", "allmystuff.profile"),
+            ("systemd-mom", "myownmesh.profile"),
+        ] {
+            for encrypt in [false, true] {
+                for supported in [false, true] {
+                    let cmd =
+                        command(Path::new("systemd-creds"), provider, encrypt, supported).unwrap();
+                    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+                    assert_eq!(args.contains(&"--no-ask-password"), supported);
+                    assert_eq!(args.contains(&"--user"), provider == "systemd-user");
+                    assert!(args.contains(&format!("--name={name}").as_str()));
+                    assert_eq!(args.contains(&"--with-key=host"), encrypt);
+                    assert!(args.ends_with(&[
+                        if encrypt { "encrypt" } else { "decrypt" },
+                        "-",
+                        "-"
+                    ]));
+                }
+            }
+        }
+    }
+    #[test]
     fn helpers_never_accept_empty_output_or_failures() {
         for name in ["/bin/false", "/bin/true"] {
-            assert!(transform(Path::new(name), "systemd-user", false, b"input").is_err());
+            let cmd = command(Path::new(name), "systemd-user", false, false).unwrap();
+            assert!(transform(cmd, b"input").is_err());
         }
         assert!(credential("../../../etc/passwd").is_err());
     }
