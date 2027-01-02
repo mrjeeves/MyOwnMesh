@@ -24,6 +24,12 @@ for that credential using `LoadCredentialEncrypted=`. Missing optional
 credentials leave portable installs unchanged. Upgrade the installed unit
 and the paired binaries before starting a trial.
 
+For a Linux system installation, use the managed state directory
+(`/var/lib/allmystuff` or `/var/lib/myownmesh`) as `MYOWNMESH_HOME` for
+each maintenance command. Keep the recovery file outside that directory.
+The service manager delivers its credential on startup. Offline maintenance
+preserves the service's ownership of private profile files.
+
 For a manually managed systemd credential, choose `--backend systemd` and
 provide `myownmesh.key` to every reader, including the offline maintenance
 command. The decrypted value must be exactly 32 binary bytes. For example a

@@ -1,6 +1,57 @@
 use super::*;
 use Service::{AllMyStuff as Ams, MyOwnMesh as Mom};
 
+#[cfg(target_os = "linux")]
+#[test]
+fn only_managed_system_profiles_inherit_service_ownership() {
+    for dir in [
+        "/var/lib/myownmesh",
+        "/var/lib/private/allmystuff/.secrets",
+        "/var/lib/allmystuff/.secrets",
+    ] {
+        assert!(managed_directory(Path::new(dir)));
+    }
+    for dir in [
+        "/home/ams/.myownmesh/.secrets",
+        "/var/lib/myownmesh-backup",
+        "/var/lib/allmystuff/temp",
+        "/etc/credstore.encrypted",
+    ] {
+        assert!(!managed_directory(Path::new(dir)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires two UIDs in a disposable Linux environment"]
+fn offline_conversion_keeps_private_records_readable_by_the_service() -> io::Result<()> {
+    use std::os::unix::{
+        fs::{fchown, MetadataExt, PermissionsExt},
+        process::CommandExt,
+    };
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let uid = 65534;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    fchown(&fs::File::open(dir)?, Some(uid), Some(uid))?;
+    let path = dir.join("identity.json");
+    let read = || {
+        std::process::Command::new("/bin/cat")
+            .arg(&path)
+            .uid(uid)
+            .gid(uid)
+            .output()
+    };
+    let file = new_file(&path)?;
+    assert!(!read()?.status.success());
+    inherit_owner(&file, dir)?;
+    write_and_sync(file, &path, b"same identity")?;
+    assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+    assert_eq!(read()?.stdout, b"same identity");
+    assert!(new_file(&path).is_err());
+    Ok(())
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 fn acknowledge_in_context<F: FnOnce() -> io::Result<()>>(
     dir: &Path,
@@ -265,6 +316,11 @@ fn prepare_systemd_test_profile() {
 
 #[test]
 fn service_command_identifies_the_configured_profile() {
+    assert!(windows_profile("ams.exe --service", false)
+        .unwrap()
+        .is_none());
+    assert!(windows_profile("ams.exe --service", true).is_err());
+    assert!(windows_profile("ams.exe --service --state-home \"\"", false).is_err());
     let home = windows_home(
         r#""C:\Program Files\AMS.exe" --service --state-home "C:\Users\Test Name" --log "other""#,
     )

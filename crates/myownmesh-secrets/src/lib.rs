@@ -166,27 +166,46 @@ impl Backup {
     }
 }
 
-fn file(path: &Path, exclusive: bool) -> io::Result<fs::File> {
+fn new_file(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .create_new(exclusive)
-        .open(path)
+    options.write(true).create_new(true).open(path)
 }
+
+// Only a newly created profile file may inherit the systemd service owner.
+// Never change ownership of an existing path, backup or host credential.
+fn profile_file(path: &Path) -> io::Result<fs::File> {
+    let file = new_file(path)?;
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = path.parent().filter(|dir| service::managed_directory(dir)) {
+        service::inherit_owner(&file, dir)?;
+    }
+    Ok(file)
+}
+
+fn lock_file(path: &Path) -> io::Result<fs::File> {
+    match profile_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::OpenOptions::new().write(true).open(path)
+        }
+        other => other,
+    }
+}
+
 fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
-    let mut f = file(path, true)?;
+    write_and_sync(new_file(path)?, path, data)
+}
+fn write_and_sync(mut f: fs::File, _path: &Path, data: &[u8]) -> io::Result<()> {
     f.write_all(data)?;
     f.sync_all()?;
     #[cfg(unix)]
     fs::File::open(
-        path.parent()
+        _path
+            .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
     )?
@@ -203,7 +222,7 @@ pub fn lock(dir: &Path) -> io::Result<fs::File> {
         builder.mode(0o700);
     }
     builder.recursive(true).create(dir)?;
-    let guard = file(&dir.join("profile.lock"), false)?;
+    let guard = lock_file(&dir.join("profile.lock"))?;
     fs2::FileExt::lock_exclusive(&guard)?;
     Ok(guard)
 }
@@ -325,7 +344,7 @@ fn activate(dir: &Path, plan: &service::Plan, key: &Key) -> io::Result<()> {
 
 fn replace(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!("profile-{}.tmp", B64.encode(&random::<12>()?)));
-    write_new(&tmp, bytes)?;
+    write_and_sync(profile_file(&tmp)?, &tmp, bytes)?;
     fs::rename(tmp, dir.join(name))?;
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;

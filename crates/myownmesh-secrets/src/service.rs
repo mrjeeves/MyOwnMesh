@@ -96,6 +96,49 @@ pub fn selected_provider(dir: &Path, requested: &str) -> io::Result<String> {
     Ok(Plan::resolve(dir, requested)?.provider)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn managed_directory(dir: &Path) -> bool {
+    let root = if dir.ends_with(".secrets") {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    [
+        "/var/lib/myownmesh",
+        "/var/lib/allmystuff",
+        "/var/lib/private/myownmesh",
+        "/var/lib/private/allmystuff",
+    ]
+    .iter()
+    .any(|path| root == Path::new(path))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn inherit_owner(file: &fs::File, dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt};
+    // Maintenance runs outside the DynamicUser namespace. The directory's
+    // on-disk owner also works with id-mapped systemd state directories.
+    if file.metadata()?.uid() == 0 {
+        let owner = fs::metadata(dir)?;
+        if owner.uid() != 0 {
+            fchown(file, Some(owner.uid()), Some(owner.gid()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Use the profile store's owner-preserving, atomic writer during offline
+/// migration of identity, custody and configuration under a system unit.
+#[cfg(target_os = "linux")]
+pub fn write_managed_record(path: &Path, bytes: &[u8]) -> Option<io::Result<()>> {
+    let dir = path.parent().filter(|dir| managed_directory(dir))?;
+    let name = path.file_name()?.to_str()?;
+    match name {
+        "identity.json" | "custody.json" | "config.json" => Some(replace(dir, name, bytes)),
+        _ => None,
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn installed(dir: &Path) -> io::Result<(Vec<Service>, bool)> {
     let profile = dir
@@ -155,8 +198,26 @@ fn windows_home(command: &str) -> Option<std::path::PathBuf> {
     Some(home.into())
 }
 
+#[cfg(any(windows, test))]
+fn windows_profile(command: &str, enrolling: bool) -> io::Result<Option<std::path::PathBuf>> {
+    match windows_home(command) {
+        Some(path) => Ok(Some(path)),
+        // A legacy installation has no managed profile to preflight. Leave
+        // its original restart path intact, but never guess during enrollment.
+        None if !enrolling && !command.contains("--state-home") => Ok(None),
+        None => Err(invalid(
+            "refresh the legacy Windows service before changing profile credentials",
+        )),
+    }
+}
+
 #[cfg(windows)]
 pub fn registered_windows_home() -> io::Result<Option<std::path::PathBuf>> {
+    read_windows_home(false)
+}
+
+#[cfg(windows)]
+fn read_windows_home(enrolling: bool) -> io::Result<Option<std::path::PathBuf>> {
     use windows_sys::{
         core::w,
         Win32::{Foundation::*, System::Registry::*},
@@ -182,9 +243,7 @@ pub fn registered_windows_home() -> io::Result<Option<std::path::PathBuf>> {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
     let args = String::from_utf16_lossy(&command[..bytes as usize / 2]);
-    windows_home(&args).map(Some).ok_or_else(|| {
-        invalid("refresh the legacy Windows service before changing profile credentials")
-    })
+    windows_profile(&args, enrolling)
 }
 
 #[cfg(windows)]
@@ -192,7 +251,7 @@ fn installed(dir: &Path) -> io::Result<(Vec<Service>, bool)> {
     let Some(profile) = dir.parent() else {
         return Ok((vec![], false));
     };
-    let Some(home) = registered_windows_home()? else {
+    let Some(home) = read_windows_home(true)? else {
         return Ok((vec![], false));
     };
     let active = home.join(".myownmesh");
@@ -375,7 +434,7 @@ pub struct Lease {
     _guard: fs::File,
 }
 fn lease(dir: &Path, exclusive: bool) -> io::Result<Lease> {
-    let guard = file(&dir.join("profile-trial.lock"), false)?;
+    let guard = lock_file(&dir.join("profile-trial.lock"))?;
     if exclusive {
         fs2::FileExt::try_lock_exclusive(&guard)
             .map_err(|_| invalid("stop the service before finishing profile protection"))?;
