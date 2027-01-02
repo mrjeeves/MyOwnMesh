@@ -155,31 +155,42 @@ fn load_at(path: &Path) -> Result<Identity> {
     let dir = path
         .parent()
         .ok_or_else(|| Error::Identity("missing secrets directory".into()))?;
-    let _guard = myownmesh_secrets::lock(dir).map_err(|e| Error::io(path.to_owned(), e))?;
-    let store = Store::load(dir).map_err(|e| Error::io(path.to_owned(), e))?;
-    if path
-        .try_exists()
-        .map_err(|e| Error::io(path.to_owned(), e))?
-    {
-        let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
-            Error::Identity(format!("read identity anchor at {}: {e}", path.display()))
-        })?);
-        let mut anchor: Anchor = serde_json::from_str(&raw).map_err(|e| {
-            Error::Identity(format!("parse identity anchor at {}: {e}", path.display()))
-        })?;
-        let migration = anchor.version == ANCHOR_VERSION && store.protected();
-        let identity = decode_anchor(&mut anchor, &store)?;
-        if migration {
-            write_anchor(path, &mut anchor, &store)?;
+    // Existing portable and sealed profiles can be read from read-only
+    // volumes. Only creation and migration need the interprocess lock.
+    let mut guard = None;
+    loop {
+        let store = Store::load(dir).map_err(|e| Error::io(path.to_owned(), e))?;
+        match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                let raw = Zeroizing::new(raw);
+                let mut anchor: Anchor = serde_json::from_str(&raw).map_err(|e| {
+                    Error::Identity(format!("parse identity anchor at {}: {e}", path.display()))
+                })?;
+                let migration = anchor.version == ANCHOR_VERSION && store.protected();
+                if !migration {
+                    return decode_anchor(&mut anchor, &store);
+                }
+                if guard.is_some() {
+                    let identity = decode_anchor(&mut anchor, &store)?;
+                    write_anchor(path, &mut anchor, &store)?;
+                    return Ok(identity);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if store.protected() {
+                    return Err(Error::Identity(
+                        "missing protected identity. Restore the original profile".into(),
+                    ));
+                }
+                if guard.is_some() {
+                    return create_new(path);
+                }
+            }
+            Err(e) => return Err(Error::io(path.to_owned(), e)),
         }
-        return Ok(identity);
+        // Re-read both files under the lock. Another process may have won.
+        guard = Some(myownmesh_secrets::lock(dir).map_err(|e| Error::io(path.to_owned(), e))?);
     }
-    if store.protected() {
-        return Err(Error::Identity(
-            "missing protected identity. Restore the original profile".into(),
-        ));
-    }
-    create_new(path)
 }
 
 fn create_new(path: &Path) -> Result<Identity> {

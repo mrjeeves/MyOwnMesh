@@ -316,10 +316,21 @@ fn store_path() -> Result<PathBuf> {
 }
 
 fn load_at(path: &Path) -> Result<CustodyStore> {
+    load_records(path, false)
+}
+
+fn load_records(path: &Path, migrating: bool) -> Result<CustodyStore> {
     match std::fs::read(path) {
         Ok(bytes) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
             let store = myownmesh_secrets::Store::load(path.parent().unwrap_or(Path::new(".")))
                 .map_err(|e| Error::Custody(e.to_string()))?;
+            if store.protected() && !migrating && !myownmesh_secrets::Store::is_record(&bytes) {
+                return Err(Error::Custody(
+                    "unsealed custody record. Check the original and finish profile protection"
+                        .into(),
+                ));
+            }
             let clear = store
                 .decode("custody/v1", &bytes)
                 .map_err(|e| Error::Custody(e.to_string()))?;
@@ -357,7 +368,7 @@ fn save_at(path: &Path, store: &CustodyStore) -> Result<()> {
 pub fn protect_existing() -> Result<()> {
     let path = store_path()?;
     if path.try_exists().map_err(|e| Error::io(path.clone(), e))? {
-        save_at(&path, &load_at(&path)?)?;
+        save_at(&path, &load_records(&path, true)?)?;
     }
     Ok(())
 }

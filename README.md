@@ -78,6 +78,9 @@ and public fallback.
 
 [![Security in the sample network showing three hybrid links and one classical link](docs/images/security.png)](docs/images/security.png)
 
+For protection on disk, [bind a device profile to the OS](docs/SECRET-STORAGE.md).
+Keep the same device ID and prepare an offline recovery key before moving hosts.
+
 ## Daemon + CLI
 
 Run `myownmesh serve` in one terminal. In another, replace `NETWORK_ID` with the shared ID to join and inspect the network.

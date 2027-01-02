@@ -25,6 +25,9 @@ fn protected_profile_preserves_identity_policy_and_custody_across_restart_and_re
     let ids: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
     assert!(ids.iter().all(|id| id == &ids[0]));
     let anchor = secrets.join("identity.json");
+    fs::remove_file(secrets.join("profile.lock")).unwrap();
+    assert_eq!(identity::load_or_create().unwrap().display_id(), ids[0]);
+    assert!(!secrets.join("profile.lock").exists());
     let old: serde_json::Value = serde_json::from_slice(&fs::read(&anchor).unwrap()).unwrap();
     let enrolled = custody::enroll("lab", "owner").unwrap();
     let mut cfg = MeshConfig::default();
@@ -36,9 +39,19 @@ fn protected_profile_preserves_identity_policy_and_custody_across_restart_and_re
     let pass = b"scratch recovery passphrase";
     Store::provision(&secrets, provider, &backup, pass).unwrap();
     assert!(Store::provision(&secrets, provider, &backup, pass).is_err());
+    let mut alternate: serde_json::Value =
+        serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+    alternate["id"] = "a different profile".into();
+    let wrong = root.path().join("foreign");
+    fs::write(&wrong, serde_json::to_vec(&alternate).unwrap()).unwrap();
+    assert!(Store::recover(&secrets, provider, &wrong, pass).is_err());
     let id = identity::load_or_create().unwrap();
     assert_eq!(id.display_id(), ids[0]);
     identity::set_label("Studio").unwrap();
+    // Activation interrupted before custody was sealed. Even a valid
+    // recovery code cannot be spent against the legacy plaintext.
+    assert!(custody::require("lab", Some(&enrolled.recovery_codes[1])).is_err());
+    custody::protect_existing().unwrap();
     custody::protect_existing().unwrap();
     MeshConfig::load().unwrap().save().unwrap();
     assert_eq!(MeshConfig::load().unwrap(), cfg);
@@ -57,6 +70,11 @@ fn protected_profile_preserves_identity_policy_and_custody_across_restart_and_re
 
     let header = secrets.join("profile-key.json");
     let saved = fs::read(&header).unwrap();
+    let mut tampered: serde_json::Value = serde_json::from_str(&disk).unwrap();
+    tampered["public_key"] = "wrong".into();
+    fs::write(&anchor, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    assert!(identity::load_or_create().is_err());
+    fs::write(&anchor, &disk).unwrap();
     fs::remove_file(&header).unwrap();
     assert!(identity::load_or_create().is_err());
     assert!(MeshConfig::load().is_err());

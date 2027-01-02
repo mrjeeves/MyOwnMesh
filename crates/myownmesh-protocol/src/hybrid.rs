@@ -425,6 +425,51 @@ mod tests {
     }
 
     #[test]
+    fn external_signer_interoperates_with_native_in_both_directions() {
+        let local = SigningKey::from_bytes(&[12; 32]);
+        let peer = SigningKey::from_bytes(&[13; 32]);
+        for client in [false, true] {
+            let der = local.to_pkcs8_der().unwrap();
+            let key = rustls::crypto::ring::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(
+                der.as_bytes(),
+            ))
+            .unwrap();
+            let external =
+                HybridChannel::with_signer(&local.verifying_key(), key, &id(&peer), client)
+                    .unwrap();
+            let native = HybridChannel::new(&peer, &id(&local), !client).unwrap();
+            let (mut sender, mut receiver) = if client {
+                (external, native)
+            } else {
+                (native, external)
+            };
+            let hello = sender.flush().unwrap().unwrap();
+            let response = receiver
+                .receive(&hello[PREFIX.len()..])
+                .unwrap()
+                .reply
+                .unwrap();
+            let finished = sender.receive(&response[PREFIX.len()..]).unwrap();
+            assert!(finished.completed);
+            assert!(
+                receiver
+                    .receive(&finished.reply.unwrap()[PREFIX.len()..])
+                    .unwrap()
+                    .completed
+            );
+            let record = receiver.seal(b"ready").unwrap();
+            assert_eq!(
+                sender
+                    .receive(&record[PREFIX.len()..])
+                    .unwrap()
+                    .payload
+                    .unwrap(),
+                b"ready".as_slice()
+            );
+        }
+    }
+
+    #[test]
     fn hybrid_tls_rejects_a_different_device_key() {
         let alice = SigningKey::from_bytes(&[11; 32]);
         let bob = SigningKey::from_bytes(&[22; 32]);
