@@ -1,6 +1,9 @@
 //! Shared profile protection for MoM and clients which run under the same
 //! service identity. No key is acquired from a network, process argument or log.
 mod platform;
+pub mod service;
+#[cfg(target_os = "linux")]
+mod systemd;
 #[cfg(test)]
 mod tests;
 
@@ -14,7 +17,7 @@ use std::{
     fs,
     io::{self, Write},
     num::NonZeroU32,
-    path::{Path, PathBuf},
+    path::Path,
 };
 use zeroize::Zeroizing;
 
@@ -86,7 +89,7 @@ fn open(key: &Key, purpose: &str, record: &str) -> io::Result<Zeroizing<Vec<u8>>
 
 /// One profile data key, protected by an OS provider. Only ciphertext and
 /// the public key identifier are written beside the profile.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Header {
     version: u8,
     provider: String,
@@ -272,6 +275,8 @@ impl Store {
     /// run can leave an unused recovery file but cannot orphan any records.
     pub fn provision(dir: &Path, provider: &str, backup: &Path, pass: &[u8]) -> io::Result<()> {
         let _guard = lock(dir)?;
+        let plan = service::Plan::resolve(dir, provider)?;
+        service::ensure_idle(dir)?;
         if Header::load(dir)?.is_some() {
             return Err(invalid("profile already protected"));
         }
@@ -282,12 +287,14 @@ impl Store {
         if checked.recover(pass)? != key {
             return Err(invalid("recovery check failed"));
         }
-        activate(dir, provider, &key)
+        activate(dir, &plan, &key)
     }
     /// Re-bind a copied profile to a new provider. Never replace a different
     /// profile or generate a new device identity.
     pub fn recover(dir: &Path, provider: &str, backup: &Path, pass: &[u8]) -> io::Result<()> {
         let _guard = lock(dir)?;
+        let plan = service::Plan::resolve(dir, provider)?;
+        service::ensure_idle(dir)?;
         let recovery: Backup = serde_json::from_slice(&fs::read(backup)?)?;
         let current = Header::load(dir)?.ok_or_else(|| {
             invalid("copy the original profile including its header before restoring")
@@ -296,11 +303,12 @@ impl Store {
             return Err(invalid("recovery file belongs to a different profile"));
         }
         let key = recovery.recover(pass)?;
-        activate(dir, provider, &key)
+        activate(dir, &plan, &key)
     }
 }
 
-fn activate(dir: &Path, provider: &str, key: &Key) -> io::Result<()> {
+fn activate(dir: &Path, plan: &service::Plan, key: &Key) -> io::Result<()> {
+    let provider = plan.provider.as_str();
     let id = fingerprint(key);
     let wrapped = platform::protect(provider, &id, key)?;
     let header = Header {
@@ -312,9 +320,13 @@ fn activate(dir: &Path, provider: &str, key: &Key) -> io::Result<()> {
     if header.unlock()? != *key {
         return Err(invalid("profile read-back failed"));
     }
-    let tmp: PathBuf = dir.join(format!("profile-{}.tmp", B64.encode(&random::<12>()?)));
-    write_new(&tmp, &serde_json::to_vec(&header)?)?;
-    fs::rename(tmp, dir.join(HEADER))?;
+    service::stage_or_commit(dir, plan, &header, key)
+}
+
+fn replace(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!("profile-{}.tmp", B64.encode(&random::<12>()?)));
+    write_new(&tmp, bytes)?;
+    fs::rename(tmp, dir.join(name))?;
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     Ok(())

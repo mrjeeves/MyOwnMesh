@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 fn unsupported() -> io::Error {
     io::Error::new(
@@ -52,6 +54,8 @@ pub(super) fn protect(provider: &str, id: &str, key: &Key) -> io::Result<String>
         }
         #[cfg(target_os = "linux")]
         "systemd" => seal(&service_key()?, id, key.as_ref()),
+        #[cfg(target_os = "linux")]
+        "systemd-user" | "systemd-ams" | "systemd-mom" => systemd::protect(provider, id, key),
         _ => {
             let _ = (id, key);
             Err(unsupported())
@@ -83,6 +87,8 @@ pub(super) fn unlock(provider: &str, id: &str, wrapped: &str) -> io::Result<Key>
         }
         #[cfg(target_os = "linux")]
         "systemd" => key_from(&open(&service_key()?, id, wrapped)?),
+        #[cfg(target_os = "linux")]
+        "systemd-user" | "systemd-ams" | "systemd-mom" => systemd::unlock(provider, id, wrapped),
         _ => {
             let _ = (id, wrapped);
             Err(unsupported())

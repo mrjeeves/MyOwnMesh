@@ -13,12 +13,26 @@ must be able to use the same provider, including at boot.
 | `secret-service` | An unlocked Linux desktop | Secret Service, a session bus and `/usr/bin/secret-tool` |
 | `systemd` | A Linux service before login | The same 32 random bytes delivered as `myownmesh.key` in each unit's `CREDENTIALS_DIRECTORY`, including the maintenance process |
 
-For systemd, use `LoadCredentialEncrypted=myownmesh.key:/path/to/encrypted-credential`
-with a credential provisioned for this host. The decrypted value is exactly
-32 binary bytes, without a newline. Keep it outside the profile. If a desktop
-keyring needs a login or a prompt, it is unsuitable for unattended service
-startup. Embedded systems without a supported provider can keep portable
-storage and restrictive file permissions.
+## Always On and background services
+
+The default `--backend auto` checks the managed MyOwnMesh and AllMyStuff
+installations for the selected profile. Windows Always On uses machine DPAPI
+so LocalSystem can start before sign-in. A Linux user unit uses
+`systemd-creds --user` (systemd 256+). A system unit uses its own encrypted
+host credential in `/etc/credstore.encrypted`. Its managed unit asks PID 1
+for that credential using `LoadCredentialEncrypted=`. Missing optional
+credentials leave portable installs unchanged. Upgrade the installed unit
+and the paired binaries before starting a trial.
+
+For a manually managed systemd credential, choose `--backend systemd` and
+provide `myownmesh.key` to every reader, including the offline maintenance
+command. The decrypted value must be exactly 32 binary bytes. For example a
+system administrator can use `LoadCredentialEncrypted=myownmesh.key:/path/to/credential`.
+For unsupported hosts, older user managers and macOS services that could
+require a login Keychain prompt, retain portable storage. A per-user Mac
+LaunchAgent still requires sign-in. No existing install is auto-enrolled.
+Custom service wrappers outside the managed installers require explicit
+operator verification of the boot account and environment.
 
 ## Enroll offline
 
@@ -26,21 +40,28 @@ storage and restrictive file permissions.
    Stop the daemon and clients. Check `MYOWNMESH_HOME` and back up the whole
    directory privately. Older programs can still connect as peers, but cannot
    read a converted profile on disk.
-2. Run the following under the intended account. Replace the provider and
-   backup path for your host. Use a fresh path outside the profile.
+2. Run the following under the intended account. Replace the backup path for your host. Use a fresh path outside the profile.
 
    ```sh
-   myownmesh identity protect --backend windows-user --recovery-file /backup/device.recovery
+   myownmesh identity protect --backend auto --recovery-file /backup/device.recovery
    ```
 
    Enter a long unique passphrase twice at the prompt. Store it separately.
-   The command verifies the recovery file and OS key before switching providers.
-   If it stops after activation, resolve the error and run
-   `myownmesh identity finish-protection` with the same provider available.
-3. Check the device ID again and restart the services. Verify startup under
-   the actual boot account. Allow supporting clients to finish their own
-   migrations. Inspect their logs for any failures before copying the profile.
-4. Stop the clients and daemon again for a consistent backup. Include hidden
+   The command verifies the backup and local key. With an installed service
+   it stages an encrypted candidate and keeps the current binding active.
+3. For pending verification start the installed service normally. When both
+   services share a profile, start each in turn. AMS verifies its paired MoM
+   executable with the service account. Check `myownmesh identity storage`,
+   stop the services and run `myownmesh identity finish-protection`. The
+   service holds a lock until it exits. A missing response, changed device,
+   old daemon or a different service configuration prevents the switch.
+   To abandon a trial run `myownmesh identity cancel-protection`. It leaves
+   the active key and recovery file untouched. Retry with a new backup path.
+4. If conversion stopped after activation, resolve the reported problem and
+   repeat `identity finish-protection`. Check the device ID and restart the
+   services. Check the client logs for any migration failures. Verify remote
+   access from another authorized device after a cold boot and sign-out.
+5. Stop all profile users before taking a consistent backup. Include hidden
    files and **all of `.secrets`**, especially `profile-key.json`. Keep the
    protected directory, recovery file and passphrase separately. Retire old
    plaintext copies securely after verifying the new backup.
@@ -51,11 +72,10 @@ Restore the whole protected directory while services are stopped. Provision
 the target provider first. Run the command under its account.
 
 ```sh
-myownmesh identity recover --backend systemd --recovery-file /backup/device.recovery
-myownmesh identity show
+myownmesh identity recover --backend auto --recovery-file /backup/device.recovery
 ```
 
-Verify the ID before starting the replacement. Keep the old device offline.
+Complete any pending service verification as above. Check `identity show` before using the replacement. Keep the old device offline.
 The recovery file unlocks the profile key only. It cannot recreate a lost
 identity, header, membership history or archive. If the provider is locked,
 restore access or use recovery. Never delete the profile to clear an error.

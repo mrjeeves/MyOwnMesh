@@ -10,6 +10,19 @@
 use anyhow::{Context, Result};
 
 pub async fn run() -> Result<()> {
+    // An unsuccessful trial must leave the existing, working daemon online.
+    let secrets = myownmesh_core::dirs::secrets_dir()?;
+    let trial = myownmesh_secrets::service::Trial::begin(
+        &secrets,
+        myownmesh_secrets::service::Service::MyOwnMesh,
+    );
+    let _lease = match trial.and_then(|trial| trial.map(|check| check.complete(None)).transpose()) {
+        Ok(lease) => lease,
+        Err(error) => {
+            tracing::warn!(%error,"profile check deferred. Keeping active storage");
+            None
+        }
+    };
     let cfg = myownmesh_core::MeshConfig::load().context("load config")?;
     let daemon = myownmesh::embedded::start(cfg).await?;
 

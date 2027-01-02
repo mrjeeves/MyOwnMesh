@@ -1565,6 +1565,7 @@ name = "myownmesh-secrets"
 version = "0.4.15"
 dependencies = [
  "data-encoding",
+ "dirs",
  "fs2",
  "ring",
  "security-framework",
