@@ -13,14 +13,14 @@ in sync.
 
 ```toml
 [dependencies]
-myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
+myownmesh-core = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.15" }
 tokio = { version = "1", features = ["full"] }
 
 [patch.crates-io]
-interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
-webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
-turn = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
-webrtc-mdns = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.10" }
+interceptor = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.15" }
+webrtc-util = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.15" }
+turn = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.15" }
+webrtc-mdns = { git = "https://github.com/mrjeeves/MyOwnMesh", tag = "v0.4.15" }
 ```
 
 ## 2. Open the mesh

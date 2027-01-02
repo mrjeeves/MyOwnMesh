@@ -11,9 +11,13 @@
 
 </div>
 
-MyOwnMesh connects devices over WebRTC. It finds nearby peers on the LAN and uses
-signaling for remote peers. Devices try a direct connection first and can use TURN
-when a direct path is blocked. You decide which devices to approve.
+MyOwnMesh connects your devices over WebRTC. Approve the devices you trust,
+then see which are nearby, which connect directly over the internet and which
+use a TURN relay. Each network has its own map, roster and security settings.
+
+[![Studio PC with two local devices, one direct link, one relayed link, a pending request and an offline tablet](docs/images/map.png)](docs/images/map.png)
+
+*Sample network in [v0.4.15](https://github.com/mrjeeves/MyOwnMesh/releases/tag/v0.4.15) · [Explore the desktop](https://myownmesh.net/#desktop)*
 
 ## Install
 
@@ -37,12 +41,16 @@ The scripts install to `/usr/local/bin` or `~/.local/bin` on Unix and
 
 ## Desktop GUI
 
-1. Open MyOwnMesh on both devices. Running `myownmesh` also opens the app and starts the daemon.
-2. Use **+** beside **Networks**. Generate an ID on one device and enter it on the other. For an existing network, choose **Connect device** to copy the ID.
-3. Open **Approvals**. Compare both device suffixes and codes over a trusted channel before approving on each device.
-4. Select a peer in the graph to see its route, latency and data protection.
+1. Open MyOwnMesh on both devices. Running `myownmesh` also starts the app and daemon.
+2. Select **+** beside **Networks**. Generate an ID on one device and enter it on the other. For an existing network, use **Connect device** to copy the ID.
+3. Select the pending device on the map or open **Approvals**. Compare both suffixes and both codes over a trusted channel. Approve on both devices only if all four match.
 
-[![Sample peer routes and negotiated data protection in the desktop app](docs/images/link.png)](docs/images/link.png)
+| Review a request | Inspect a connection |
+| --- | --- |
+| [![Compare both verification codes and device suffixes before confirming a role](docs/images/review.png)](docs/images/review.png) | [![Laptop details showing a verified identity, local path and hybrid TLS](docs/images/link.png)](docs/images/link.png) |
+
+Compare routes and latency in [Connections](docs/images/connections.png).
+Use the [Roster](docs/images/roster.png) to manage roles, including for offline devices.
 
 ## Hybrid post-quantum key exchange
 
@@ -64,8 +72,11 @@ TURN carries encrypted traffic. Ordinary routed channels trust each mesh forward
 Use [private channels](CONNECTION-ENGINE.md#private-channels) for endpoint protection
 across mesh hops. [Handshake details](CONNECTION-ENGINE.md#hybrid-data-channel-protection)
 
-The network’s **Security** tab shows active data protection, [owner recovery](docs/OWNER-APPROVAL.md#recovery),
-and public fallback. Expand **Device protection** for individual peers.
+In **Security**, expand **Device protection** to check each peer’s link,
+membership and private route support. The same view shows [owner recovery](docs/OWNER-APPROVAL.md#recovery)
+and public fallback.
+
+[![Security in the sample network showing three hybrid links and one classical link](docs/images/security.png)](docs/images/security.png)
 
 ## Daemon + CLI
 
@@ -90,7 +101,7 @@ Choose the [desktop](#desktop-gui), [daemon](#daemon--cli) or [library](docs/QUI
 With Rust installed through rustup, build the daemon and CLI from a release tag.
 
 ```sh
-git clone --branch v0.4.10 https://github.com/mrjeeves/MyOwnMesh
+git clone --branch v0.4.15 https://github.com/mrjeeves/MyOwnMesh
 cd MyOwnMesh
 cargo install --locked --path crates/myownmesh --bin myownmesh
 myownmesh serve
