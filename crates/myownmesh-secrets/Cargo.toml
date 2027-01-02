@@ -1,0 +1,24 @@
+[package]
+name = "myownmesh-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OS-bound profile credentials shared by MyOwnMesh and its local clients"
+
+[dependencies]
+ring = "0.17.14"
+data-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize = "1"
+fs2 = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[dev-dependencies]
+tempfile.workspace = true

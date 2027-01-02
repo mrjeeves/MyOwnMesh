@@ -228,11 +228,35 @@ impl HybridChannel {
     }
 
     fn with_alpn(local: &SigningKey, peer: &str, client: bool, alpn: Vec<u8>) -> Result<Self> {
-        let peer = Arc::new(PeerKey::from_device_id(peer)?);
         let pkcs8 = local.to_pkcs8_der().map_err(error)?;
         let private = PrivatePkcs8KeyDer::from(pkcs8.as_bytes());
         let key = rustls::crypto::ring::sign::any_eddsa_type(&private).map_err(error)?;
-        let public = local.verifying_key().to_public_key_der().map_err(error)?;
+        Self::with_key(&local.verifying_key(), key, peer, client, alpn)
+    }
+
+    /// Use a signing provider without serializing the private key. The peer
+    /// still verifies the same pinned Ed25519 raw public key and transcript.
+    pub fn with_signer(
+        public: &VerifyingKey,
+        key: Arc<dyn rustls::sign::SigningKey>,
+        peer: &str,
+        client: bool,
+    ) -> Result<Self> {
+        Self::with_key(public, key, peer, client, ALPN.to_vec())
+    }
+
+    fn with_key(
+        public: &VerifyingKey,
+        key: Arc<dyn rustls::sign::SigningKey>,
+        peer: &str,
+        client: bool,
+        alpn: Vec<u8>,
+    ) -> Result<Self> {
+        let peer = Arc::new(PeerKey::from_device_id(peer)?);
+        if key.algorithm() != rustls::SignatureAlgorithm::ED25519 {
+            return Err(error("expected Ed25519 signer"));
+        }
+        let public = public.to_public_key_der().map_err(error)?;
         let certified = Arc::new(rustls::sign::CertifiedKey::new(
             vec![CertificateDer::from(public.as_bytes().to_vec())],
             key,

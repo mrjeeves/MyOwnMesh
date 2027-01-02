@@ -317,7 +317,14 @@ fn store_path() -> Result<PathBuf> {
 
 fn load_at(path: &Path) -> Result<CustodyStore> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => {
+            let store = myownmesh_secrets::Store::load(path.parent().unwrap_or(Path::new(".")))
+                .map_err(|e| Error::Custody(e.to_string()))?;
+            let clear = store
+                .decode("custody/v1", &bytes)
+                .map_err(|e| Error::Custody(e.to_string()))?;
+            Ok(serde_json::from_slice(&clear)?)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CustodyStore::default()),
         Err(e) => Err(Error::Custody(format!("read custody store: {e}"))),
     }
@@ -329,7 +336,12 @@ fn save_at(path: &Path, store: &CustodyStore) -> Result<()> {
             .map_err(|e| Error::Custody(format!("create secrets dir: {e}")))?;
         restrict_dir(parent);
     }
-    let bytes = serde_json::to_vec_pretty(store)?;
+    let storage = myownmesh_secrets::Store::load(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| Error::Custody(e.to_string()))?;
+    let clear = zeroize::Zeroizing::new(serde_json::to_vec_pretty(store)?);
+    let bytes = storage
+        .encode("custody/v1", &clear)
+        .map_err(|e| Error::Custody(e.to_string()))?;
     // Atomic so a power cut can't truncate the store. Note load_at
     // deliberately stays hard-fail on a corrupt file: falling back to
     // an empty store would silently turn OFF custody (MFA) for every
@@ -338,6 +350,15 @@ fn save_at(path: &Path, store: &CustodyStore) -> Result<()> {
     crate::persist::write_atomic(path, &bytes)
         .map_err(|e| Error::Custody(format!("write custody store: {e}")))?;
     restrict_file(path);
+    Ok(())
+}
+
+/// Used by the offline profile migration. Never create an empty enrollment.
+pub fn protect_existing() -> Result<()> {
+    let path = store_path()?;
+    if path.try_exists().map_err(|e| Error::io(path.clone(), e))? {
+        save_at(&path, &load_at(&path)?)?;
+    }
     Ok(())
 }
 

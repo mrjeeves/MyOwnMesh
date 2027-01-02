@@ -15,9 +15,11 @@ use std::path::{Path, PathBuf};
 
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{SigningKey, VerifyingKey, SECRET_KEY_LENGTH};
+use myownmesh_secrets::Store;
 use parking_lot::RwLock;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 
@@ -28,15 +30,12 @@ const ANCHOR_VERSION: u32 = 1;
 /// the API boundary; the wire form is always a plain `String`.
 pub type DeviceId = String;
 
-/// On-disk anchor file format. We keep the secret key inline for v1 —
-/// it never leaves the local disk and the file is mode 0600. A future
-/// migration can swap to an OS keychain without changing the public
-/// API of this module.
-#[derive(Debug, Serialize, Deserialize)]
+/// V1 is portable. V2 protects the seed, leaving the label and ID readable.
+#[derive(Serialize, Deserialize)]
 struct Anchor {
     version: u32,
     created_at: String,
-    /// 32-byte ed25519 secret seed, base32-lowercase, no padding.
+    /// Base32 Ed25519 seed in v1, authenticated ciphertext in v2.
     secret_key: String,
     /// 32-byte ed25519 public key, base32-lowercase, no padding.
     /// Redundant (derivable from `secret_key`) but stored so a
@@ -149,16 +148,38 @@ fn anchor_path() -> Result<PathBuf> {
 /// already established under the old key).
 pub fn load_or_create() -> Result<Identity> {
     let path = anchor_path()?;
-    if path.exists() {
-        let raw = std::fs::read_to_string(&path).map_err(|e| {
+    load_at(&path)
+}
+
+fn load_at(path: &Path) -> Result<Identity> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Error::Identity("missing secrets directory".into()))?;
+    let _guard = myownmesh_secrets::lock(dir).map_err(|e| Error::io(path.to_owned(), e))?;
+    let store = Store::load(dir).map_err(|e| Error::io(path.to_owned(), e))?;
+    if path
+        .try_exists()
+        .map_err(|e| Error::io(path.to_owned(), e))?
+    {
+        let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
             Error::Identity(format!("read identity anchor at {}: {e}", path.display()))
-        })?;
-        let anchor: Anchor = serde_json::from_str(&raw).map_err(|e| {
+        })?);
+        let mut anchor: Anchor = serde_json::from_str(&raw).map_err(|e| {
             Error::Identity(format!("parse identity anchor at {}: {e}", path.display()))
         })?;
-        return decode_anchor(anchor);
+        let migration = anchor.version == ANCHOR_VERSION && store.protected();
+        let identity = decode_anchor(&mut anchor, &store)?;
+        if migration {
+            write_anchor(path, &mut anchor, &store)?;
+        }
+        return Ok(identity);
     }
-    create_new(&path)
+    if store.protected() {
+        return Err(Error::Identity(
+            "missing protected identity. Restore the original profile".into(),
+        ));
+    }
+    create_new(path)
 }
 
 fn create_new(path: &Path) -> Result<Identity> {
@@ -175,15 +196,15 @@ fn create_new(path: &Path) -> Result<Identity> {
     restrict_dir_permissions(parent)?;
 
     // Generate a fresh ed25519 keypair from OS randomness.
-    let mut seed = [0u8; SECRET_KEY_LENGTH];
-    OsRng.fill_bytes(&mut seed);
+    let mut seed = Zeroizing::new([0u8; SECRET_KEY_LENGTH]);
+    OsRng.fill_bytes(seed.as_mut());
     let signing_key = SigningKey::from_bytes(&seed);
     let verifying = signing_key.verifying_key();
 
     let anchor = Anchor {
         version: ANCHOR_VERSION,
         created_at: chrono_now_iso(),
-        secret_key: BASE32_NOPAD.encode(&seed).to_lowercase(),
+        secret_key: BASE32_NOPAD.encode(seed.as_ref()).to_lowercase(),
         public_key: BASE32_NOPAD.encode(verifying.as_bytes()).to_lowercase(),
         label: String::new(),
     };
@@ -204,20 +225,50 @@ fn create_new(path: &Path) -> Result<Identity> {
     })
 }
 
-fn decode_anchor(anchor: Anchor) -> Result<Identity> {
+fn write_anchor(path: &Path, anchor: &mut Anchor, store: &Store) -> Result<()> {
+    let protected = store
+        .encode(
+            &format!("identity/{}", anchor.public_key),
+            anchor.secret_key.as_bytes(),
+        )
+        .map_err(|e| Error::io(path.to_owned(), e))?;
+    anchor.secret_key = String::from_utf8(protected.to_vec())
+        .map_err(|_| Error::Identity("invalid key encoding".into()))?;
+    anchor.version = 2;
+    let bytes = serde_json::to_vec_pretty(&anchor)?;
+    crate::persist::write_atomic(path, &bytes).map_err(|e| Error::io(path.to_owned(), e))
+}
+
+fn decode_anchor(anchor: &mut Anchor, store: &Store) -> Result<Identity> {
+    if anchor.version == 2 {
+        if !Store::is_record(anchor.secret_key.as_bytes()) {
+            return Err(Error::Identity("missing sealed identity".into()));
+        }
+        let clear = store
+            .decode(
+                &format!("identity/{}", anchor.public_key),
+                anchor.secret_key.as_bytes(),
+            )
+            .map_err(|e| Error::Identity(e.to_string()))?;
+        anchor.secret_key = String::from_utf8(clear.to_vec())
+            .map_err(|_| Error::Identity("invalid key encoding".into()))?;
+        anchor.version = ANCHOR_VERSION;
+    }
     if anchor.version != ANCHOR_VERSION {
         return Err(Error::Identity(format!(
             "identity anchor version {} unsupported (this build expects v{})",
             anchor.version, ANCHOR_VERSION
         )));
     }
-    let seed_bytes = BASE32_NOPAD
-        .decode(anchor.secret_key.to_uppercase().as_bytes())
-        .map_err(|e| {
-            Error::Identity(format!(
-                "decode identity secret_key (expected base32-lowercase nopad): {e}"
-            ))
-        })?;
+    let seed_bytes = Zeroizing::new(
+        BASE32_NOPAD
+            .decode(anchor.secret_key.to_uppercase().as_bytes())
+            .map_err(|e| {
+                Error::Identity(format!(
+                    "decode identity secret_key (expected base32-lowercase nopad): {e}"
+                ))
+            })?,
+    );
     if seed_bytes.len() != SECRET_KEY_LENGTH {
         return Err(Error::Identity(format!(
             "identity secret_key length is {} bytes, expected {}",
@@ -225,13 +276,22 @@ fn decode_anchor(anchor: Anchor) -> Result<Identity> {
             SECRET_KEY_LENGTH
         )));
     }
-    let mut seed = [0u8; SECRET_KEY_LENGTH];
+    let mut seed = Zeroizing::new([0u8; SECRET_KEY_LENGTH]);
     seed.copy_from_slice(&seed_bytes);
     let signing_key = SigningKey::from_bytes(&seed);
+    if BASE32_NOPAD
+        .encode(signing_key.verifying_key().as_bytes())
+        .to_lowercase()
+        != anchor.public_key
+    {
+        return Err(Error::Identity(
+            "stored public key does not match the signing key".into(),
+        ));
+    }
     Ok(Identity {
         signing_key,
-        public_id: anchor.public_key,
-        label: RwLock::new(anchor.label),
+        public_id: anchor.public_key.clone(),
+        label: RwLock::new(anchor.label.clone()),
     })
 }
 
@@ -256,6 +316,8 @@ pub fn generate_network_id() -> String {
 /// avoid clobbering fields a future migration may have added.
 pub fn set_label(label: &str) -> Result<()> {
     let path = anchor_path()?;
+    let _guard = myownmesh_secrets::lock(&crate::dirs::secrets_dir()?)
+        .map_err(|e| Error::io(path.clone(), e))?;
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| Error::Identity(format!("read identity anchor at {}: {e}", path.display())))?;
     let mut anchor: Anchor = serde_json::from_str(&raw)?;
