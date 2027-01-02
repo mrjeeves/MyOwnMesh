@@ -9,7 +9,7 @@ use clap::Subcommand;
 pub enum ConfigCmd {
     /// Print the config path. Useful for chaining with $EDITOR.
     Path,
-    /// Print the parsed config (with defaults filled in) as JSON.
+    /// Print config as JSON. Protected profiles redact TURN passwords.
     Show,
     /// Open the config file in $EDITOR. Falls back to $VISUAL,
     /// then `vi` / `notepad` on Windows.
@@ -21,10 +21,23 @@ pub async fn run(cmd: ConfigCmd) -> Result<()> {
     match cmd {
         ConfigCmd::Path => println!("{}", path.display()),
         ConfigCmd::Show => {
-            let cfg = myownmesh_core::MeshConfig::load().context("load config")?;
+            let mut cfg = myownmesh_core::MeshConfig::load().context("load config")?;
+            if protected()? {
+                for entry in &mut cfg.services.turn.credentials {
+                    entry.password = "[protected]".into();
+                }
+                for network in &mut cfg.networks {
+                    for server in &mut network.turn_servers {
+                        if let Some(secret) = &mut server.credential {
+                            *secret = "[protected]".into();
+                        }
+                    }
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&cfg)?);
         }
         ConfigCmd::Edit => {
+            let reseal = protected()?;
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).ok();
             }
@@ -48,7 +61,16 @@ pub async fn run(cmd: ConfigCmd) -> Result<()> {
             if !status.success() {
                 anyhow::bail!("editor exited with non-zero status");
             }
+            if reseal {
+                // Keep the edited file intact if it no longer parses.
+                let _: myownmesh_core::MeshConfig = serde_json::from_slice(&std::fs::read(&path)?)?;
+                myownmesh_core::MeshConfig::load()?.save()?;
+            }
         }
     }
     Ok(())
+}
+
+fn protected() -> Result<bool> {
+    Ok(myownmesh_secrets::Store::load(&myownmesh_core::dirs::secrets_dir()?)?.protected())
 }

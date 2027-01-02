@@ -228,11 +228,35 @@ impl HybridChannel {
     }
 
     fn with_alpn(local: &SigningKey, peer: &str, client: bool, alpn: Vec<u8>) -> Result<Self> {
-        let peer = Arc::new(PeerKey::from_device_id(peer)?);
         let pkcs8 = local.to_pkcs8_der().map_err(error)?;
         let private = PrivatePkcs8KeyDer::from(pkcs8.as_bytes());
         let key = rustls::crypto::ring::sign::any_eddsa_type(&private).map_err(error)?;
-        let public = local.verifying_key().to_public_key_der().map_err(error)?;
+        Self::with_key(&local.verifying_key(), key, peer, client, alpn)
+    }
+
+    /// Use a signing provider without serializing the private key. The peer
+    /// still verifies the same pinned Ed25519 raw public key and transcript.
+    pub fn with_signer(
+        public: &VerifyingKey,
+        key: Arc<dyn rustls::sign::SigningKey>,
+        peer: &str,
+        client: bool,
+    ) -> Result<Self> {
+        Self::with_key(public, key, peer, client, ALPN.to_vec())
+    }
+
+    fn with_key(
+        public: &VerifyingKey,
+        key: Arc<dyn rustls::sign::SigningKey>,
+        peer: &str,
+        client: bool,
+        alpn: Vec<u8>,
+    ) -> Result<Self> {
+        let peer = Arc::new(PeerKey::from_device_id(peer)?);
+        if key.algorithm() != rustls::SignatureAlgorithm::ED25519 {
+            return Err(error("expected Ed25519 signer"));
+        }
+        let public = public.to_public_key_der().map_err(error)?;
         let certified = Arc::new(rustls::sign::CertifiedKey::new(
             vec![CertificateDer::from(public.as_bytes().to_vec())],
             key,
@@ -398,6 +422,51 @@ mod tests {
         }
         assert_eq!(received.as_deref(), Some(payload.as_slice()));
         assert!(server.receive(&ciphertext[..1024 * 20]).is_err());
+    }
+
+    #[test]
+    fn external_signer_interoperates_with_native_in_both_directions() {
+        let local = SigningKey::from_bytes(&[12; 32]);
+        let peer = SigningKey::from_bytes(&[13; 32]);
+        for client in [false, true] {
+            let der = local.to_pkcs8_der().unwrap();
+            let key = rustls::crypto::ring::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(
+                der.as_bytes(),
+            ))
+            .unwrap();
+            let external =
+                HybridChannel::with_signer(&local.verifying_key(), key, &id(&peer), client)
+                    .unwrap();
+            let native = HybridChannel::new(&peer, &id(&local), !client).unwrap();
+            let (mut sender, mut receiver) = if client {
+                (external, native)
+            } else {
+                (native, external)
+            };
+            let hello = sender.flush().unwrap().unwrap();
+            let response = receiver
+                .receive(&hello[PREFIX.len()..])
+                .unwrap()
+                .reply
+                .unwrap();
+            let finished = sender.receive(&response[PREFIX.len()..]).unwrap();
+            assert!(finished.completed);
+            assert!(
+                receiver
+                    .receive(&finished.reply.unwrap()[PREFIX.len()..])
+                    .unwrap()
+                    .completed
+            );
+            let record = receiver.seal(b"ready").unwrap();
+            assert_eq!(
+                sender
+                    .receive(&record[PREFIX.len()..])
+                    .unwrap()
+                    .payload
+                    .unwrap(),
+                b"ready".as_slice()
+            );
+        }
     }
 
     #[test]

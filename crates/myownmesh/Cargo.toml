@@ -35,6 +35,9 @@ diagnostic-cycle = []
 winresource = "0.1"
 
 [dependencies]
+myownmesh-secrets.workspace = true
+rpassword = "7"
+zeroize = "1"
 myownmesh-core = { workspace = true }
 myownmesh-signaling = { workspace = true }
 myownmesh-services = { workspace = true }

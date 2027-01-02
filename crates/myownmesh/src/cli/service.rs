@@ -230,9 +230,14 @@ fn install(manager: Manager, scope: Scope, home: &Path, log: Option<String>) -> 
         .context("locate the running myownmesh executable")?
         .canonicalize()
         .context("canonicalize the executable path")?;
-    let (exec, copied) = stage_executable(scope, &src)?;
 
     let (env, state_dir) = compute_env(manager, scope, home, log);
+    myownmesh_secrets::service::check_install(
+        &state_dir.join(".secrets"),
+        myownmesh_secrets::service::Service::MyOwnMesh,
+        scope == Scope::System,
+    )?;
+    let (exec, copied) = stage_executable(scope, &src)?;
 
     let unit_path = manager.unit_path(scope, home);
     let replacing = unit_path.exists();
@@ -358,6 +363,14 @@ fn lifecycle(manager: Manager, scope: Scope, home: &Path, life: Lifecycle) -> Re
             scope.label(),
             scope.flag_hint()
         );
+    }
+    if matches!(life, Lifecycle::Restart) {
+        let (_, state) = compute_env(manager, scope, home, None);
+        myownmesh_secrets::service::check_restart(
+            &state.join(".secrets"),
+            myownmesh_secrets::service::Service::MyOwnMesh,
+            scope == Scope::System,
+        )?;
     }
     for cmd in manager.lifecycle_cmds(scope, life) {
         run_checked(&cmd)?;
@@ -638,6 +651,7 @@ fn render_systemd_unit(exec: &Path, scope: Scope, env: &[(String, String)]) -> S
         s.push_str("# gives it a stable, owned home at /var/lib/myownmesh across restarts.\n");
         s.push_str("DynamicUser=yes\n");
         s.push_str("StateDirectory=myownmesh\n");
+        s.push_str("LoadCredentialEncrypted=myownmesh.profile\n");
     }
 
     for (key, value) in env {
@@ -1014,6 +1028,7 @@ mod tests {
         );
         assert!(unit.contains("DynamicUser=yes"));
         assert!(unit.contains("StateDirectory=myownmesh"));
+        assert!(unit.contains("LoadCredentialEncrypted=myownmesh.profile\n"));
         assert!(unit.contains("Environment=MYOWNMESH_HOME=/var/lib/myownmesh"));
         assert!(unit.contains("Environment=MYOWNMESH_AUTOUPDATE=0"));
         assert!(unit.contains("After=network-online.target"));

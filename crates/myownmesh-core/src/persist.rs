@@ -31,6 +31,10 @@ use std::path::{Path, PathBuf};
 /// before. `std::fs::rename` replaces the destination on every
 /// platform we ship (on Windows it maps to `MOVEFILE_REPLACE_EXISTING`).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = myownmesh_secrets::service::write_managed_record(path, bytes) {
+        return result;
+    }
     let tmp = temp_path(path)?;
     {
         let mut opts = std::fs::OpenOptions::new();

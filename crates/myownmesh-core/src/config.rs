@@ -557,10 +557,8 @@ impl Default for TurnTlsConfig {
     }
 }
 
-/// One username / password pair the TURN server accepts. Plaintext in
-/// config.json — the file is already 0600-adjacent (lives in
-/// `~/.myownmesh`), and long-term TURN credentials are low-value shared
-/// secrets, not device identity keys.
+/// One accepted TURN credential. Profile protection is applied only at
+/// the disk boundary, before the config reaches any transport.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TurnCredential {
     pub username: String,
@@ -671,7 +669,45 @@ impl MeshConfig {
                 cfg.version, CONFIG_VERSION
             )));
         }
+        let mut cfg = cfg;
+        cfg.transform_credentials(false)?;
         Ok(migrate(cfg))
+    }
+
+    fn transform_credentials(&mut self, writing: bool) -> Result<()> {
+        let dir = crate::dirs::secrets_dir()?;
+        let store = myownmesh_secrets::Store::load(&dir).map_err(|e| Error::io(dir, e))?;
+        self.transform_with(&store, writing)
+    }
+
+    fn transform_with(&mut self, store: &myownmesh_secrets::Store, writing: bool) -> Result<()> {
+        let change = |purpose: String, value: &mut String| -> Result<()> {
+            if value.is_empty() {
+                return Ok(());
+            }
+            let bytes = if writing {
+                store.encode(&purpose, value.as_bytes())
+            } else {
+                store.decode(&purpose, value.as_bytes())
+            }
+            .map_err(|e| Error::Config(format!("TURN credential: {e}")))?;
+            *value = String::from_utf8(bytes.to_vec())
+                .map_err(|_| Error::Config("invalid TURN credential".into()))?;
+            Ok(())
+        };
+        for cred in &mut self.services.turn.credentials {
+            change(format!("turn/server/{}", cred.username), &mut cred.password)?;
+        }
+        for net in &mut self.networks {
+            for server in &mut net.turn_servers {
+                if let Some(secret) = &mut server.credential {
+                    let context =
+                        serde_json::to_string(&(&net.id, &server.urls, &server.username))?;
+                    change(format!("turn/client/{context}"), secret)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Persist to the default location. Pretty-printed JSON for
@@ -686,7 +722,9 @@ impl MeshConfig {
         })?;
         std::fs::create_dir_all(parent)
             .map_err(|e| Error::Config(format!("create {}: {e}", parent.display())))?;
-        let serialized = serde_json::to_string_pretty(self)?;
+        let mut disk = self.clone();
+        disk.transform_credentials(true)?;
+        let serialized = serde_json::to_string_pretty(&disk)?;
         crate::persist::write_atomic(&path, serialized.as_bytes())
             .map_err(|e| Error::Config(format!("write {}: {e}", path.display())))?;
         Ok(())
